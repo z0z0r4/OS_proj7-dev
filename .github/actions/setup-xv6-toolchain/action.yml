@@ -17,6 +17,4 @@ runs:
 
     - name: Verify toolchain environment
       shell: bash
-      run: |
-        sudo ldconfig
-        bash tests/check_env.sh
+      run: bash tests/check_env.sh
