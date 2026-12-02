@@ -234,7 +234,9 @@ int             copyin(pagetable_t, char *, uint64, uint64);
 int             copyinstr(pagetable_t, char *, uint64, uint64);
 int             ismapped(pagetable_t, uint64);
 uint64          vmfault(pagetable_t, uint64, int);
+uint64          vmfault_proc(struct proc *, uint64, int);
 uint64          cow_alloc(pagetable_t, uint64);
+int             uvm_copy_between(struct proc *, uint64, struct proc *, uint64, uint64);
 
 // plic.c
 void            plicinit(void);

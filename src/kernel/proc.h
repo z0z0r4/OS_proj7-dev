@@ -178,4 +178,7 @@ struct proc {
   uint64 ipc_reply_gen;               // Monotonic generation for rcvid minting
   struct proc *ipc_replier;           // Server we are waiting on in BLOCKED_REPLY
   int ipc_reply_slot;                 // Our slot index in ipc_replier->ipc_replies[]
+  struct ipc_grant ipc_grants[NIPC_GRANTS]; // Call-scoped memory grants
+  int ipc_ngrants;                    // Number of active grant slots (0..NIPC_GRANTS)
+  int ipc_grant_in_use;               // Active cross-space copies pinning pagetable
 };

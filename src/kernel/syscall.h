@@ -35,4 +35,6 @@
 #define SYS_irq_unbind     34
 #define SYS_irq_enable     35
 #define SYS_irq_disable    36
-#define SYS_irq_ack        37
+#define SYS_irq_ack         37
+#define SYS_ipc_call_grant  38
+#define SYS_ipc_grant_copy  39

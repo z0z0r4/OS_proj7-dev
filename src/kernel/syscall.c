@@ -112,6 +112,8 @@ extern uint64 sys_ipc_call(void);
 extern uint64 sys_ipc_reply(void);
 extern uint64 sys_ipc_reply_recv(void);
 extern uint64 sys_ipc_notify(void);
+extern uint64 sys_ipc_call_grant(void);
+extern uint64 sys_ipc_grant_copy(void);
 extern uint64 sys_irq_bind(void);
 extern uint64 sys_irq_unbind(void);
 extern uint64 sys_irq_enable(void);
@@ -158,6 +160,8 @@ static uint64 (*syscalls[])(void) = {
 [SYS_irq_enable]     sys_irq_enable,
 [SYS_irq_disable]    sys_irq_disable,
 [SYS_irq_ack]        sys_irq_ack,
+[SYS_ipc_call_grant] sys_ipc_call_grant,
+[SYS_ipc_grant_copy] sys_ipc_grant_copy,
 };
 
 void

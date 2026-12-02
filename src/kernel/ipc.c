@@ -442,6 +442,9 @@ ipc_proc_init(struct proc *p)
   p->ipc_reply_gen = 0;
   p->ipc_replier = 0;
   p->ipc_reply_slot = -1;
+  memset(p->ipc_grants, 0, sizeof(p->ipc_grants));
+  p->ipc_ngrants = 0;
+  p->ipc_grant_in_use = 0;
 }
 
 void
@@ -466,6 +469,9 @@ ipc_proc_fork(struct proc *parent, struct proc *child)
 void
 ipc_proc_exit(struct proc *p)
 {
+  if(p->ipc_grant_in_use != 0)
+    panic("ipc_proc_exit: grant in use");
+
   // Wake all clients waiting in BLOCKED_REPLY for this server.
   cancel_all_pending_callers(p, EIPC_DEAD);
 
@@ -540,11 +546,55 @@ ipc_proc_kill(struct proc *p, int pid)
   release(&p->lock);
 }
 
-// Core send / call implementation.
+// Drain any active cross-space copies and clear call-scoped memory grants.
+// Caller must hold self->lock (with noff == 1).
+static void
+drain_and_clear_grants_locked(struct proc *self)
+{
+  while(self->ipc_grant_in_use > 0){
+    self->chan = &self->ipc_grant_in_use;
+    self->state = SLEEPING;
+    sched();
+    self->chan = 0;
+  }
+  self->ipc_ngrants = 0;
+  memset(self->ipc_grants, 0, sizeof(self->ipc_grants));
+}
+
+// Core send / call / call_grant implementation.
 static int
 do_ipc_send(struct proc *self, struct ipc_endpoint *ep, uint64 badge,
-            uint64 ureq_addr, int is_call, uint64 uresp_addr)
+            uint64 ureq_addr, int is_call, uint64 uresp_addr,
+            uint64 ugrants_addr, int ngrants)
 {
+  if(ngrants < 0 || ngrants > NIPC_GRANTS)
+    return EIPC_INVAL;
+  if(!is_call && ngrants > 0)
+    return EIPC_INVAL;
+  if(ngrants > 0 && ugrants_addr == 0)
+    return EIPC_INVAL;
+
+  struct ipc_grant kgrants[NIPC_GRANTS];
+  memset(kgrants, 0, sizeof(kgrants));
+  if(ngrants > 0){
+    if(copyin(self->pagetable, (char *)kgrants, ugrants_addr,
+              (uint64)ngrants * sizeof(struct ipc_grant)) < 0)
+      return EIPC_INVAL;
+    for(int i = 0; i < ngrants; i++){
+      kgrants[i]._pad = 0;
+      if((kgrants[i].flags & ~IPC_GRANT_ALL) != 0)
+        return EIPC_INVAL;
+      if(kgrants[i].flags == IPC_GRANT_NONE){
+        if(kgrants[i].len != 0)
+          return EIPC_INVAL;
+        kgrants[i].va = 0;
+      } else if(kgrants[i].len > 0){
+        if(kgrants[i].va >= MAXVA || (uint64)kgrants[i].len > MAXVA - kgrants[i].va)
+          return EIPC_INVAL;
+      }
+    }
+  }
+
   struct ipc_request_msg kmsg;
   if(copyin(self->pagetable, (char *)&kmsg, ureq_addr, sizeof(kmsg)) < 0)
     return EIPC_INVAL;
@@ -553,6 +603,15 @@ do_ipc_send(struct proc *self, struct ipc_endpoint *ep, uint64 badge,
   kmsg.badge = badge;
   kmsg.notify = 0;
   kmsg.rcvid = 0;
+  for(int i = 0; i < NIPC_GRANTS; i++){
+    if(i < ngrants){
+      kmsg.grant_len[i] = kgrants[i].len;
+      kmsg.grant_flags[i] = kgrants[i].flags;
+    } else {
+      kmsg.grant_len[i] = 0;
+      kmsg.grant_flags[i] = 0;
+    }
+  }
 
   acquire(&ep->lock);
   if(ep->recv_refs == 0){
@@ -574,7 +633,7 @@ do_ipc_send(struct proc *self, struct ipc_endpoint *ep, uint64 badge,
       return EIPC_OK;
     }
   } else {
-    // Fast path for ipc_call: find a waiting receiver with a free reply slot.
+    // Fast path for ipc_call / ipc_call_grant: find a waiting receiver with a free reply slot.
     struct proc *prev = 0;
     for(struct proc *srv = ep->recvq_head; srv != 0; prev = srv, srv = srv->ipc_qnext){
       lock_two_procs(self, srv);
@@ -600,6 +659,9 @@ do_ipc_send(struct proc *self, struct ipc_endpoint *ep, uint64 badge,
         ep->recvq_tail = prev;
       srv->ipc_qnext = 0;
 
+      memmove(self->ipc_grants, kgrants, sizeof(kgrants));
+      self->ipc_ngrants = ngrants;
+
       kmsg.rcvid = rcvid;
       srv->ipc_buf = kmsg;
       srv->ipc_wait_ep = 0;
@@ -614,6 +676,7 @@ do_ipc_send(struct proc *self, struct ipc_endpoint *ep, uint64 badge,
       release(&ep->lock);
       // Only self->lock is held here (noff == 1), satisfying sched().
       sched();
+      drain_and_clear_grants_locked(self);
       int ret = self->ipc_ret;
       struct ipc_reply_msg resp = self->ipc_reply_buf;
       release(&self->lock);
@@ -634,6 +697,10 @@ do_ipc_send(struct proc *self, struct ipc_endpoint *ep, uint64 badge,
     return EIPC_INTR;
   }
 
+  if(is_call){
+    memmove(self->ipc_grants, kgrants, sizeof(kgrants));
+    self->ipc_ngrants = ngrants;
+  }
   self->ipc_buf = kmsg;
   self->ipc_need_reply = is_call;
   self->ipc_wait_ep = ep;
@@ -644,6 +711,8 @@ do_ipc_send(struct proc *self, struct ipc_endpoint *ep, uint64 badge,
   release(&ep->lock);
   // Hold only self->lock across sched().
   sched();
+  if(is_call)
+    drain_and_clear_grants_locked(self);
   int ret = self->ipc_ret;
   struct ipc_reply_msg resp = self->ipc_reply_buf;
   release(&self->lock);
@@ -933,7 +1002,7 @@ sys_ipc_send(void)
   if(rc < 0)
     return rc;
 
-  return do_ipc_send(p, ep, badge, umsg, 0, 0);
+  return do_ipc_send(p, ep, badge, umsg, 0, 0, 0, 0);
 }
 
 uint64
@@ -972,7 +1041,134 @@ sys_ipc_call(void)
   if(rc < 0)
     return rc;
 
-  return do_ipc_send(p, ep, badge, ureq, 1, uresp);
+  return do_ipc_send(p, ep, badge, ureq, 1, uresp, 0, 0);
+}
+
+uint64
+sys_ipc_call_grant(void)
+{
+  int cap, ngrants;
+  uint64 ureq, uresp, ugrants;
+  argint(0, &cap);
+  argaddr(1, &ureq);
+  argaddr(2, &uresp);
+  argaddr(3, &ugrants);
+  argint(4, &ngrants);
+
+  if(ureq == 0 || uresp == 0)
+    return EIPC_INVAL;
+  if(ngrants < 0 || ngrants > NIPC_GRANTS)
+    return EIPC_INVAL;
+  if(ngrants > 0 && ugrants == 0)
+    return EIPC_INVAL;
+
+  struct proc *p = myproc();
+  struct ipc_endpoint *ep = 0;
+  uint64 badge = 0;
+  int rc = lookup_cap(p, cap, CAP_W, &ep, &badge);
+  if(rc < 0)
+    return rc;
+
+  return do_ipc_send(p, ep, badge, ureq, 1, uresp, ugrants, ngrants);
+}
+
+static int
+do_ipc_grant_copy(struct proc *self, uint64 rcvid, int gslot, int dir,
+                  uint64 offset, uint64 srv_va, uint64 len)
+{
+  if(rcvid == 0)
+    return EIPC_INVAL;
+  if(gslot < 0 || gslot >= NIPC_GRANTS)
+    return EIPC_INVAL;
+  if(dir != IPC_GRANT_TO_CALLER && dir != IPC_GRANT_FROM_CALLER)
+    return EIPC_INVAL;
+  if(len > 0 && (srv_va >= MAXVA || len > MAXVA - srv_va))
+    return EIPC_INVAL;
+
+  int rslot = (int)(rcvid & IPC_REPLY_MASK);
+  uint64 gen = rcvid >> IPC_REPLY_SHIFT;
+  if(gen == 0)
+    return EIPC_INVAL;
+
+  acquire(&self->lock);
+  struct proc *caller = 0;
+  if(self->ipc_replies[rslot].used && self->ipc_replies[rslot].gen == gen)
+    caller = self->ipc_replies[rslot].caller;
+  release(&self->lock);
+
+  if(caller == 0)
+    return EIPC_DEAD;
+
+  lock_two_procs(self, caller);
+  if(!self->ipc_replies[rslot].used ||
+     self->ipc_replies[rslot].gen != gen ||
+     self->ipc_replies[rslot].caller != caller ||
+     caller->state != BLOCKED_REPLY ||
+     caller->ipc_replier != self ||
+     caller->killed){
+    unlock_two_procs(self, caller);
+    return EIPC_DEAD;
+  }
+
+  if(gslot >= caller->ipc_ngrants){
+    unlock_two_procs(self, caller);
+    return EIPC_PERM;
+  }
+
+  struct ipc_grant *g = &caller->ipc_grants[gslot];
+  uint16 req_flag = (dir == IPC_GRANT_TO_CALLER) ? IPC_GRANT_W : IPC_GRANT_R;
+  if((g->flags & req_flag) == 0){
+    unlock_two_procs(self, caller);
+    return EIPC_PERM;
+  }
+  if(offset > (uint64)g->len || len > (uint64)g->len - offset){
+    unlock_two_procs(self, caller);
+    return EIPC_INVAL;
+  }
+  if(len == 0){
+    unlock_two_procs(self, caller);
+    return EIPC_OK;
+  }
+
+  uint64 cli_va = g->va + offset;
+  caller->ipc_grant_in_use++;
+  unlock_two_procs(self, caller);
+
+  int copy_rc;
+  if(dir == IPC_GRANT_TO_CALLER)
+    copy_rc = uvm_copy_between(caller, cli_va, self, srv_va, len);
+  else
+    copy_rc = uvm_copy_between(self, srv_va, caller, cli_va, len);
+
+  acquire(&caller->lock);
+  caller->ipc_grant_in_use--;
+  int need_wake = (caller->ipc_grant_in_use == 0 &&
+                   caller->state == SLEEPING &&
+                   caller->chan == &caller->ipc_grant_in_use);
+  release(&caller->lock);
+
+  if(need_wake)
+    wakeup(&caller->ipc_grant_in_use);
+
+  if(copy_rc == 0)
+    return EIPC_OK;
+  if(copy_rc == -2)
+    return EIPC_DEAD;
+  return EIPC_INVAL;
+}
+
+uint64
+sys_ipc_grant_copy(void)
+{
+  uint64 rcvid, offset, srv_va, len;
+  int gslot, dir;
+  argaddr(0, &rcvid);
+  argint(1, &gslot);
+  argint(2, &dir);
+  argaddr(3, &offset);
+  argaddr(4, &srv_va);
+  argaddr(5, &len);
+  return do_ipc_grant_copy(myproc(), rcvid, gslot, dir, offset, srv_va, len);
 }
 
 uint64

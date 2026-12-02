@@ -203,18 +203,17 @@ uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, uint64 xperm)
 }
 
 uint64
-vmfault(pagetable_t pagetable, uint64 va, int read)
+vmfault_proc(struct proc *p, uint64 va, int read)
 {
   char *mem;
-  struct proc *p = myproc();
   pte_t *pte;
 
   (void)read;
 
-  if(va >= MAXVA || va >= p->sz)
+  if(p == 0 || va >= MAXVA || va >= p->sz)
     return 0;
   va = PGROUNDDOWN(va);
-  pte = walk(pagetable, va, 0);
+  pte = walk(p->pagetable, va, 0);
   if(pte != 0 && (*pte & PTE_V) != 0){
     return 0;
   }
@@ -222,13 +221,23 @@ vmfault(pagetable_t pagetable, uint64 va, int read)
   if(mem == 0)
     return 0;
   memset(mem, 0, PGSIZE);
-  if(mappages(pagetable, va, PGSIZE, (uint64)mem,
+  if(mappages(p->pagetable, va, PGSIZE, (uint64)mem,
               PTE_P|PTE_W|PTE_PLV|PTE_MAT|PTE_D|PTE_NX) != 0){
     kfree(mem);
     return 0;
   }
-  tlbinit();
+  if(p == myproc())
+    tlbinit();
   return (uint64)mem;
+}
+
+uint64
+vmfault(pagetable_t pagetable, uint64 va, int read)
+{
+  struct proc *p = myproc();
+  if(p == 0 || p->pagetable != pagetable)
+    return 0;
+  return vmfault_proc(p, va, read);
 }
 
 uint64
@@ -445,4 +454,78 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
   } else {
     return -1;
   }
+}
+
+static char *
+uvm_resolve_kva(struct proc *p, uint64 va, int write)
+{
+  uint64 va0 = PGROUNDDOWN(va);
+  if(p == 0 || va0 >= MAXVA)
+    return 0;
+
+  pte_t *pte = walk(p->pagetable, va0, 0);
+  if(pte == 0 || (*pte & PTE_V) == 0){
+    if(vmfault_proc(p, va0, !write) == 0)
+      return 0;
+    pte = walk(p->pagetable, va0, 0);
+  } else if(write && (*pte & PTE_COW) && (*pte & PTE_W) == 0){
+    if(cow_alloc(p->pagetable, va0) == 0)
+      return 0;
+    pte = walk(p->pagetable, va0, 0);
+  }
+
+  if(pte == 0 || (*pte & PTE_V) == 0 || (*pte & PTE_PLV) == 0)
+    return 0;
+  if(write){
+    if((*pte & PTE_W) == 0 || (*pte & PTE_D) == 0)
+      return 0;
+  } else {
+    if((*pte & PTE_NR) != 0)
+      return 0;
+  }
+
+  return (char *)((PTE2PA(*pte) + (va - va0)) | DMWIN_MASK);
+}
+
+int
+uvm_copy_between(struct proc *dst_p, uint64 dst_va,
+                 struct proc *src_p, uint64 src_va, uint64 len)
+{
+  if(len == 0)
+    return 0;
+  if(dst_p == 0 || src_p == 0)
+    return -1;
+  if(dst_va >= MAXVA || len > MAXVA - dst_va)
+    return -1;
+  if(src_va >= MAXVA || len > MAXVA - src_va)
+    return -1;
+
+  struct proc *self = myproc();
+  struct proc *peer = (dst_p == self) ? src_p : dst_p;
+
+  while(len > 0){
+    if(peer != self && killed(peer))
+      return -2;
+
+    char *dst_kva = uvm_resolve_kva(dst_p, dst_va, 1);
+    if(dst_kva == 0)
+      return -1;
+    char *src_kva = uvm_resolve_kva(src_p, src_va, 0);
+    if(src_kva == 0)
+      return -1;
+
+    uint64 dst_rem = PGSIZE - (dst_va & (PGSIZE - 1));
+    uint64 src_rem = PGSIZE - (src_va & (PGSIZE - 1));
+    uint64 n = len;
+    if(n > dst_rem)
+      n = dst_rem;
+    if(n > src_rem)
+      n = src_rem;
+
+    memmove(dst_kva, src_kva, n);
+    len -= n;
+    dst_va += n;
+    src_va += n;
+  }
+  return 0;
 }

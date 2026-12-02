@@ -17,7 +17,7 @@
 static void
 test_cap_permissions_and_badge(void)
 {
-  printf("[1/8] testing capability rights & unforgeable badges... ");
+  printf("[1/10] testing capability rights & unforgeable badges... ");
 
   int master = ipc_ep_create();
   if(master < 0){
@@ -79,7 +79,7 @@ test_cap_permissions_and_badge(void)
 static void
 test_sync_send_recv_eof(void)
 {
-  printf("[2/8] testing sync send/recv & no-sender EOF... ");
+  printf("[2/10] testing sync send/recv & no-sender EOF... ");
 
   int master = ipc_ep_create();
   int recv_only = ipc_cap_mint(master, CAP_R, 0);
@@ -133,7 +133,7 @@ test_sync_send_recv_eof(void)
 static void
 test_concurrent_rpc(void)
 {
-  printf("[3/8] testing 4-client concurrent RPC (ipc_call + ipc_reply_recv)... ");
+  printf("[3/10] testing 4-client concurrent RPC (ipc_call + ipc_reply_recv)... ");
 
   const int NCLIENTS = 4;
   const int NITER = 150;
@@ -229,7 +229,7 @@ test_concurrent_rpc(void)
 static void
 test_chained_three_tier_rpc(void)
 {
-  printf("[4/8] testing 3-tier chained RPC (App -> FS -> Disk)... ");
+  printf("[4/10] testing 3-tier chained RPC (App -> FS -> Disk)... ");
 
   int fs_ep = ipc_ep_create();
   int disk_ep = ipc_ep_create();
@@ -316,7 +316,7 @@ test_chained_three_tier_rpc(void)
 static void
 test_kill_and_crash_recovery(void)
 {
-  printf("[5/8] testing kill() queue unlink & server crash recovery... ");
+  printf("[5/10] testing kill() queue unlink & server crash recovery... ");
 
   // Part A: Kill a client blocked in BLOCKED_SEND, verify endpoint stays healthy
   int ep = ipc_ep_create();
@@ -386,7 +386,7 @@ test_kill_and_crash_recovery(void)
 static void
 test_async_notifications(void)
 {
-  printf("[6/8] testing async notifications (coalescing & wakeup)... ");
+  printf("[6/10] testing async notifications (coalescing & wakeup)... ");
 
   int ep = ipc_ep_create();
   int notify_cap = ipc_cap_mint(ep, CAP_W, 0);
@@ -429,7 +429,7 @@ test_async_notifications(void)
 static void
 test_deferred_multi_reply_and_aba(void)
 {
-  printf("[7/8] testing multi-slot rcvid (out-of-order, ABA & full-table)... ");
+  printf("[7/10] testing multi-slot rcvid (out-of-order, ABA & full-table)... ");
 
   // Part A: Receive 3 concurrent ipc_calls WITHOUT replying, then reply in reverse order
   int ep = ipc_ep_create();
@@ -597,7 +597,7 @@ test_deferred_multi_reply_and_aba(void)
 static void
 test_irq_routing_and_bench(void)
 {
-  printf("[8/8] testing IRQ bind/enable/ack/disable/unbind & RPC benchmark... ");
+  printf("[8/10] testing IRQ bind/enable/ack/disable/unbind & RPC benchmark... ");
 
   int ep = ipc_ep_create();
   const uint64 TIMER_BIT = (1ULL << 16);
@@ -698,30 +698,410 @@ test_irq_routing_and_bench(void)
   pipe(c2p);
   int ppid = fork();
   if(ppid == 0){
+    close(p2c[1]);
+    close(c2p[0]);
     struct ipc_request_msg rbuf;
     struct ipc_reply_msg wbuf;
     memset(&wbuf, 0, sizeof(wbuf));
     for(int i = 0; i < BENCH_N; i++){
-      read(p2c[0], &rbuf, sizeof(rbuf));
-      write(c2p[1], &wbuf, sizeof(wbuf));
+      int got = 0;
+      while(got < (int)sizeof(rbuf)){
+        int n = read(p2c[0], (char *)&rbuf + got, sizeof(rbuf) - got);
+        if(n <= 0)
+          exit(1);
+        got += n;
+      }
+      ASSERT_EQ(write(c2p[1], &wbuf, sizeof(wbuf)), (int)sizeof(wbuf), "pipe child write");
     }
+    close(p2c[0]);
+    close(c2p[1]);
     exit(0);
   }
+  close(p2c[0]);
+  close(c2p[1]);
   int t1 = uptime();
   struct ipc_request_msg wbuf;
   struct ipc_reply_msg rbuf;
   memset(&wbuf, 0, sizeof(wbuf));
   for(int i = 0; i < BENCH_N; i++){
-    write(p2c[1], &wbuf, sizeof(wbuf));
-    read(c2p[0], &rbuf, sizeof(rbuf));
+    ASSERT_EQ(write(p2c[1], &wbuf, sizeof(wbuf)), (int)sizeof(wbuf), "pipe parent write");
+    int got = 0;
+    while(got < (int)sizeof(rbuf)){
+      int n = read(c2p[0], (char *)&rbuf + got, sizeof(rbuf) - got);
+      if(n <= 0)
+        break;
+      got += n;
+    }
+    ASSERT_EQ(got, (int)sizeof(rbuf), "pipe parent read");
   }
   int pipe_ticks = uptime() - t1;
-  close(p2c[0]); close(p2c[1]); close(c2p[0]); close(c2p[1]);
+  close(p2c[1]);
+  close(c2p[0]);
   wait(0);
 
   printf("benchmark (%d round-trips, %dB req / %dB resp): ipc_call=%d ticks, pipe=%d ticks\n",
          BENCH_N, (int)sizeof(struct ipc_request_msg), (int)sizeof(struct ipc_reply_msg),
          ipc_ticks, pipe_ticks);
+}
+
+// 9. Test ipc_call_grant multi-slot grants, unaligned cross-page streaming, & nested FS staging
+static void
+test_call_grant_multi_slot_and_fs_pipeline(void)
+{
+  printf("[9/10] testing ipc_call_grant multi-slot grants & nested FS read pipeline... ");
+
+  const uint LEN = 8192 + 373; // Spans 3 pages at unaligned offsets
+  int ep = ipc_ep_create();
+  int cli_cap = ipc_cap_mint(ep, CAP_W, 0xABCD);
+
+  int srv_pid = fork();
+  if(srv_pid == 0){
+    ipc_close(cli_cap);
+    struct ipc_request_msg req;
+    struct ipc_reply_msg rep;
+    ASSERT_EQ(ipc_recv(ep, &req), EIPC_OK, "multi-grant srv recv");
+    ASSERT_EQ(req.badge, 0xABCD, "multi-grant badge");
+    ASSERT_EQ(req.grant_len[0], LEN, "slot 0 len");
+    ASSERT_EQ(req.grant_flags[0], IPC_GRANT_R, "slot 0 flags");
+    ASSERT_EQ(req.grant_len[1], 0, "slot 1 sparse len");
+    ASSERT_EQ(req.grant_flags[1], IPC_GRANT_NONE, "slot 1 sparse flags");
+    ASSERT_EQ(req.grant_len[2], LEN, "slot 2 len");
+    ASSERT_EQ(req.grant_flags[2], IPC_GRANT_W, "slot 2 flags");
+    ASSERT_EQ(req.grant_len[3], 64, "slot 3 len");
+    ASSERT_EQ(req.grant_flags[3], IPC_GRANT_R | IPC_GRANT_W, "slot 3 RW flags");
+
+    // Stream from caller grant[0] -> transform -> caller grant[2] in 1000-byte chunks
+    uchar *chunk = (uchar *)sbrk(4096);
+    uint64 checksum = 0;
+    for(uint off = 0; off < LEN; ){
+      uint n = LEN - off;
+      if(n > 1000)
+        n = 1000;
+      ASSERT_EQ(ipc_grant_read(req.rcvid, 0, chunk, off, n), EIPC_OK, "chunk read slot 0");
+      for(uint i = 0; i < n; i++){
+        checksum += chunk[i];
+        chunk[i] ^= 0x5A;
+      }
+      ASSERT_EQ(ipc_grant_write(req.rcvid, 2, off, chunk, n), EIPC_OK, "chunk write slot 2");
+      off += n;
+    }
+
+    // Read-modify-write slot 3 in place
+    uchar rw[64];
+    ASSERT_EQ(ipc_grant_read(req.rcvid, 3, rw, 0, 64), EIPC_OK, "read slot 3");
+    for(int i = 0; i < 64; i++)
+      rw[i] = (uchar)(rw[i] + 3);
+    ASSERT_EQ(ipc_grant_write(req.rcvid, 3, 0, rw, 64), EIPC_OK, "write slot 3");
+
+    memset(&rep, 0, sizeof(rep));
+    rep.status = (int)LEN;
+    rep.data[0] = checksum; // Inline scalar uint64 output
+    ASSERT_EQ(ipc_reply(req.rcvid, &rep), EIPC_OK, "multi-grant reply");
+    ipc_close(ep);
+    exit(0);
+  }
+  ipc_close(ep);
+
+  char *raw_in = sbrk(LEN + 128);
+  char *raw_out = sbrk(LEN + 128);
+  uchar *in_buf = (uchar *)(raw_in + 37);   // Unaligned start
+  uchar *out_buf = (uchar *)(raw_out + 91); // Distinct unaligned start
+  uchar rw_buf[64];
+
+  uint64 expected_sum = 0;
+  for(uint i = 0; i < LEN; i++){
+    in_buf[i] = (uchar)((i * 31 + 17) & 0xFF);
+    expected_sum += in_buf[i];
+    out_buf[i] = 0;
+  }
+  for(int i = 0; i < 64; i++)
+    rw_buf[i] = (uchar)i;
+
+  struct ipc_grant grants[4] = {
+    [0] = { .va = (uint64)in_buf,  .len = LEN, .flags = IPC_GRANT_R },
+    [1] = { .va = 0,               .len = 0,   .flags = IPC_GRANT_NONE },
+    [2] = { .va = (uint64)out_buf, .len = LEN, .flags = IPC_GRANT_W },
+    [3] = { .va = (uint64)rw_buf,  .len = 64,  .flags = IPC_GRANT_R | IPC_GRANT_W },
+  };
+  struct ipc_request_msg req;
+  struct ipc_reply_msg resp;
+  memset(&req, 0, sizeof(req));
+  req.tag = 0x100;
+
+  ASSERT_EQ(ipc_call_grant(cli_cap, &req, &resp, grants, 4), EIPC_OK, "client ipc_call_grant");
+  ASSERT_EQ(resp.status, (int)LEN, "reply byte count");
+  ASSERT_EQ(resp.data[0], expected_sum, "inline uint64 scalar checksum");
+
+  for(uint i = 0; i < LEN; i++)
+    ASSERT_EQ(out_buf[i], (uchar)(in_buf[i] ^ 0x5A), "transformed byte mismatch");
+  for(int i = 0; i < 64; i++)
+    ASSERT_EQ(rw_buf[i], (uchar)(i + 3), "rw slot mismatch");
+
+  sbrk(-(int)(2 * (LEN + 128)));
+  ipc_close(cli_cap);
+  int st = 0;
+  wait(&st);
+  ASSERT_EQ(st, 0, "multi-grant srv exit");
+
+  // Nested 2-hop FS read simulation (App -> vfsd [4KB stage + f->off] -> ext2d) with short EOF
+  int vfs_ep = ipc_ep_create();
+  int ext2_ep = ipc_ep_create();
+  int vfs_cli = ipc_cap_mint(vfs_ep, CAP_W, 1);
+  int ext2_cli = ipc_cap_mint(ext2_ep, CAP_W, 2);
+
+  if(fork() == 0){
+    // ext2d: holds a 5000-byte file; serves reads up to EOF
+    ipc_close(vfs_ep); ipc_close(vfs_cli); ipc_close(ext2_cli);
+    const uint FILE_SZ = 5000;
+    uchar *disk_blk = (uchar *)sbrk(4096);
+    for(;;){
+      struct ipc_request_msg ereq;
+      struct ipc_reply_msg erep;
+      if(ipc_recv(ext2_ep, &ereq) != EIPC_OK)
+        break;
+      if(ereq.tag == 99){
+        memset(&erep, 0, sizeof(erep));
+        ipc_reply(ereq.rcvid, &erep);
+        break;
+      }
+      uint off = (uint)ereq.data[0];
+      uint req_n = ereq.grant_len[0];
+      uint avail = (off < FILE_SZ) ? (FILE_SZ - off) : 0;
+      uint n = (req_n < avail) ? req_n : avail;
+      for(uint i = 0; i < n; i++)
+        disk_blk[i] = (uchar)(((off + i) * 7 + 3) & 0xFF);
+      if(n > 0)
+        ASSERT_EQ(ipc_grant_write(ereq.rcvid, 0, 0, disk_blk, n), EIPC_OK, "ext2d write vfsd");
+      memset(&erep, 0, sizeof(erep));
+      erep.status = (int)n;
+      ASSERT_EQ(ipc_reply(ereq.rcvid, &erep), EIPC_OK, "ext2d reply vfsd");
+    }
+    ipc_close(ext2_ep);
+    exit(0);
+  }
+
+  if(fork() == 0){
+    // vfsd: owns f_off, stages 4KB chunks from ext2d, writes caller grant, updates f_off
+    ipc_close(vfs_cli); ipc_close(ext2_ep);
+    uint64 f_off = 0;
+    uchar *stage = (uchar *)sbrk(4096);
+    struct ipc_request_msg vreq, ereq;
+    struct ipc_reply_msg vrep, eresp;
+
+    ASSERT_EQ(ipc_recv(vfs_ep, &vreq), EIPC_OK, "vfsd recv read");
+    uint want = vreq.grant_len[0];
+    uint done = 0;
+    while(done < want){
+      uint chunk_n = want - done;
+      if(chunk_n > 4096)
+        chunk_n = 4096;
+      struct ipc_grant sgrant = { .va = (uint64)stage, .len = chunk_n, .flags = IPC_GRANT_W };
+      memset(&ereq, 0, sizeof(ereq));
+      ereq.tag = 1;
+      ereq.data[0] = f_off;
+      ASSERT_EQ(ipc_call_grant(ext2_cli, &ereq, &eresp, &sgrant, 1), EIPC_OK, "vfsd->ext2d call_grant");
+      if(eresp.status <= 0)
+        break;
+      uint got = (uint)eresp.status;
+      ASSERT_EQ(ipc_grant_write(vreq.rcvid, 0, done, stage, got), EIPC_OK, "vfsd->app grant_write");
+      f_off += got;
+      done += got;
+      if(got < chunk_n)
+        break; // Short read at EOF!
+    }
+    memset(&vrep, 0, sizeof(vrep));
+    vrep.status = (int)done;
+    vrep.data[0] = f_off; // Expose updated f_off so test verifies post-processing
+    ASSERT_EQ(ipc_reply(vreq.rcvid, &vrep), EIPC_OK, "vfsd reply app");
+
+    memset(&ereq, 0, sizeof(ereq));
+    ereq.tag = 99;
+    ipc_call(ext2_cli, &ereq, &eresp);
+    ipc_close(ext2_cli);
+    ipc_close(vfs_ep);
+    exit(0);
+  }
+
+  ipc_close(vfs_ep); ipc_close(ext2_ep); ipc_close(ext2_cli);
+  uchar *app_buf = (uchar *)sbrk(8192);
+  memset(app_buf, 0xEE, 8192);
+  struct ipc_grant agrant = { .va = (uint64)app_buf, .len = 8192, .flags = IPC_GRANT_W };
+  memset(&req, 0, sizeof(req));
+  req.tag = 1;
+  ASSERT_EQ(ipc_call_grant(vfs_cli, &req, &resp, &agrant, 1), EIPC_OK, "app->vfsd read");
+  ASSERT_EQ(resp.status, 5000, "EOF short read byte count");
+  ASSERT_EQ(resp.data[0], 5000, "vfsd f->off updated accurately after short read");
+  for(uint i = 0; i < 5000; i++)
+    ASSERT_EQ(app_buf[i], (uchar)((i * 7 + 3) & 0xFF), "nested FS byte content");
+  ASSERT_EQ(app_buf[5000], 0xEE, "bytes past EOF untouched");
+
+  sbrk(-8192);
+  ipc_close(vfs_cli);
+  wait(&st); ASSERT_EQ(st, 0, "tier child 1");
+  wait(&st); ASSERT_EQ(st, 0, "tier child 2");
+  printf("OK\n");
+}
+
+static char cow_shared_page[4096] __attribute__((aligned(4096)));
+
+// 10. Test ipc_grant_copy safety: permissions, bounds, .text protection, lazy sbrk, COW, & kill race
+static void
+test_ipc_grant_safety_cow_lazy_and_kill(void)
+{
+  printf("[10/10] testing ipc_grant guards, lazy sbrk, COW split & kill race... ");
+
+  int ep = ipc_ep_create();
+  int cli_cap = ipc_cap_mint(ep, CAP_W, 1);
+
+  int srv = fork();
+  if(srv == 0){
+    ipc_close(cli_cap);
+    struct ipc_request_msg m;
+    struct ipc_reply_msg r;
+    uchar tmp[64];
+    memset(tmp, 0x77, sizeof(tmp));
+
+    // Case 1: Plain ipc_call attempting to forge grant_len/grant_flags
+    ASSERT_EQ(ipc_recv(ep, &m), EIPC_OK, "case1 recv");
+    ASSERT_EQ(m.grant_len[0], 0, "forged grant_len wiped by kernel");
+    ASSERT_EQ(m.grant_flags[0], 0, "forged grant_flags wiped by kernel");
+    ASSERT_EQ(ipc_grant_write(m.rcvid, 0, 0, tmp, 8), EIPC_PERM, "ungranted slot rejected");
+    memset(&r, 0, sizeof(r));
+    ipc_reply(m.rcvid, &r);
+
+    // Case 2: Direction permission, bounds overflow, and read-only .text target
+    ASSERT_EQ(ipc_recv(ep, &m), EIPC_OK, "case2 recv");
+    ASSERT_EQ(ipc_grant_write(m.rcvid, 0, 0, tmp, 8), EIPC_PERM, "write to R-only slot rejected");
+    ASSERT_EQ(ipc_grant_read(m.rcvid, 1, tmp, 0, 8), EIPC_PERM, "read from W-only slot rejected");
+    ASSERT_EQ(ipc_grant_write(m.rcvid, 1, 29, tmp, 4), EIPC_INVAL, "past-end write rejected");
+    ASSERT_EQ(ipc_grant_write(m.rcvid, 1, ~0ULL, tmp, 1), EIPC_INVAL, "u64 overflow offset rejected");
+    ASSERT_EQ(ipc_grant_write(m.rcvid, 1, 32, tmp, 0), EIPC_OK, "zero-len at boundary allowed");
+    ASSERT_EQ(ipc_grant_write(m.rcvid, 2, 0, tmp, 16), EIPC_INVAL, "write over read-only .text rejected");
+    ipc_reply(m.rcvid, &r);
+
+    // Case 3: Lazy sbrk & COW shared page target
+    ASSERT_EQ(ipc_recv(ep, &m), EIPC_OK, "case3 recv");
+    uchar *pat = (uchar *)sbrk(4096);
+    memset(pat, 0xA5, 4096);
+    ASSERT_EQ(ipc_grant_write(m.rcvid, 0, 0, pat, 4096), EIPC_OK, "write into lazy sbrk page");
+    ASSERT_EQ(ipc_grant_write(m.rcvid, 1, 0, pat, 4096), EIPC_OK, "write into COW shared page");
+    ipc_reply(m.rcvid, &r);
+
+    ipc_close(ep);
+    exit(0);
+  }
+  ipc_close(ep);
+
+  // Client Case 1: forge grant_len / grant_flags on ipc_call, and reject invalid ngrants
+  struct ipc_request_msg req;
+  struct ipc_reply_msg resp;
+  memset(&req, 0, sizeof(req));
+  req.tag = 1;
+  req.grant_len[0] = 4096;
+  req.grant_flags[0] = IPC_GRANT_W;
+  ASSERT_EQ(ipc_call(cli_cap, &req, &resp), EIPC_OK, "case1 call");
+  ASSERT_EQ(ipc_call_grant(cli_cap, &req, &resp, 0, 1), EIPC_INVAL, "null grants with ngrants=1 rejected");
+  ASSERT_EQ(ipc_call_grant(cli_cap, &req, &resp, (struct ipc_grant *)&req, NIPC_GRANTS + 1),
+            EIPC_INVAL, "ngrants > NIPC_GRANTS rejected");
+
+  // Client Case 2: R-only slot 0, W-only slot 1, read-only .text slot 2
+  uchar rbuf[32], wbuf[32];
+  uint64 text_va = (uint64)test_cap_permissions_and_badge;
+  uint64 text_head = *(volatile uint64 *)text_va;
+  struct ipc_grant c2_grants[3] = {
+    [0] = { .va = (uint64)rbuf, .len = 32, .flags = IPC_GRANT_R },
+    [1] = { .va = (uint64)wbuf, .len = 32, .flags = IPC_GRANT_W },
+    [2] = { .va = text_va,      .len = 32, .flags = IPC_GRANT_W },
+  };
+  ASSERT_EQ(ipc_call_grant(cli_cap, &req, &resp, c2_grants, 3), EIPC_OK, "case2 call_grant");
+  ASSERT_EQ(*(volatile uint64 *)text_va, text_head, ".text remained intact");
+
+  // Client Case 3: fork child passes unmapped sbrklazy page + COW page inherited from parent
+  memset(cow_shared_page, 0x3C, sizeof(cow_shared_page));
+  int cpid = fork();
+  if(cpid == 0){
+    char *lazy = sbrklazy(4096); // Unmapped in child pagetable!
+    struct ipc_grant c3_grants[2] = {
+      [0] = { .va = (uint64)lazy,            .len = 4096, .flags = IPC_GRANT_W },
+      [1] = { .va = (uint64)cow_shared_page, .len = 4096, .flags = IPC_GRANT_W },
+    };
+    ASSERT_EQ(ipc_call_grant(cli_cap, &req, &resp, c3_grants, 2), EIPC_OK, "case3 child call_grant");
+    for(int i = 0; i < 4096; i++){
+      ASSERT_EQ((uchar)lazy[i], 0xA5, "lazy page filled by ipc_grant_write");
+      ASSERT_EQ((uchar)cow_shared_page[i], 0xA5, "child COW page updated");
+    }
+    ipc_close(cli_cap);
+    exit(0);
+  }
+  int st = 0;
+  wait(&st);
+  ASSERT_EQ(st, 0, "case3 child exit");
+  for(int i = 0; i < 4096; i++)
+    ASSERT_EQ((uchar)cow_shared_page[i], 0x3C, "parent COW page isolated from ipc_grant_write");
+
+  ipc_close(cli_cap);
+  wait(&st);
+  ASSERT_EQ(st, 0, "safety srv exit");
+
+  // Case 4: Concurrent kill() race while server is actively copying 64 KiB into client
+  int race_ep = ipc_ep_create();
+  int race_cli = ipc_cap_mint(race_ep, CAP_W, 9);
+  int race_srv = fork();
+  if(race_srv == 0){
+    ipc_close(race_cli);
+    uchar *page = (uchar *)sbrk(4096);
+    memset(page, 0x55, 4096);
+    struct ipc_request_msg m;
+    struct ipc_reply_msg r;
+    memset(&r, 0, sizeof(r));
+    while(ipc_recv(race_ep, &m) == EIPC_OK){
+      if(m.tag == 99){
+        ipc_reply(m.rcvid, &r);
+        break;
+      }
+      int dead = 0;
+      for(int pass = 0; pass < 16 && !dead; pass++){
+        for(uint off = 0; off < m.grant_len[0]; off += 4096){
+          int rc = ipc_grant_write(m.rcvid, 0, off, page, 4096);
+          if(rc == EIPC_DEAD){
+            dead = 1;
+            break;
+          }
+          ASSERT_EQ(rc, EIPC_OK, "race ipc_grant_write");
+        }
+      }
+      ipc_reply(m.rcvid, &r); // May return EIPC_OK or EIPC_DEAD if killed
+    }
+    ipc_close(race_ep);
+    exit(0);
+  }
+  ipc_close(race_ep);
+
+  for(int iter = 0; iter < 16; iter++){
+    int v = fork();
+    if(v == 0){
+      char *big = sbrklazy(65536);
+      struct ipc_grant g = { .va = (uint64)big, .len = 65536, .flags = IPC_GRANT_W };
+      struct ipc_request_msg vreq;
+      struct ipc_reply_msg vresp;
+      memset(&vreq, 0, sizeof(vreq));
+      vreq.tag = 1;
+      ipc_call_grant(race_cli, &vreq, &vresp, &g, 1);
+      exit(0);
+    }
+    if(iter & 1)
+      pause(1);
+    kill(v);
+    wait(0);
+  }
+
+  memset(&req, 0, sizeof(req));
+  req.tag = 99;
+  ASSERT_EQ(ipc_call(race_cli, &req, &resp), EIPC_OK, "race srv still alive after kills");
+  ipc_close(race_cli);
+  wait(&st);
+  ASSERT_EQ(st, 0, "race srv exit");
+  printf("OK\n");
 }
 
 int
@@ -736,6 +1116,8 @@ main(void)
   test_async_notifications();
   test_deferred_multi_reply_and_aba();
   test_irq_routing_and_bench();
+  test_call_grant_multi_slot_and_fs_pipeline();
+  test_ipc_grant_safety_cow_lazy_and_kill();
   printf("=== ALL IPC TESTS PASSED! ===\n");
   exit(0);
 }

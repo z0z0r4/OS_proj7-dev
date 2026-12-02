@@ -1,6 +1,7 @@
 #define SBRK_ERROR ((char *)-1)
 
 struct stat;
+struct ipc_grant;
 struct ipc_request_msg;
 struct ipc_reply_msg;
 
@@ -36,9 +37,24 @@ int ipc_close(int cap);
 int ipc_send(int cap, const struct ipc_request_msg *msg);
 int ipc_recv(int cap, struct ipc_request_msg *msg);
 int ipc_call(int cap, const struct ipc_request_msg *req, struct ipc_reply_msg *resp);
+int ipc_call_grant(int cap, const struct ipc_request_msg *req, struct ipc_reply_msg *resp,
+                   const struct ipc_grant *grants, int ngrants);
+int ipc_grant_copy(uint64 rcvid, int slot, int dir, uint64 offset, void *srv_va, uint64 len);
 int ipc_reply(uint64 rcvid, const struct ipc_reply_msg *reply);
 int ipc_reply_recv(int recv_cap, uint64 rcvid, const struct ipc_reply_msg *reply, struct ipc_request_msg *next_req);
 int ipc_notify(int cap, uint64 bits);
+
+static inline int
+ipc_grant_write(uint64 rcvid, int slot, uint64 dst_off, const void *src, uint64 len)
+{
+  return ipc_grant_copy(rcvid, slot, 0, dst_off, (void *)src, len);
+}
+
+static inline int
+ipc_grant_read(uint64 rcvid, int slot, void *dst, uint64 src_off, uint64 len)
+{
+  return ipc_grant_copy(rcvid, slot, 1, src_off, dst, len);
+}
 
 // user-space IRQ routing system calls (irq.c)
 int irq_bind(int irq, int cap, uint64 bit);

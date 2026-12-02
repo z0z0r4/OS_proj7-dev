@@ -59,6 +59,8 @@ entry("ipc_call");
 entry("ipc_reply");
 entry("ipc_reply_recv");
 entry("ipc_notify");
+entry("ipc_call_grant");
+entry("ipc_grant_copy");
 entry("irq_bind");
 entry("irq_unbind");
 entry("irq_enable");
