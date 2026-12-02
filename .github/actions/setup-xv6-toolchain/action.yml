@@ -4,6 +4,10 @@ description: Install RISC-V, LoongArch64, e2fsprogs, and QEMU dependencies match
 runs:
   using: composite
   steps:
+    - name: Use archive.ubuntu.com APT mirror
+      shell: bash
+      run: sudo sed -i 's|mirror+file:/etc/apt/apt-mirrors.txt|http://archive.ubuntu.com/ubuntu/|g' /etc/apt/sources.list.d/ubuntu.sources
+
     - name: Install and cache cross-toolchains and QEMU
       uses: awalsh128/cache-apt-pkgs-action@v2
       with:
@@ -13,7 +17,7 @@ runs:
           gcc-riscv64-linux-gnu
           gcc-14-loongarch64-linux-gnu
           qemu-system-misc qemu-utils
-        version: 1.1
+        version: 1.0
 
     - name: Verify toolchain environment
       shell: bash
