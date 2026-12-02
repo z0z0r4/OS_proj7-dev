@@ -13,9 +13,10 @@ runs:
           gcc-riscv64-linux-gnu
           gcc-14-loongarch64-linux-gnu
           qemu-system-misc qemu-utils
-        version: 1.0
-        execute_install_scripts: true
+        version: 1.1
 
     - name: Verify toolchain environment
       shell: bash
-      run: bash tests/check_env.sh
+      run: |
+        sudo ldconfig
+        bash tests/check_env.sh
