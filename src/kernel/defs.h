@@ -1,9 +1,7 @@
 struct buf;
 struct context;
-struct file;
 struct inode;
 struct mount;
-struct pipe;
 struct proc;
 struct spinlock;
 struct sleeplock;
@@ -12,7 +10,6 @@ struct superblock;
 struct ipc_endpoint;
 struct ipc_request_msg;
 struct ipc_reply_msg;
-struct ipc_grant;
 struct initramfs_entry;
 struct dev_info;
 
@@ -58,9 +55,6 @@ void            extioi_enable_irq(int);
 void            extioi_disable_irq(int);
 void            extioiinit(void);
 
-// cons_proxy.c
-void            cons_proxy_init(void);
-
 // early_uart.c
 void            early_uart_init(void);
 void            early_uart_putc(int);
@@ -69,14 +63,9 @@ void            early_uart_puts(const char*);
 // exec.c
 int             kexec(char*, char**);
 
-// file.c
-struct file*    filealloc(void);
-void            fileclose(struct file*);
-struct file*    filedup(struct file*);
-void            fileinit(void);
-int             fileread(struct file*, uint64, int n);
-int             filestat(struct file*, uint64 addr);
-int             filewrite(struct file*, uint64, int n);
+// kfs_tmp.c / sysfile.c
+void            kfs_tmp_init(void);
+struct inode*   fs_create(char*, short, short, short);
 
 // fs.c
 void            fsinit(int);
@@ -138,12 +127,6 @@ void            log_write(struct buf*);
 void            begin_op(void);
 void            end_op(void);
 
-// pipe.c
-int             pipealloc(struct file**, struct file**);
-void            pipeclose(struct pipe*, int);
-int             piperead(struct pipe*, uint64, int);
-int             pipewrite(struct pipe*, uint64, int);
-
 // printf.c
 int             printf(char*, ...) __attribute__ ((format (printf, 1, 2)));
 void            panic(char*) __attribute__((noreturn));
@@ -156,6 +139,7 @@ int             kfork(void);
 int             kfork_svc(void);
 int             proc_hook_register(int);
 int             proc_hook_unregister(void);
+struct inode*   proc_dup_cwd(int);
 int             growproc(int);
 void            proc_mapstacks(pagetable_t);
 pagetable_t     proc_pagetable(struct proc *);
@@ -270,11 +254,9 @@ int             ipc_cap_resolve(struct proc *, int, uint32, struct ipc_endpoint 
 int             ipc_ep_attach_source(struct ipc_endpoint *, uint64);
 void            ipc_ep_detach_source(struct ipc_endpoint *);
 void            ipc_ep_notify(struct ipc_endpoint *, uint64);
-int             ipc_cap_retain_send(struct proc *, int, struct ipc_endpoint **, uint64 *, uint64 *);
 int             ipc_ep_retain_send(struct ipc_endpoint *, uint64);
 void            ipc_ep_release_send(struct ipc_endpoint *);
 int             ipc_kcall(struct ipc_endpoint *, uint64, uint64, const struct ipc_request_msg *, struct ipc_reply_msg *);
-int             ipc_kcall_grant(struct ipc_endpoint *, uint64, uint64, const struct ipc_request_msg *, struct ipc_reply_msg *, const struct ipc_grant *, int);
 
 // irq.c
 void            irqinit(void);

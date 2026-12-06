@@ -83,24 +83,17 @@ argstr(int n, char *buf, int max)
 extern uint64 sys_fork(void);
 extern uint64 sys_exit(void);
 extern uint64 sys_wait(void);
-extern uint64 sys_pipe(void);
-extern uint64 sys_read(void);
 extern uint64 sys_kill(void);
 extern uint64 sys_exec(void);
-extern uint64 sys_fstat(void);
 extern uint64 sys_chdir(void);
-extern uint64 sys_dup(void);
 extern uint64 sys_getpid(void);
 extern uint64 sys_sbrk(void);
 extern uint64 sys_pause(void);
 extern uint64 sys_uptime(void);
-extern uint64 sys_open(void);
-extern uint64 sys_write(void);
 extern uint64 sys_mknod(void);
 extern uint64 sys_unlink(void);
 extern uint64 sys_link(void);
 extern uint64 sys_mkdir(void);
-extern uint64 sys_close(void);
 extern uint64 sys_mount(void);
 extern uint64 sys_umount(void);
 extern uint64 sys_ipc_ep_create(void);
@@ -122,64 +115,57 @@ extern uint64 sys_irq_ack(void);
 extern uint64 sys_dvmmap(void);
 extern uint64 sys_dvmunmap(void);
 extern uint64 sys_devinfo(void);
-extern uint64 sys_dev_register(void);
 extern uint64 sys_procdump(void);
 extern uint64 sys_fork_svc(void);
 extern uint64 sys_irq_grant(void);
 extern uint64 sys_proc_hook_register(void);
 extern uint64 sys_proc_hook_unregister(void);
+extern uint64 sys_kfs_cmd(void);
 
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
 static uint64 (*syscalls[])(void) = {
-[SYS_fork]           sys_fork,
-[SYS_exit]           sys_exit,
-[SYS_wait]           sys_wait,
-[SYS_pipe]           sys_pipe,
-[SYS_read]           sys_read,
-[SYS_kill]           sys_kill,
-[SYS_exec]           sys_exec,
-[SYS_fstat]          sys_fstat,
-[SYS_chdir]          sys_chdir,
-[SYS_dup]            sys_dup,
-[SYS_getpid]         sys_getpid,
-[SYS_sbrk]           sys_sbrk,
-[SYS_pause]          sys_pause,
-[SYS_uptime]         sys_uptime,
-[SYS_open]           sys_open,
-[SYS_write]          sys_write,
-[SYS_mknod]          sys_mknod,
-[SYS_unlink]         sys_unlink,
-[SYS_link]           sys_link,
-[SYS_mkdir]          sys_mkdir,
-[SYS_close]          sys_close,
-[SYS_mount]          sys_mount,
-[SYS_umount]         sys_umount,
-[SYS_ipc_ep_create]  sys_ipc_ep_create,
-[SYS_ipc_cap_mint]   sys_ipc_cap_mint,
-[SYS_ipc_close]      sys_ipc_close,
-[SYS_ipc_send]       sys_ipc_send,
-[SYS_ipc_recv]       sys_ipc_recv,
-[SYS_ipc_call]       sys_ipc_call,
-[SYS_ipc_reply]      sys_ipc_reply,
-[SYS_ipc_reply_recv] sys_ipc_reply_recv,
-[SYS_ipc_notify]     sys_ipc_notify,
-[SYS_irq_bind]       sys_irq_bind,
-[SYS_irq_unbind]     sys_irq_unbind,
-[SYS_irq_enable]     sys_irq_enable,
-[SYS_irq_disable]    sys_irq_disable,
-[SYS_irq_ack]        sys_irq_ack,
-[SYS_ipc_call_grant] sys_ipc_call_grant,
-[SYS_ipc_grant_copy] sys_ipc_grant_copy,
-[SYS_dvmmap]         sys_dvmmap,
-[SYS_dvmunmap]       sys_dvmunmap,
-[SYS_devinfo]        sys_devinfo,
-[SYS_dev_register]   sys_dev_register,
-[SYS_procdump]       sys_procdump,
-[SYS_fork_svc]       sys_fork_svc,
-[SYS_irq_grant]      sys_irq_grant,
+[SYS_fork]               sys_fork,
+[SYS_exit]               sys_exit,
+[SYS_wait]               sys_wait,
+[SYS_kill]               sys_kill,
+[SYS_exec]               sys_exec,
+[SYS_chdir]              sys_chdir,
+[SYS_getpid]             sys_getpid,
+[SYS_sbrk]               sys_sbrk,
+[SYS_pause]              sys_pause,
+[SYS_uptime]             sys_uptime,
+[SYS_mknod]              sys_mknod,
+[SYS_unlink]             sys_unlink,
+[SYS_link]               sys_link,
+[SYS_mkdir]              sys_mkdir,
+[SYS_mount]              sys_mount,
+[SYS_umount]             sys_umount,
+[SYS_ipc_ep_create]      sys_ipc_ep_create,
+[SYS_ipc_cap_mint]       sys_ipc_cap_mint,
+[SYS_ipc_close]          sys_ipc_close,
+[SYS_ipc_send]           sys_ipc_send,
+[SYS_ipc_recv]           sys_ipc_recv,
+[SYS_ipc_call]           sys_ipc_call,
+[SYS_ipc_reply]          sys_ipc_reply,
+[SYS_ipc_reply_recv]     sys_ipc_reply_recv,
+[SYS_ipc_notify]         sys_ipc_notify,
+[SYS_irq_bind]           sys_irq_bind,
+[SYS_irq_unbind]         sys_irq_unbind,
+[SYS_irq_enable]         sys_irq_enable,
+[SYS_irq_disable]        sys_irq_disable,
+[SYS_irq_ack]            sys_irq_ack,
+[SYS_ipc_call_grant]     sys_ipc_call_grant,
+[SYS_ipc_grant_copy]     sys_ipc_grant_copy,
+[SYS_dvmmap]             sys_dvmmap,
+[SYS_dvmunmap]           sys_dvmunmap,
+[SYS_devinfo]            sys_devinfo,
+[SYS_procdump]           sys_procdump,
+[SYS_fork_svc]           sys_fork_svc,
+[SYS_irq_grant]          sys_irq_grant,
 [SYS_proc_hook_register]   sys_proc_hook_register,
 [SYS_proc_hook_unregister] sys_proc_hook_unregister,
+[SYS_kfs_cmd]              sys_kfs_cmd,
 };
 
 void

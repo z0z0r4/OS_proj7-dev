@@ -331,6 +331,23 @@ growproc(int n)
   return 0;
 }
 
+struct inode *
+proc_dup_cwd(int pid)
+{
+  if(pid <= 0)
+    return 0;
+  for(struct proc *p = proc; p < &proc[NPROC]; p++){
+    acquire(&p->lock);
+    if(p->state != UNUSED && p->pid == pid && p->cwd != 0){
+      struct inode *ip = idup(p->cwd);
+      release(&p->lock);
+      return ip;
+    }
+    release(&p->lock);
+  }
+  return 0;
+}
+
 int
 proc_hook_register(int cap)
 {
@@ -491,7 +508,7 @@ proc_notify_exit(int pid)
 static int
 do_fork(int svc_flags)
 {
-  int i, pid;
+  int pid;
   struct proc *np;
   struct proc *p = myproc();
 
@@ -513,10 +530,6 @@ do_fork(int svc_flags)
   // Cause fork to return 0 in the child.
   np->trapframe->a0 = 0;
 
-  // increment reference counts on open file descriptors.
-  for(i = 0; i < NOFILE; i++)
-    if(p->ofile[i])
-      np->ofile[i] = filedup(p->ofile[i]);
   np->cwd = idup(p->cwd);
   ipc_proc_fork(p, np);
 
@@ -528,12 +541,6 @@ do_fork(int svc_flags)
   release(&np->lock);
 
   if(proc_notify_fork(p->pid, pid) < 0){
-    for(i = 0; i < NOFILE; i++){
-      if(np->ofile[i]){
-        fileclose(np->ofile[i]);
-        np->ofile[i] = 0;
-      }
-    }
     begin_op();
     iput(np->cwd);
     end_op();
@@ -604,15 +611,6 @@ kexit(int status)
 
   // Notify user-space vfsd to close all open FDs before waking waiting parent.
   proc_notify_exit(p->pid);
-
-  // Close all open files.
-  for(int fd = 0; fd < NOFILE; fd++){
-    if(p->ofile[fd]){
-      struct file *f = p->ofile[fd];
-      fileclose(f);
-      p->ofile[fd] = 0;
-    }
-  }
 
   begin_op();
   iput(p->cwd);

@@ -6,7 +6,6 @@ HOST_BUILD ?= ../build/host
 
 COMMON_OBJS = \
   $K/early_uart.o \
-  $K/cons_proxy.o \
   $K/printf.o \
   $K/kalloc.o \
   $K/spinlock.o \
@@ -22,8 +21,7 @@ COMMON_OBJS = \
   $K/vfs.o \
   $K/log.o \
   $K/sleeplock.o \
-  $K/file.o \
-  $K/pipe.o \
+  $K/kfs_tmp.o \
   $K/exec.o \
   $K/sysfile.o \
   $K/ipc.o \

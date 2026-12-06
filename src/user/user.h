@@ -8,10 +8,6 @@ struct dev_info;
 
 // system calls
 int fork(void);
-int fork_svc(void);
-int irq_grant(int pid, int irq);
-int proc_hook_register(int cap);
-int proc_hook_unregister(void);
 int exit(int) __attribute__((noreturn));
 int wait(int*);
 int pipe(int*);
@@ -68,12 +64,16 @@ int irq_enable(int irq, int cap);
 int irq_disable(int irq, int cap);
 int irq_ack(int irq, int cap);
 
-// user-space device MMIO mapping & driver control system calls
+// user-space device MMIO mapping & service control system calls
 uint64 dvmmap(uint64 pa, uint64 size);
 int dvmunmap(uint64 va, uint64 size);
 int devinfo(int dev_id, struct dev_info *out);
-int dev_register(int major, int cap);
 int procdump(void);
+int fork_svc(void);
+int irq_grant(int pid, int irq);
+int proc_hook_register(int cap);
+int proc_hook_unregister(void);
+int kfs_cmd(int op, uint64 a1, uint64 a2, uint64 a3, uint64 a4);
 
 // ulib.c
 int stat(const char*, struct stat*);
