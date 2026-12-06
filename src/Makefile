@@ -197,7 +197,7 @@ $(BUILD)/$U/usys.o: $(BUILD)/$U/usys.S
 
 INITRAMFS_CPIO = $(BUILD)/initramfs.cpio
 INITRAMFS_STAGE = $(BUILD)/initramfs_stage
-INITRAMFS_BINS = init consdrvd
+INITRAMFS_BINS = init uartd consoled vfsd
 INITRAMFS_STAGED = $(addprefix $(INITRAMFS_STAGE)/, $(INITRAMFS_BINS))
 
 initramfs.cpio initramfs: $(INITRAMFS_CPIO)

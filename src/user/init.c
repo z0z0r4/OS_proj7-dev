@@ -1,4 +1,5 @@
-// init: The initial user-level program
+// init: Bootstraps microkernel services (uartd, consoled, vfsd)
+// and launches the interactive shell.
 
 #include "kernel/types.h"
 #include "kernel/stat.h"
@@ -8,7 +9,9 @@
 #include "kernel/file.h"
 #include "kernel/ipc.h"
 #include "kernel/devdrv.h"
-#include "kernel/cons_abi.h"
+#include "kernel/uart_abi.h"
+#include "kernel/console_abi.h"
+#include "kernel/vfs_abi.h"
 #include "user/user.h"
 #include "kernel/fcntl.h"
 
@@ -24,71 +27,152 @@ fmt_int(int val, char *buf)
   buf[n] = '\0';
 }
 
-static int
-start_consdrvd(void)
+static void
+close_all_except(int k0, int k1, int k2)
 {
-  struct dev_info info;
-  if(devinfo(DEV_ID_UART0, &info) < 0)
-    return -1;
-
-  int ep = ipc_ep_create();
-  if(ep < 0)
-    return -1;
-
-  int srv_cap = ipc_cap_mint(ep, CAP_R, 0);
-  int cli_cap = ipc_cap_mint(ep, CAP_W, 0);
-  if(srv_cap < 0 || cli_cap < 0){
-    if(srv_cap >= 0) ipc_close(srv_cap);
-    if(cli_cap >= 0) ipc_close(cli_cap);
-    ipc_close(ep);
-    return -1;
+  for(int i = 0; i < NOIPC; i++){
+    if(i != k0 && i != k1 && i != k2)
+      ipc_close(i);
   }
+}
 
-  int pid = fork_svc();
-  if(pid < 0){
-    ipc_close(srv_cap);
-    ipc_close(cli_cap);
-    ipc_close(ep);
-    return -1;
-  }
-  if(pid == 0){
-    ipc_close(ep);
-    ipc_close(cli_cap);
-    close(0);
-    close(1);
-    close(2);
-    char cap_str[4];
-    fmt_int(srv_cap, cap_str);
-    char *cargv[] = { "consdrvd", cap_str, 0 };
-    exec("/boot/consdrvd", cargv);
-    exit(1);
-  }
-
-  ipc_close(srv_cap);
-  ipc_close(ep);
-  if(irq_grant(pid, info.irq) < 0){
-    ipc_close(cli_cap);
-    kill(pid);
-    return -1;
-  }
-
+static int
+wait_service_ping(int cli_cap, uint64 ping_op)
+{
   struct ipc_request_msg req;
   struct ipc_reply_msg resp;
   memset(&req, 0, sizeof(req));
-  req.tag = CONS_OP_PING;
-  if(ipc_call(cli_cap, &req, &resp) != EIPC_OK || resp.status != 0){
-    ipc_close(cli_cap);
-    kill(pid);
+  memset(&resp, 0, sizeof(resp));
+  req.tag = ping_op;
+  if(ipc_call(cli_cap, &req, &resp) != EIPC_OK || resp.status != 0)
     return -1;
+  return 0;
+}
+
+static int
+place_cap_at_slot(int grant_cap, uint32 rights, uint64 badge, int target_slot)
+{
+  int tmp[NOIPC];
+  int ntmp = 0;
+  int landed = -1;
+
+  for(int i = 0; i < NOIPC; i++){
+    int c = ipc_cap_mint(grant_cap, rights, badge);
+    if(c < 0)
+      break;
+    if(c == target_slot){
+      landed = c;
+      break;
+    }
+    tmp[ntmp++] = c;
   }
 
-  if(dev_register(CONSOLE, cli_cap) < 0){
-    ipc_close(cli_cap);
-    kill(pid);
+  for(int i = 0; i < ntmp; i++)
+    ipc_close(tmp[i]);
+
+  return landed;
+}
+
+static int
+bootstrap_core_services(void)
+{
+  struct dev_info uart_info;
+  if(devinfo(DEV_ID_UART0, &uart_info) < 0)
     return -1;
+
+  int uart_ep = ipc_ep_create();
+  int console_ep = ipc_ep_create();
+  int vfs_ep = ipc_ep_create();
+  if(uart_ep < 0 || console_ep < 0 || vfs_ep < 0)
+    return -1;
+
+  // 1. Spawn uartd (/boot/uartd <recv_cap> <console_notify_cap>)
+  int uart_srv = ipc_cap_mint(uart_ep, CAP_R, 0);
+  int console_notify = ipc_cap_mint(console_ep, CAP_W, 0);
+  int uart_cli = ipc_cap_mint(uart_ep, CAP_W, 0);
+  if(uart_srv < 0 || console_notify < 0 || uart_cli < 0)
+    return -1;
+
+  int pid = fork_svc();
+  if(pid < 0)
+    return -1;
+  if(pid == 0){
+    close_all_except(uart_srv, console_notify, -1);
+    char s0[4], s1[4];
+    fmt_int(uart_srv, s0);
+    fmt_int(console_notify, s1);
+    char *uargv[] = { "uartd", s0, s1, 0 };
+    exec("/boot/uartd", uargv);
+    exit(1);
   }
-  ipc_close(cli_cap);
-  return pid;
+  ipc_close(uart_srv);
+  ipc_close(console_notify);
+  ipc_close(uart_ep);
+  if(irq_grant(pid, uart_info.irq) < 0)
+    return -1;
+  if(wait_service_ping(uart_cli, UART_OP_PING) < 0)
+    return -1;
+
+  // 2. Spawn consoled (/boot/consoled <recv_cap> <uart_cli> <vfs_notify>)
+  int console_srv = ipc_cap_mint(console_ep, CAP_R, 0);
+  int vfs_notify = ipc_cap_mint(vfs_ep, CAP_W, 0);
+  int console_cli = ipc_cap_mint(console_ep, CAP_W, 0);
+  if(console_srv < 0 || vfs_notify < 0 || console_cli < 0)
+    return -1;
+
+  pid = fork_svc();
+  if(pid < 0)
+    return -1;
+  if(pid == 0){
+    close_all_except(console_srv, uart_cli, vfs_notify);
+    char s0[4], s1[4], s2[4];
+    fmt_int(console_srv, s0);
+    fmt_int(uart_cli, s1);
+    fmt_int(vfs_notify, s2);
+    char *cargv[] = { "consoled", s0, s1, s2, 0 };
+    exec("/boot/consoled", cargv);
+    exit(1);
+  }
+  ipc_close(console_srv);
+  ipc_close(uart_cli);
+  ipc_close(vfs_notify);
+  ipc_close(console_ep);
+  if(wait_service_ping(console_cli, CONSOLE_OP_PING) < 0)
+    return -1;
+
+  // 3. Spawn vfsd (/boot/vfsd <recv_cap> <hook_cap> <console_cli>)
+  int vfs_srv = ipc_cap_mint(vfs_ep, CAP_R, 0);
+  int vfs_hook = ipc_cap_mint(vfs_ep, CAP_W, 0);
+  if(vfs_srv < 0 || vfs_hook < 0)
+    return -1;
+
+  pid = fork_svc();
+  if(pid < 0)
+    return -1;
+  if(pid == 0){
+    close_all_except(vfs_srv, vfs_hook, console_cli);
+    char s0[4], s1[4], s2[4];
+    fmt_int(vfs_srv, s0);
+    fmt_int(vfs_hook, s1);
+    fmt_int(console_cli, s2);
+    char *vargv[] = { "vfsd", s0, s1, s2, 0 };
+    exec("/boot/vfsd", vargv);
+    exit(1);
+  }
+  ipc_close(vfs_srv);
+  ipc_close(vfs_hook);
+  ipc_close(console_cli);
+
+  // Place inherited CAP_VFSD (CAP_W only, badge=0) into well-known slot CAP_VFSD (15).
+  int vfs_cli = place_cap_at_slot(vfs_ep, CAP_W, 0, CAP_VFSD);
+  ipc_close(vfs_ep);
+  if(vfs_cli != CAP_VFSD)
+    return -1;
+  if(wait_service_ping(CAP_VFSD, VFS_OP_PING) < 0)
+    return -1;
+
+  close_all_except(CAP_VFSD, -1, -1);
+  return 0;
 }
 
 int
@@ -96,31 +180,37 @@ main(void)
 {
   int pid, wpid;
 
-  if(start_consdrvd() < 0)
+  if(bootstrap_core_services() < 0)
     exit(1);
 
   if(open("console", O_RDWR) < 0){
     mknod("console", CONSOLE, 0);
     open("console", O_RDWR);
   }
-  dup(0);
-  dup(0);
+  dup(0);  // stdout
+  dup(0);  // stderr
 
   for(;;){
     printf("init: starting sh\n");
     pid = fork();
-    if(pid < 0)
-      exit(1);
-    if(pid == 0){
-      exec("sh", argv);
+    if(pid < 0){
+      printf("init: fork failed\n");
       exit(1);
     }
+    if(pid == 0){
+      exec("sh", argv);
+      printf("init: exec sh failed\n");
+      exit(1);
+    }
+
     for(;;){
       wpid = wait((int *) 0);
-      if(wpid == pid)
+      if(wpid == pid){
         break;
-      if(wpid < 0)
+      } else if(wpid < 0){
+        printf("init: wait returned an error\n");
         exit(1);
+      }
     }
   }
 }
