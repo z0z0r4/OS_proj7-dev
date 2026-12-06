@@ -173,7 +173,6 @@ struct proc {
   pagetable_t pagetable;       // User page table
   struct trapframe *trapframe; // data page for trampoline.S
   struct context context;      // swtch() here to run process
-  struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
 
@@ -185,10 +184,10 @@ struct proc {
   int ipc_need_reply;                 // 1 if blocked via ipc_call
   struct proc *ipc_qnext;             // Intrusive ep->sendq / ep->recvq link
   struct ipc_endpoint *ipc_wait_ep;   // Endpoint currently blocked on
-  struct ipc_reply_slot ipc_replies[NIPC_REPLY]; // Pending callers awaiting our reply
-  uint64 ipc_reply_gen;               // Monotonic generation for rcvid minting
+  uint64 ipc_reply_gen;               // Monotonic server generation for rcvid minting
   struct proc *ipc_replier;           // Server we are waiting on in BLOCKED_REPLY
-  int ipc_reply_slot;                 // Our slot index in ipc_replier->ipc_replies[]
+  uint64 ipc_caller_gen;              // Minted rcvid generation for our active ipc_call
+  int ipc_nonintr;                    // 1 during non-interruptible kernel lifecycle RPCs
   struct ipc_grant ipc_grants[NIPC_GRANTS]; // Call-scoped memory grants
   int ipc_ngrants;                    // Number of active grant slots (0..NIPC_GRANTS)
   int ipc_grant_in_use;               // Active cross-space copies pinning pagetable
@@ -196,3 +195,5 @@ struct proc {
   // User-space device MMIO mappings (above p->sz, below TRAPFRAME)
   struct devmap devmaps[NDEVMAP];
 };
+
+extern struct proc proc[NPROC];

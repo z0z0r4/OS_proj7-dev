@@ -6,7 +6,6 @@ HOST_BUILD ?= ../build/host
 
 COMMON_OBJS = \
   $K/early_uart.o \
-  $K/cons_proxy.o \
   $K/printf.o \
   $K/kalloc.o \
   $K/spinlock.o \
@@ -22,8 +21,7 @@ COMMON_OBJS = \
   $K/vfs.o \
   $K/log.o \
   $K/sleeplock.o \
-  $K/file.o \
-  $K/pipe.o \
+  $K/kfs_tmp.o \
   $K/exec.o \
   $K/sysfile.o \
   $K/ipc.o \
@@ -199,7 +197,7 @@ $(BUILD)/$U/usys.o: $(BUILD)/$U/usys.S
 
 INITRAMFS_CPIO = $(BUILD)/initramfs.cpio
 INITRAMFS_STAGE = $(BUILD)/initramfs_stage
-INITRAMFS_BINS = init consdrvd
+INITRAMFS_BINS = init uartd consoled vfsd
 INITRAMFS_STAGED = $(addprefix $(INITRAMFS_STAGE)/, $(INITRAMFS_BINS))
 
 initramfs.cpio initramfs: $(INITRAMFS_CPIO)
@@ -275,10 +273,9 @@ UPROGS=\
 	$(BUILD)/$U/_dorphan\
 	$(BUILD)/$U/_ipctest\
 	$(BUILD)/$U/_cowtest\
-	$(BUILD)/$U/_ctrd\
-	$(BUILD)/$U/_ctrcli\
 	$(BUILD)/$U/_dvmmaptest\
 	$(BUILD)/$U/_constest\
+	$(BUILD)/$U/_fdtest\
 
 EXT2_BLOCKS := $(shell awk '/^#define[[:space:]]+EXT2SIZE/{print $$3}' $K/param.h)
 

@@ -117,6 +117,26 @@ irq_authority_grant(struct proc *p, int irq)
   return 0;
 }
 
+int
+irq_grant_pid(int pid, int irq)
+{
+  if(pid <= 0 || irq < 0 || irq >= NIRQ)
+    return -1;
+  if(!irq_delegatable(irq) || irq_route_bound(irq))
+    return -1;
+
+  for(struct proc *p = proc; p < &proc[NPROC]; p++){
+    acquire(&p->lock);
+    if(p->state != UNUSED && p->pid == pid){
+      int rc = irq_authority_grant(p, irq);
+      release(&p->lock);
+      return rc;
+    }
+    release(&p->lock);
+  }
+  return -1;
+}
+
 // Drop every IRQ authority held by p. Idempotent and safe for processes
 // that never held one; only entries owned by p are cleared, so one service
 // exiting can never revoke another service's authority.
@@ -203,7 +223,7 @@ irq_lookup_owned_locked(int irq, int cap)
 
   struct ipc_endpoint *ep = 0;
   uint64 ep_gen = 0;
-  int rc = ipc_cap_resolve(myproc(), cap, CAP_R, &ep, &ep_gen);
+  int rc = ipc_cap_resolve(myproc(), cap, CAP_R, &ep, &ep_gen, 0);
   if(rc < 0)
     return rc;
 
@@ -303,7 +323,7 @@ sys_irq_bind(void)
 
   struct ipc_endpoint *ep = 0;
   uint64 ep_gen = 0;
-  int rc = ipc_cap_resolve(p, cap, CAP_R, &ep, &ep_gen);
+  int rc = ipc_cap_resolve(p, cap, CAP_R, &ep, &ep_gen, 0);
   if(rc < 0)
     return rc;
 
@@ -450,7 +470,7 @@ irq_is_owner(int irq, struct proc *p)
   for(int i = 0; i < NOIPC; i++){
     struct ipc_endpoint *cap_ep = 0;
     uint64 cap_gen = 0;
-    if(ipc_cap_resolve(p, i, CAP_R, &cap_ep, &cap_gen) == EIPC_OK &&
+    if(ipc_cap_resolve(p, i, CAP_R, &cap_ep, &cap_gen, 0) == EIPC_OK &&
        cap_ep == ep && cap_gen == ep_gen)
       return 1;
   }

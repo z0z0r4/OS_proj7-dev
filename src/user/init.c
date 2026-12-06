@@ -1,4 +1,5 @@
-// init: The initial user-level program
+// init: Bootstraps microkernel services (uartd, consoled, vfsd)
+// and launches the interactive shell.
 
 #include "kernel/types.h"
 #include "kernel/stat.h"
@@ -8,253 +9,178 @@
 #include "kernel/file.h"
 #include "kernel/ipc.h"
 #include "kernel/devdrv.h"
-#include "kernel/cons_abi.h"
+#include "kernel/uart_abi.h"
+#include "kernel/console_abi.h"
+#include "kernel/vfs_abi.h"
 #include "user/user.h"
 #include "kernel/fcntl.h"
 
-#define CAP_CTRD   0
-#define PERM_READ  (1UL << 0)
-
 char *argv[] = { "sh", 0 };
 
-// Stage 3B runtime tests. Test A runs before the first consdrvd start, while
-// the UART route is guaranteed inactive. Test B runs after the first
-// successful PING, while consdrvd's route is active. Both run before the
-// console is registered, so they report through exit statuses and are printed
-// once init has opened the console.
-static int irq_a_status = -1;
-static int irq_b_status = -1;
-static int irq_b_done = 0;
-
-// Run the unauthorized-bind test in an ordinary fork child. The child holds
-// an exact CAP_R on a temporary endpoint but has no IRQ authority. Exit codes:
-// 0 = EIPC_PERM as expected, 1 = EIPC_BUSY (route was not idle),
-// 2 = EIPC_OK (authority gate failed), 3 = any other error.
-static int
-irq_test_a(void)
+static void
+fmt_int(int val, char *buf)
 {
-  struct dev_info info;
-  if(devinfo(DEV_ID_UART0, &info) < 0)
-    return -1;
-
-  int ep = ipc_ep_create();
-  if(ep < 0)
-    return -2;
-
-  int cap = ipc_cap_mint(ep, CAP_R, 0);
-  if(cap < 0){
-    ipc_close(ep);
-    return -3;
-  }
-
-  int pid = fork();
-  if(pid < 0){
-    ipc_close(cap);
-    ipc_close(ep);
-    return -4;
-  }
-  if(pid == 0){
-    int r = irq_bind(info.irq, cap, 1);
-    if(r == EIPC_PERM)
-      exit(0);
-    if(r == EIPC_BUSY)
-      exit(1);
-    if(r == EIPC_OK)
-      exit(2);
-    exit(3);
-  }
-
-  int st = -1;
-  int wpid = wait(&st);
-  // Closing the last CAP_R (if bind unexpectedly succeeded) makes
-  // ipc_close_slot() detach the external source and tear the route down.
-  ipc_close(cap);
-  ipc_close(ep);
-
-  if(wpid != pid)
-    return -5;
-  return st;
-}
-
-// Run the management-isolation test in an ordinary fork child that inherited
-// init's temporary CAP_R on consdrvd's endpoint (same endpoint and
-// generation). Exit codes are non-overlapping bit flags.
-static int
-irq_test_b(int cap, int irq)
-{
-  int pid = fork();
-  if(pid < 0)
-    return -1;
-
-  if(pid == 0){
-    if(irq_ack(irq, cap) != EIPC_PERM)
-      exit(1);
-    if(irq_enable(irq, cap) != EIPC_PERM)
-      exit(2);
-    if(irq_disable(irq, cap) != EIPC_PERM)
-      exit(4);
-    if(procdump() != -1)
-      exit(8);
-    if(irq_bind(irq, cap, 1) != EIPC_BUSY)
-      exit(16);
-    if(irq_unbind(irq, cap) != EIPC_PERM)
-      exit(32);
-    exit(0);
-  }
-
-  int st = -1;
-  int wpid = wait(&st);
-  if(wpid != pid)
-    return -2;
-  return st;
-}
-
-static int
-start_consdrvd(void)
-{
-  // Resolve the architecture-specific UART IRQ from devinfo; never hardcode
-  // the IRQ number (RISC-V and LoongArch differ).
-  struct dev_info info;
-  if(devinfo(DEV_ID_UART0, &info) < 0)
-    return -1;
-
-  int ep = ipc_ep_create();
-  if(ep < 0)
-    return -1;
-
-  int srv_cap = ipc_cap_mint(ep, CAP_R, 0);
-  int cli_cap = ipc_cap_mint(ep, CAP_W, 0);
-  if(srv_cap < 0 || cli_cap < 0){
-    if(srv_cap >= 0) ipc_close(srv_cap);
-    if(cli_cap >= 0) ipc_close(cli_cap);
-    ipc_close(ep);
-    return -1;
-  }
-
-  // The kernel copies exactly srv_cap into the service child and grants it
-  // exclusive UART0 IRQ authority. Only initproc may call this.
-  int pid = service_fork(srv_cap, info.irq);
-  if(pid < 0){
-    ipc_close(srv_cap);
-    ipc_close(cli_cap);
-    ipc_close(ep);
-    return -1;
-  }
-  if(pid == 0){
-    // service_fork() copied only srv_cap; ep and cli_cap were never
-    // inherited by this child, so there is nothing to close here.
-    // Ensure consdrvd never inherits console FDs (prevents self-IPC deadlock).
-    close(0);
-    close(1);
-    close(2);
-    char cap_str[4];
-    int n = 0;
-    if(srv_cap >= 10)
-      cap_str[n++] = '0' + (srv_cap / 10);
-    cap_str[n++] = '0' + (srv_cap % 10);
-    cap_str[n] = 0;
-    char *cargv[] = { "consdrvd", cap_str, 0 };
-    exec("/boot/consdrvd", cargv);
-    exit(1);
-  }
-
-  ipc_close(ep);
-
-  // Wait until consdrvd completes dvmmap + irq_bind + irq_enable + IER setup.
-  struct ipc_request_msg req;
-  struct ipc_reply_msg resp;
-  memset(&req, 0, sizeof(req));
-  req.tag = CONS_OP_PING;
-  if(ipc_call(cli_cap, &req, &resp) != EIPC_OK || resp.status != 0){
-    ipc_close(cli_cap);
-    ipc_close(srv_cap);
-    kill(pid);
-    return -1;
-  }
-
-  // Stage 3B Test B, first start only: keep srv_cap across the ordinary fork
-  // so the test child inherits a CAP_R on the exact endpoint/generation that
-  // consdrvd's active route uses. It still has no IRQ authority.
-  if(!irq_b_done){
-    irq_b_done = 1;
-    irq_b_status = irq_test_b(srv_cap, info.irq);
-  }
-  ipc_close(srv_cap);
-  if(irq_b_status != 0){
-    ipc_close(cli_cap);
-    kill(pid);
-    return -1;
-  }
-
-  // The denied operations must not have disturbed the active route.
-  memset(&req, 0, sizeof(req));
-  req.tag = CONS_OP_PING;
-  if(ipc_call(cli_cap, &req, &resp) != EIPC_OK || resp.status != 0){
-    ipc_close(cli_cap);
-    kill(pid);
-    return -1;
-  }
-
-  if(dev_register(CONSOLE, cli_cap) < 0){
-    ipc_close(cli_cap);
-    kill(pid);
-    return -1;
-  }
-  ipc_close(cli_cap);
-  return pid;
+  int n = 0;
+  if(val >= 10)
+    buf[n++] = '0' + (val / 10);
+  buf[n++] = '0' + (val % 10);
+  buf[n] = '\0';
 }
 
 static void
-start_ctrd_daemon(void)
+close_all_except(int k0, int k1, int k2)
 {
-  int ep = ipc_ep_create();
-  if(ep < 0){
-    printf("init: ipc_ep_create failed\n");
-    return;
+  for(int i = 0; i < NOIPC; i++){
+    if(i != k0 && i != k1 && i != k2)
+      ipc_close(i);
+  }
+}
+
+static int
+wait_service_ping(int cli_cap, uint64 ping_op)
+{
+  struct ipc_request_msg req;
+  struct ipc_reply_msg resp;
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = ping_op;
+  if(ipc_call(cli_cap, &req, &resp) != EIPC_OK || resp.status != 0)
+    return -1;
+  return 0;
+}
+
+static int
+place_cap_at_slot(int grant_cap, uint32 rights, uint64 badge, int target_slot)
+{
+  int tmp[NOIPC];
+  int ntmp = 0;
+  int landed = -1;
+
+  for(int i = 0; i < NOIPC; i++){
+    int c = ipc_cap_mint(grant_cap, rights, badge);
+    if(c < 0)
+      break;
+    if(c == target_slot){
+      landed = c;
+      break;
+    }
+    tmp[ntmp++] = c;
   }
 
-  // 派生只读接收能力给 ctrd 守护进程
-  int srv_cap = ipc_cap_mint(ep, CAP_R, 0);
-  int pid = fork();
-  if(pid < 0){
-    printf("init: fork ctrd failed\n");
-    ipc_close(srv_cap);
-    ipc_close(ep);
-    return;
-  }
+  for(int i = 0; i < ntmp; i++)
+    ipc_close(tmp[i]);
+
+  return landed;
+}
+
+static int
+bootstrap_core_services(void)
+{
+  struct dev_info uart_info;
+  if(devinfo(DEV_ID_UART0, &uart_info) < 0)
+    return -1;
+
+  int uart_ep = ipc_ep_create();
+  int console_ep = ipc_ep_create();
+  int vfs_ep = ipc_ep_create();
+  if(uart_ep < 0 || console_ep < 0 || vfs_ep < 0)
+    return -1;
+
+  // 1. Spawn uartd (/boot/uartd <recv_cap> <console_notify_cap>)
+  int uart_srv = ipc_cap_mint(uart_ep, CAP_R, 0);
+  int console_notify = ipc_cap_mint(console_ep, CAP_W, 0);
+  int uart_cli = ipc_cap_mint(uart_ep, CAP_W, 0);
+  if(uart_srv < 0 || console_notify < 0 || uart_cli < 0)
+    return -1;
+
+  int pid = fork_svc();
+  if(pid < 0)
+    return -1;
   if(pid == 0){
-    ipc_close(ep); // 守护进程不能保留全权主能力
-    char cap_str[4];
-    cap_str[0] = '0' + srv_cap;
-    cap_str[1] = 0;
-    char *dargv[] = { "ctrd", cap_str, 0 };
-    exec("ctrd", dargv);
-    printf("init: exec ctrd failed\n");
+    close_all_except(uart_srv, console_notify, -1);
+    char s0[4], s1[4];
+    fmt_int(uart_srv, s0);
+    fmt_int(console_notify, s1);
+    char *uargv[] = { "uartd", s0, s1, 0 };
+    exec("/boot/uartd", uargv);
     exit(1);
   }
-  ipc_close(srv_cap);
+  ipc_close(uart_srv);
+  ipc_close(console_notify);
+  ipc_close(uart_ep);
+  if(irq_grant(pid, uart_info.irq) < 0)
+    return -1;
+  if(wait_service_ping(uart_cli, UART_OP_PING) < 0)
+    return -1;
 
-  // 把降权后的只读客户端能力精准落到槽位 0
-  int tmp_grant = ipc_cap_mint(ep, CAP_W | CAP_GRANT, 0);
-  ipc_close(ep); // 释放槽位 0，并丢弃全权主能力
-  int cli_cap = ipc_cap_mint(tmp_grant, CAP_W, PERM_READ);
-  ipc_close(tmp_grant);
+  // 2. Spawn consoled (/boot/consoled <recv_cap> <uart_cli> <vfs_notify>)
+  int console_srv = ipc_cap_mint(console_ep, CAP_R, 0);
+  int vfs_notify = ipc_cap_mint(vfs_ep, CAP_W, 0);
+  int console_cli = ipc_cap_mint(console_ep, CAP_W, 0);
+  if(console_srv < 0 || vfs_notify < 0 || console_cli < 0)
+    return -1;
 
-  if(cli_cap != CAP_CTRD)
-    printf("init: warning: ctrd client cap landed on %d instead of %d\n",
-           cli_cap, CAP_CTRD);
+  pid = fork_svc();
+  if(pid < 0)
+    return -1;
+  if(pid == 0){
+    close_all_except(console_srv, uart_cli, vfs_notify);
+    char s0[4], s1[4], s2[4];
+    fmt_int(console_srv, s0);
+    fmt_int(uart_cli, s1);
+    fmt_int(vfs_notify, s2);
+    char *cargv[] = { "consoled", s0, s1, s2, 0 };
+    exec("/boot/consoled", cargv);
+    exit(1);
+  }
+  ipc_close(console_srv);
+  ipc_close(uart_cli);
+  ipc_close(vfs_notify);
+  ipc_close(console_ep);
+  if(wait_service_ping(console_cli, CONSOLE_OP_PING) < 0)
+    return -1;
+
+  // 3. Spawn vfsd (/boot/vfsd <recv_cap> <hook_cap> <console_cli>)
+  int vfs_srv = ipc_cap_mint(vfs_ep, CAP_R, 0);
+  int vfs_hook = ipc_cap_mint(vfs_ep, CAP_W, 0);
+  if(vfs_srv < 0 || vfs_hook < 0)
+    return -1;
+
+  pid = fork_svc();
+  if(pid < 0)
+    return -1;
+  if(pid == 0){
+    close_all_except(vfs_srv, vfs_hook, console_cli);
+    char s0[4], s1[4], s2[4];
+    fmt_int(vfs_srv, s0);
+    fmt_int(vfs_hook, s1);
+    fmt_int(console_cli, s2);
+    char *vargv[] = { "vfsd", s0, s1, s2, 0 };
+    exec("/boot/vfsd", vargv);
+    exit(1);
+  }
+  ipc_close(vfs_srv);
+  ipc_close(vfs_hook);
+  ipc_close(console_cli);
+
+  // Place inherited CAP_VFSD (CAP_W only, badge=0) into well-known slot CAP_VFSD (15).
+  int vfs_cli = place_cap_at_slot(vfs_ep, CAP_W, 0, CAP_VFSD);
+  ipc_close(vfs_ep);
+  if(vfs_cli != CAP_VFSD)
+    return -1;
+  if(wait_service_ping(CAP_VFSD, VFS_OP_PING) < 0)
+    return -1;
+
+  close_all_except(CAP_VFSD, -1, -1);
+  return 0;
 }
 
 int
 main(void)
 {
-  int pid, wpid, cons_pid;
+  int pid, wpid;
 
-  // Test A must run before the first service start so the UART route is idle.
-  irq_a_status = irq_test_a();
-
-  cons_pid = start_consdrvd();
-  if(cons_pid < 0)
+  if(bootstrap_core_services() < 0)
     exit(1);
 
   if(open("console", O_RDWR) < 0){
@@ -264,17 +190,7 @@ main(void)
   dup(0);  // stdout
   dup(0);  // stderr
 
-  printf("init: IRQ auth test A: %s\n", irq_a_status == 0 ? "PASS" : "FAIL");
-  printf("init: IRQ auth test B: %s\n", irq_b_status == 0 ? "PASS" : "FAIL");
-  printf("init: consdrvd pid=%d\n", cons_pid);
-  if(irq_a_status != 0 || irq_b_status != 0)
-    exit(1);
-
-  start_ctrd_daemon();
-
   for(;;){
-    if(cons_pid < 0)
-      cons_pid = start_consdrvd();
     printf("init: starting sh\n");
     pid = fork();
     if(pid < 0){
@@ -288,23 +204,12 @@ main(void)
     }
 
     for(;;){
-      // this call to wait() returns if the shell exits,
-      // consdrvd exits, or a parentless process exits.
       wpid = wait((int *) 0);
-      if(wpid == cons_pid){
-        // Console driver exited; respawn and re-register immediately.
-        // Test B does not run again on this path.
-        cons_pid = start_consdrvd();
-        if(cons_pid > 0)
-          printf("init: consdrvd pid=%d\n", cons_pid);
-      } else if(wpid == pid){
-        // the shell exited; restart it.
+      if(wpid == pid){
         break;
       } else if(wpid < 0){
         printf("init: wait returned an error\n");
         exit(1);
-      } else {
-        // it was a parentless process; do nothing.
       }
     }
   }

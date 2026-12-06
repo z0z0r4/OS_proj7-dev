@@ -197,96 +197,87 @@ lookup_cap(struct proc *p, int cap, uint32 req_rights,
   return EIPC_OK;
 }
 
-// Validate that process p holds capability `cap` with exactly `rights`.
-// Service creation requires a receive-only server capability; unlike
-// lookup_cap(), which checks a superset, this rejects any extra rights.
-// Returns 0 on an exact match, -1 otherwise.
-int
-ipc_cap_check(struct proc *p, int cap, uint32 rights)
+#define IPC_RCVID_PROC_BITS 7
+#define IPC_RCVID_PROC_MASK ((1ULL << IPC_RCVID_PROC_BITS) - 1)
+#define IPC_RCVID_GEN_MASK  ((1ULL << (64 - IPC_RCVID_PROC_BITS)) - 1)
+
+_Static_assert(NPROC <= (1 << IPC_RCVID_PROC_BITS), "NPROC exceeds IPC_RCVID_PROC_BITS");
+
+static int
+decode_rcvid(uint64 rcvid, struct proc **caller_out, uint64 *gen_out)
 {
-  if(p == 0 || cap < 0 || cap >= NOIPC)
-    return -1;
-  if(!p->ipc_caps[cap].used || p->ipc_caps[cap].ep == 0)
-    return -1;
-  if(p->ipc_caps[cap].rights != rights)
-    return -1;
-  return 0;
+  if(rcvid == 0)
+    return EIPC_INVAL;
+  int cidx = (int)(rcvid & IPC_RCVID_PROC_MASK);
+  uint64 gen = rcvid >> IPC_RCVID_PROC_BITS;
+  if(gen == 0 || cidx < 0 || cidx >= NPROC)
+    return EIPC_INVAL;
+  *caller_out = &proc[cidx];
+  *gen_out = gen;
+  return EIPC_OK;
 }
 
-// Allocate a pending reply slot in srv for caller.
+// Bind caller to server srv for a pending reply and mint an ABA-safe rcvid.
 // Caller must hold both srv->lock and caller->lock.
-// Returns non-zero rcvid on success, or 0 if all NIPC_REPLY slots are occupied.
 static uint64
-alloc_reply_slot_locked(struct proc *srv, struct proc *caller)
+bind_reply_caller_locked(struct proc *srv, struct proc *caller)
 {
-  const uint64 GEN_MASK = (1ULL << (64 - IPC_REPLY_SHIFT)) - 1;
-  for(int i = 0; i < NIPC_REPLY; i++){
-    if(!srv->ipc_replies[i].used){
-      uint64 gen = (++srv->ipc_reply_gen) & GEN_MASK;
-      if(gen == 0)
-        gen = (++srv->ipc_reply_gen) & GEN_MASK;
-      srv->ipc_replies[i].used = 1;
-      srv->ipc_replies[i].gen = gen;
-      srv->ipc_replies[i].caller = caller;
-      caller->ipc_replier = srv;
-      caller->ipc_reply_slot = i;
-      return (gen << IPC_REPLY_SHIFT) | (uint64)i;
-    }
-  }
-  return 0;
+  uint64 gen = (++srv->ipc_reply_gen) & IPC_RCVID_GEN_MASK;
+  if(gen == 0)
+    gen = (++srv->ipc_reply_gen) & IPC_RCVID_GEN_MASK;
+
+  int cidx = (int)(caller - proc);
+  caller->ipc_replier = srv;
+  caller->ipc_caller_gen = gen;
+  return (gen << IPC_RCVID_PROC_BITS) | (uint64)cidx;
 }
 
 // Cancel one specific pending caller identified by rcvid on server srv.
 static void
 cancel_reply_rcvid(struct proc *srv, uint64 rcvid, int err)
 {
-  if(rcvid == 0)
-    return;
-
-  int slot = (int)(rcvid & IPC_REPLY_MASK);
-  uint64 gen = rcvid >> IPC_REPLY_SHIFT;
-  if(gen == 0)
-    return;
-
-  acquire(&srv->lock);
   struct proc *caller = 0;
-  if(srv->ipc_replies[slot].used && srv->ipc_replies[slot].gen == gen)
-    caller = srv->ipc_replies[slot].caller;
-  release(&srv->lock);
+  uint64 gen = 0;
+  if(decode_rcvid(rcvid, &caller, &gen) != EIPC_OK || caller == srv)
+    return;
 
-  if(caller != 0){
-    lock_two_procs(srv, caller);
-    if(srv->ipc_replies[slot].used &&
-       srv->ipc_replies[slot].gen == gen &&
-       srv->ipc_replies[slot].caller == caller &&
-       caller->state == BLOCKED_REPLY &&
-       caller->ipc_replier == srv){
-      srv->ipc_replies[slot].used = 0;
-      srv->ipc_replies[slot].gen = 0;
-      srv->ipc_replies[slot].caller = 0;
-      caller->ipc_replier = 0;
-      caller->ipc_reply_slot = -1;
-      caller->ipc_ret = err;
-      caller->state = RUNNABLE;
-    }
-    unlock_two_procs(srv, caller);
+  int woke = 0;
+  lock_two_procs(srv, caller);
+  if(caller->state == BLOCKED_REPLY &&
+     caller->ipc_replier == srv &&
+     caller->ipc_caller_gen == gen){
+    caller->ipc_replier = 0;
+    caller->ipc_caller_gen = 0;
+    caller->ipc_ret = err;
+    caller->state = RUNNABLE;
+    woke = 1;
   }
+  unlock_two_procs(srv, caller);
+  if(woke)
+    wakeup_idle_cpus();
 }
 
 // Cancel all unanswered callers attached to server srv with error code err.
 static void
 cancel_all_pending_callers(struct proc *srv, int err)
 {
-  for(int i = 0; i < NIPC_REPLY; i++){
-    acquire(&srv->lock);
-    uint64 rcvid = 0;
-    if(srv->ipc_replies[i].used)
-      rcvid = (srv->ipc_replies[i].gen << IPC_REPLY_SHIFT) | (uint64)i;
-    release(&srv->lock);
-
-    if(rcvid != 0)
-      cancel_reply_rcvid(srv, rcvid, err);
+  int woke = 0;
+  for(int i = 0; i < NPROC; i++){
+    struct proc *caller = &proc[i];
+    if(caller == srv)
+      continue;
+    lock_two_procs(srv, caller);
+    if(caller->state == BLOCKED_REPLY && caller->ipc_replier == srv){
+      caller->ipc_replier = 0;
+      caller->ipc_caller_gen = 0;
+      caller->ipc_ret = err;
+      caller->state = RUNNABLE;
+      woke = 1;
+    }
+    unlock_two_procs(srv, caller);
   }
+  if(woke)
+    wakeup_idle_cpus();
 }
 
 // Wake all queued senders or receivers when an endpoint loses all receivers or senders.
@@ -294,6 +285,7 @@ cancel_all_pending_callers(struct proc *srv, int err)
 static void
 ep_wake_dead_queues(struct ipc_endpoint *ep)
 {
+  int woke = 0;
   if(ep->recv_refs == 0){
     struct proc *s;
     while((s = sendq_pop(ep)) != 0){
@@ -302,6 +294,7 @@ ep_wake_dead_queues(struct ipc_endpoint *ep)
       s->ipc_ret = EIPC_DEAD;
       s->state = RUNNABLE;
       release(&s->lock);
+      woke = 1;
     }
   }
   if(ep->send_refs == 0 && ep->notify_pending == 0){
@@ -312,18 +305,20 @@ ep_wake_dead_queues(struct ipc_endpoint *ep)
       r->ipc_ret = EIPC_DEAD;
       r->state = RUNNABLE;
       release(&r->lock);
+      woke = 1;
     }
   }
+  if(woke)
+    wakeup_idle_cpus();
 }
 
 // Deliver an asynchronous notification bitmask to ep (non-blocking, ISR-safe).
-// Returns 1 if a waiting receiver was transitioned to RUNNABLE.
 // Caller must hold ep->lock.
-static int
+static void
 ep_notify_locked(struct ipc_endpoint *ep, uint64 bits)
 {
   if(bits == 0)
-    return 0;
+    return;
 
   struct proc *r = recvq_pop(ep);
   if(r != 0){
@@ -340,10 +335,9 @@ ep_notify_locked(struct ipc_endpoint *ep, uint64 bits)
     r->ipc_ret = EIPC_OK;
     r->state = RUNNABLE;
     release(&r->lock);
-    return 1;
+    wakeup_idle_cpus();
   } else {
     ep->notify_pending |= bits;
-    return 0;
   }
 }
 
@@ -353,10 +347,12 @@ ep_notify_locked(struct ipc_endpoint *ep, uint64 bits)
 
 int
 ipc_cap_resolve(struct proc *p, int cap, uint32 req_rights,
-                struct ipc_endpoint **ep_out, uint64 *ep_gen_out)
+                struct ipc_endpoint **ep_out, uint64 *ep_gen_out,
+                uint64 *badge_out)
 {
   struct ipc_endpoint *ep = 0;
-  int rc = lookup_cap(p, cap, req_rights, &ep, 0);
+  uint64 badge = 0;
+  int rc = lookup_cap(p, cap, req_rights, &ep, &badge);
   if(rc < 0)
     return rc;
 
@@ -367,6 +363,8 @@ ipc_cap_resolve(struct proc *p, int cap, uint32 req_rights,
   }
   if(ep_out)
     *ep_out = ep;
+  if(badge_out)
+    *badge_out = badge;
   return EIPC_OK;
 }
 
@@ -401,42 +399,10 @@ ipc_ep_detach_source(struct ipc_endpoint *ep)
 void
 ipc_ep_notify(struct ipc_endpoint *ep, uint64 bits)
 {
-  int woke = 0;
   acquire(&ep->lock);
   if(ep->recv_refs > 0)
-    woke = ep_notify_locked(ep, bits);
+    ep_notify_locked(ep, bits);
   release(&ep->lock);
-  if(woke)
-    wakeup_idle_cpus();
-}
-
-int
-ipc_cap_retain_send(struct proc *p, int cap, struct ipc_endpoint **ep_out,
-                    uint64 *ep_gen_out, uint64 *badge_out)
-{
-  struct ipc_endpoint *ep = 0;
-  uint64 badge = 0;
-  int rc = lookup_cap(p, cap, CAP_W, &ep, &badge);
-  if(rc < 0)
-    return rc;
-
-  acquire(&ep->lock);
-  if(ep->recv_refs == 0){
-    release(&ep->lock);
-    return EIPC_DEAD;
-  }
-  ep->refcnt++;
-  ep->send_refs++;
-  uint64 gen = ep->gen;
-  release(&ep->lock);
-
-  if(ep_out)
-    *ep_out = ep;
-  if(ep_gen_out)
-    *ep_gen_out = gen;
-  if(badge_out)
-    *badge_out = badge;
-  return EIPC_OK;
 }
 
 int
@@ -467,6 +433,80 @@ ipc_ep_release_send(struct ipc_endpoint *ep)
   if(ep->refcnt == 0)
     ep->notify_pending = 0;
   release(&ep->lock);
+}
+
+// Non-interruptible synchronous kernel-originated RPC (sender_pid = 0).
+int
+ipc_kcall(struct ipc_endpoint *ep, uint64 ep_gen, uint64 badge,
+          const struct ipc_request_msg *req, struct ipc_reply_msg *resp)
+{
+  if(ep == 0 || req == 0 || resp == 0)
+    return EIPC_INVAL;
+
+  struct proc *self = myproc();
+  struct ipc_request_msg kmsg;
+  memset(&kmsg, 0, sizeof(kmsg));
+  kmsg.tag = req->tag;
+  memmove(kmsg.data, req->data, sizeof(kmsg.data));
+  if(kmsg.tag == IPC_TAG_NOTIFY)
+    return EIPC_INVAL;
+  kmsg.badge = badge;
+
+  acquire(&ep->lock);
+  if(ep->gen != ep_gen || ep->recv_refs == 0){
+    release(&ep->lock);
+    return EIPC_DEAD;
+  }
+
+  struct proc *srv = recvq_pop(ep);
+  if(srv != 0){
+    lock_two_procs(self, srv);
+    uint64 rcvid = bind_reply_caller_locked(srv, self);
+
+    self->ipc_ngrants = 0;
+    self->ipc_nonintr = 1;
+
+    kmsg.rcvid = rcvid;
+    memmove(&srv->ipc_buf, &kmsg, sizeof(kmsg));
+    srv->ipc_wait_ep = 0;
+    srv->ipc_ret = EIPC_OK;
+    srv->state = RUNNABLE;
+
+    self->ipc_wait_ep = 0;
+    self->ipc_ret = EIPC_OK;
+    self->state = BLOCKED_REPLY;
+
+    release(&srv->lock);
+    release(&ep->lock);
+    wakeup_idle_cpus();
+
+    sched();
+    self->ipc_nonintr = 0;
+    int ret = self->ipc_ret;
+    if(ret == EIPC_OK)
+      *resp = self->ipc_reply_buf;
+    release(&self->lock);
+    return ret;
+  }
+
+  acquire(&self->lock);
+  self->ipc_ngrants = 0;
+  self->ipc_nonintr = 1;
+  memmove(&self->ipc_buf, &kmsg, sizeof(kmsg));
+  self->ipc_need_reply = 1;
+  self->ipc_wait_ep = ep;
+  self->ipc_ret = EIPC_OK;
+  self->state = BLOCKED_SEND;
+  sendq_push(ep, self);
+
+  release(&ep->lock);
+  sched();
+  self->ipc_nonintr = 0;
+  int ret = self->ipc_ret;
+  if(ret == EIPC_OK)
+    *resp = self->ipc_reply_buf;
+  release(&self->lock);
+  return ret;
 }
 
 // Close one capability slot of process p.
@@ -515,14 +555,13 @@ ipc_proc_init(struct proc *p)
   memset(p->ipc_caps, 0, sizeof(p->ipc_caps));
   memset(&p->ipc_buf, 0, sizeof(p->ipc_buf));
   memset(&p->ipc_reply_buf, 0, sizeof(p->ipc_reply_buf));
-  memset(p->ipc_replies, 0, sizeof(p->ipc_replies));
   p->ipc_ret = 0;
   p->ipc_need_reply = 0;
   p->ipc_qnext = 0;
   p->ipc_wait_ep = 0;
-  p->ipc_reply_gen = 0;
   p->ipc_replier = 0;
-  p->ipc_reply_slot = -1;
+  p->ipc_caller_gen = 0;
+  p->ipc_nonintr = 0;
   memset(p->ipc_grants, 0, sizeof(p->ipc_grants));
   p->ipc_ngrants = 0;
   p->ipc_grant_in_use = 0;
@@ -545,35 +584,6 @@ ipc_proc_fork(struct proc *parent, struct proc *child)
       child->ipc_caps[i] = parent->ipc_caps[i];
     }
   }
-}
-
-// Copy exactly one capability slot from parent to child, keeping the same
-// slot index so the capability number passed through exec remains valid.
-// The slot is validated before any reference count is touched: on failure
-// the endpoint state is unchanged. The child slot must be free (allocproc()
-// initialized it via ipc_proc_init()). Ordinary fork() keeps using the
-// full-table ipc_proc_fork() above.
-int
-ipc_proc_fork_slot(struct proc *parent, struct proc *child, int slot)
-{
-  if(parent == 0 || child == 0 || slot < 0 || slot >= NOIPC)
-    return -1;
-  if(!parent->ipc_caps[slot].used || parent->ipc_caps[slot].ep == 0)
-    return -1;
-
-  struct ipc_endpoint *ep = parent->ipc_caps[slot].ep;
-  uint32 rights = parent->ipc_caps[slot].rights;
-
-  acquire(&ep->lock);
-  ep->refcnt++;
-  if(rights & CAP_R)
-    ep->recv_refs++;
-  if(rights & CAP_W)
-    ep->send_refs++;
-  release(&ep->lock);
-
-  child->ipc_caps[slot] = parent->ipc_caps[slot];
-  return 0;
 }
 
 void
@@ -601,6 +611,7 @@ ipc_proc_kill(struct proc *p, int pid)
 
   // Loop in case p transitions from BLOCKED_SEND -> BLOCKED_REPLY during lock drop.
   while(p->pid == pid &&
+        !p->ipc_nonintr &&
         (p->state == BLOCKED_SEND || p->state == BLOCKED_RECV || p->state == BLOCKED_REPLY)){
     if(p->state == BLOCKED_SEND || p->state == BLOCKED_RECV){
       struct ipc_endpoint *ep = p->ipc_wait_ep;
@@ -610,7 +621,7 @@ ipc_proc_kill(struct proc *p, int pid)
 
       acquire(&ep->lock);
       acquire(&p->lock);
-      if(p->pid == pid && p->ipc_wait_ep == ep &&
+      if(p->pid == pid && !p->ipc_nonintr && p->ipc_wait_ep == ep &&
          (p->state == BLOCKED_SEND || p->state == BLOCKED_RECV)){
         if(p->state == BLOCKED_SEND)
           sendq_remove(ep, p);
@@ -621,6 +632,7 @@ ipc_proc_kill(struct proc *p, int pid)
         p->state = RUNNABLE;
         release(&p->lock);
         release(&ep->lock);
+        wakeup_idle_cpus();
         return;
       }
       // State changed in the window; drop ep->lock and re-evaluate under p->lock.
@@ -632,20 +644,13 @@ ipc_proc_kill(struct proc *p, int pid)
         return;
 
       lock_two_procs(p, srv);
-      if(p->pid == pid && p->state == BLOCKED_REPLY && p->ipc_replier == srv){
-        int slot = p->ipc_reply_slot;
-        if(slot >= 0 && slot < NIPC_REPLY &&
-           srv->ipc_replies[slot].used &&
-           srv->ipc_replies[slot].caller == p){
-          srv->ipc_replies[slot].used = 0;
-          srv->ipc_replies[slot].gen = 0;
-          srv->ipc_replies[slot].caller = 0;
-        }
+      if(p->pid == pid && !p->ipc_nonintr && p->state == BLOCKED_REPLY && p->ipc_replier == srv){
         p->ipc_replier = 0;
-        p->ipc_reply_slot = -1;
+        p->ipc_caller_gen = 0;
         p->ipc_ret = EIPC_INTR;
         p->state = RUNNABLE;
         unlock_two_procs(p, srv);
+        wakeup_idle_cpus();
         return;
       }
       unlock_two_procs(p, srv);
@@ -671,43 +676,49 @@ drain_and_clear_grants_locked(struct proc *self)
   memset(self->ipc_grants, 0, sizeof(self->ipc_grants));
 }
 
-// Core send / call / call_grant engine shared by user syscalls and kernel IPC clients.
+// Core send / call / call_grant implementation.
 static int
-ipc_send_core(struct proc *self, struct ipc_endpoint *ep, uint64 ep_gen,
-              uint64 badge, const struct ipc_request_msg *req_in, int is_call,
-              struct ipc_reply_msg *resp_out,
-              const struct ipc_grant *grants_in, int ngrants)
+do_ipc_send(struct proc *self, struct ipc_endpoint *ep, uint64 badge,
+            uint64 ureq_addr, int is_call, uint64 uresp_addr,
+            uint64 ugrants_addr, int ngrants)
 {
   if(ngrants < 0 || ngrants > NIPC_GRANTS)
     return EIPC_INVAL;
   if(!is_call && ngrants > 0)
     return EIPC_INVAL;
-  if(ngrants > 0 && grants_in == 0)
+  if(ngrants > 0 && ugrants_addr == 0)
     return EIPC_INVAL;
 
   struct ipc_grant kgrants[NIPC_GRANTS];
   memset(kgrants, 0, sizeof(kgrants));
-  for(int i = 0; i < ngrants; i++){
-    kgrants[i] = grants_in[i];
-    kgrants[i]._pad = 0;
-    if((kgrants[i].flags & ~IPC_GRANT_ALL) != 0)
+  if(ngrants > 0){
+    if(copyin(self->pagetable, (char *)kgrants, ugrants_addr,
+              (uint64)ngrants * sizeof(struct ipc_grant)) < 0)
       return EIPC_INVAL;
-    if(kgrants[i].flags == IPC_GRANT_NONE){
-      if(kgrants[i].len != 0)
+    for(int i = 0; i < ngrants; i++){
+      if((kgrants[i].flags & ~IPC_GRANT_ALL) != 0)
         return EIPC_INVAL;
-      kgrants[i].va = 0;
-    } else if(kgrants[i].len > 0){
-      if(kgrants[i].va >= MAXVA || (uint64)kgrants[i].len > MAXVA - kgrants[i].va)
-        return EIPC_INVAL;
+      if(kgrants[i].flags == IPC_GRANT_NONE){
+        if(kgrants[i].len != 0)
+          return EIPC_INVAL;
+        kgrants[i].va = 0;
+      } else if(kgrants[i].len > 0){
+        if(kgrants[i].va >= MAXVA || (uint64)kgrants[i].len > MAXVA - kgrants[i].va)
+          return EIPC_INVAL;
+      }
     }
   }
 
-  struct ipc_request_msg kmsg = *req_in;
+  struct ipc_request_msg kmsg;
+  memset(&kmsg, 0, sizeof(kmsg));
+  if(copyin(self->pagetable, (char *)&kmsg, ureq_addr, sizeof(kmsg)) < 0)
+    return EIPC_INVAL;
   if(kmsg.tag == IPC_TAG_NOTIFY)
     return EIPC_INVAL;
   kmsg.badge = badge;
   kmsg.notify = 0;
   kmsg.rcvid = 0;
+  kmsg.sender_pid = self->pid;
   for(int i = 0; i < NIPC_GRANTS; i++){
     if(i < ngrants){
       kmsg.grant_len[i] = kgrants[i].len;
@@ -719,7 +730,7 @@ ipc_send_core(struct proc *self, struct ipc_endpoint *ep, uint64 ep_gen,
   }
 
   acquire(&ep->lock);
-  if((ep_gen != 0 && ep->gen != ep_gen) || ep->recv_refs == 0){
+  if(ep->recv_refs == 0){
     release(&ep->lock);
     return EIPC_DEAD;
   }
@@ -728,7 +739,7 @@ ipc_send_core(struct proc *self, struct ipc_endpoint *ep, uint64 ep_gen,
   if(!is_call){
     struct proc *srv = recvq_pop(ep);
     if(srv != 0){
-      srv->ipc_buf = kmsg;
+      memmove(&srv->ipc_buf, &kmsg, sizeof(kmsg));
       acquire(&srv->lock);
       srv->ipc_wait_ep = 0;
       srv->ipc_ret = EIPC_OK;
@@ -738,58 +749,47 @@ ipc_send_core(struct proc *self, struct ipc_endpoint *ep, uint64 ep_gen,
       wakeup_idle_cpus();
       return EIPC_OK;
     }
-  } else {
-    // Fast path for ipc_call / ipc_call_grant: find a waiting receiver with a free reply slot.
-    struct proc *prev = 0;
-    for(struct proc *srv = ep->recvq_head; srv != 0; prev = srv, srv = srv->ipc_qnext){
-      lock_two_procs(self, srv);
-      if(self->killed){
-        unlock_two_procs(self, srv);
-        release(&ep->lock);
-        return EIPC_INTR;
-      }
-
-      uint64 rcvid = alloc_reply_slot_locked(srv, self);
-      if(rcvid == 0){
-        // Server's reply table is full (e.g. waiting for IRQ to finish pending ops);
-        // leave srv sleeping on recvq and continue / fall back to sendq.
-        unlock_two_procs(self, srv);
-        continue;
-      }
-
-      if(prev)
-        prev->ipc_qnext = srv->ipc_qnext;
-      else
-        ep->recvq_head = srv->ipc_qnext;
-      if(ep->recvq_tail == srv)
-        ep->recvq_tail = prev;
-      srv->ipc_qnext = 0;
-
-      memmove(self->ipc_grants, kgrants, sizeof(kgrants));
-      self->ipc_ngrants = ngrants;
-
-      kmsg.rcvid = rcvid;
-      srv->ipc_buf = kmsg;
-      srv->ipc_wait_ep = 0;
-      srv->ipc_ret = EIPC_OK;
-      srv->state = RUNNABLE;
-
-      self->ipc_wait_ep = 0;
-      self->ipc_ret = EIPC_OK;
-      self->state = BLOCKED_REPLY;
-
-      release(&srv->lock);
+  } else if(ep->recvq_head != 0){
+    // Fast path for ipc_call / ipc_call_grant: hand off directly to waiting receiver.
+    struct proc *srv = ep->recvq_head;
+    lock_two_procs(self, srv);
+    if(self->killed){
+      unlock_two_procs(self, srv);
       release(&ep->lock);
-      wakeup_idle_cpus();
-      // Only self->lock is held here (noff == 1), satisfying sched().
-      sched();
-      drain_and_clear_grants_locked(self);
-      int ret = self->ipc_ret;
-      if(ret == EIPC_OK && resp_out != 0)
-        *resp_out = self->ipc_reply_buf;
-      release(&self->lock);
-      return ret;
+      return EIPC_INTR;
     }
+    recvq_pop(ep);
+
+    uint64 rcvid = bind_reply_caller_locked(srv, self);
+    memmove(self->ipc_grants, kgrants, sizeof(kgrants));
+    self->ipc_ngrants = ngrants;
+
+    kmsg.rcvid = rcvid;
+    memmove(&srv->ipc_buf, &kmsg, sizeof(kmsg));
+    srv->ipc_wait_ep = 0;
+    srv->ipc_ret = EIPC_OK;
+    srv->state = RUNNABLE;
+
+    self->ipc_wait_ep = 0;
+    self->ipc_ret = EIPC_OK;
+    self->state = BLOCKED_REPLY;
+
+    release(&srv->lock);
+    release(&ep->lock);
+    wakeup_idle_cpus();
+    // Only self->lock is held here (noff == 1), satisfying sched().
+    sched();
+    drain_and_clear_grants_locked(self);
+    int ret = self->ipc_ret;
+    struct ipc_reply_msg resp;
+    memmove(&resp, &self->ipc_reply_buf, sizeof(resp));
+    release(&self->lock);
+
+    if(ret == EIPC_OK && uresp_addr != 0){
+      if(copyout(self->pagetable, uresp_addr, (char *)&resp, sizeof(resp)) < 0)
+        return EIPC_INVAL;
+    }
+    return ret;
   }
 
   // Slow path: no eligible receiver ready yet; enqueue self on ep->sendq.
@@ -804,7 +804,7 @@ ipc_send_core(struct proc *self, struct ipc_endpoint *ep, uint64 ep_gen,
     memmove(self->ipc_grants, kgrants, sizeof(kgrants));
     self->ipc_ngrants = ngrants;
   }
-  self->ipc_buf = kmsg;
+  memmove(&self->ipc_buf, &kmsg, sizeof(kmsg));
   self->ipc_need_reply = is_call;
   self->ipc_wait_ep = ep;
   self->ipc_ret = EIPC_OK;
@@ -817,50 +817,10 @@ ipc_send_core(struct proc *self, struct ipc_endpoint *ep, uint64 ep_gen,
   if(is_call)
     drain_and_clear_grants_locked(self);
   int ret = self->ipc_ret;
-  if(is_call && ret == EIPC_OK && resp_out != 0)
-    *resp_out = self->ipc_reply_buf;
-  release(&self->lock);
-  return ret;
-}
-
-int
-ipc_kcall_grant(struct ipc_endpoint *ep, uint64 ep_gen, uint64 badge,
-                const struct ipc_request_msg *req, struct ipc_reply_msg *resp,
-                const struct ipc_grant *grants, int ngrants)
-{
-  if(ep == 0 || req == 0 || resp == 0)
-    return EIPC_INVAL;
-  return ipc_send_core(myproc(), ep, ep_gen, badge, req, 1, resp, grants, ngrants);
-}
-
-// User syscall wrapper for send / call / call_grant.
-static int
-do_ipc_send(struct proc *self, struct ipc_endpoint *ep, uint64 badge,
-            uint64 ureq_addr, int is_call, uint64 uresp_addr,
-            uint64 ugrants_addr, int ngrants)
-{
-  if(ngrants < 0 || ngrants > NIPC_GRANTS)
-    return EIPC_INVAL;
-  if(!is_call && ngrants > 0)
-    return EIPC_INVAL;
-  if(ngrants > 0 && ugrants_addr == 0)
-    return EIPC_INVAL;
-
-  struct ipc_grant kgrants[NIPC_GRANTS];
-  if(ngrants > 0){
-    if(copyin(self->pagetable, (char *)kgrants, ugrants_addr,
-              (uint64)ngrants * sizeof(struct ipc_grant)) < 0)
-      return EIPC_INVAL;
-  }
-
-  struct ipc_request_msg kmsg;
-  if(copyin(self->pagetable, (char *)&kmsg, ureq_addr, sizeof(kmsg)) < 0)
-    return EIPC_INVAL;
-
   struct ipc_reply_msg resp;
-  int ret = ipc_send_core(self, ep, 0, badge, &kmsg, is_call,
-                          (is_call && uresp_addr != 0) ? &resp : 0,
-                          ngrants > 0 ? kgrants : 0, ngrants);
+  memmove(&resp, &self->ipc_reply_buf, sizeof(resp));
+  release(&self->lock);
+
   if(is_call && ret == EIPC_OK && uresp_addr != 0){
     if(copyout(self->pagetable, uresp_addr, (char *)&resp, sizeof(resp)) < 0)
       return EIPC_INVAL;
@@ -879,7 +839,6 @@ do_ipc_recv(struct proc *self, struct ipc_endpoint *ep, uint64 umsg_addr)
   acquire(&ep->lock);
 
   // Priority 1: Consume pending asynchronous notifications without blocking.
-  // Notifications never consume a reply slot, avoiding deadlock when slots are full.
   if(ep->notify_pending != 0){
     memset(&kmsg, 0, sizeof(kmsg));
     kmsg.tag = IPC_TAG_NOTIFY;
@@ -894,20 +853,11 @@ do_ipc_recv(struct proc *self, struct ipc_endpoint *ep, uint64 umsg_addr)
     return EIPC_OK;
   }
 
-  // Priority 2: Dequeue an eligible sender from ep->sendq.
-  int slots_full = 0; // If reply slots are full, handle one ipc_send or ipc_notify first, skip ipc_call
-  struct proc *prev = 0;
-  for(struct proc *cli = ep->sendq_head; cli != 0; prev = cli, cli = cli->ipc_qnext){
+  // Priority 2: Dequeue the next FIFO sender from ep->sendq.
+  struct proc *cli = sendq_pop(ep);
+  if(cli != 0){
     if(!cli->ipc_need_reply){
-      if(prev)
-        prev->ipc_qnext = cli->ipc_qnext;
-      else
-        ep->sendq_head = cli->ipc_qnext;
-      if(ep->sendq_tail == cli)
-        ep->sendq_tail = prev;
-      cli->ipc_qnext = 0;
-
-      kmsg = cli->ipc_buf;
+      memmove(&kmsg, &cli->ipc_buf, sizeof(kmsg));
       kmsg.rcvid = 0;
 
       acquire(&cli->lock);
@@ -916,33 +866,17 @@ do_ipc_recv(struct proc *self, struct ipc_endpoint *ep, uint64 umsg_addr)
       cli->state = RUNNABLE;
       release(&cli->lock);
       release(&ep->lock);
+      wakeup_idle_cpus();
 
       if(copyout(self->pagetable, umsg_addr, (char *)&kmsg, sizeof(kmsg)) < 0)
         return EIPC_INVAL;
       return EIPC_OK;
     }
 
-    if(slots_full)
-      continue;
-
-    // Sender used ipc_call(): allocate a reply slot and transition BLOCKED_SEND -> BLOCKED_REPLY.
+    // Sender used ipc_call(): bind pending reply and transition BLOCKED_SEND -> BLOCKED_REPLY.
     lock_two_procs(self, cli);
-    uint64 rcvid = alloc_reply_slot_locked(self, cli);
-    if(rcvid == 0){
-      unlock_two_procs(self, cli);
-      slots_full = 1;
-      continue;
-    }
-
-    if(prev)
-      prev->ipc_qnext = cli->ipc_qnext;
-    else
-      ep->sendq_head = cli->ipc_qnext;
-    if(ep->sendq_tail == cli)
-      ep->sendq_tail = prev;
-    cli->ipc_qnext = 0;
-
-    kmsg = cli->ipc_buf;
+    uint64 rcvid = bind_reply_caller_locked(self, cli);
+    memmove(&kmsg, &cli->ipc_buf, sizeof(kmsg));
     kmsg.rcvid = rcvid;
     cli->ipc_wait_ep = 0;
     cli->state = BLOCKED_REPLY;
@@ -978,7 +912,7 @@ do_ipc_recv(struct proc *self, struct ipc_endpoint *ep, uint64 umsg_addr)
   release(&ep->lock);
   sched();
   int ret = self->ipc_ret;
-  kmsg = self->ipc_buf;
+  memmove(&kmsg, &self->ipc_buf, sizeof(kmsg));
   release(&self->lock);
 
   if(ret == EIPC_OK){
@@ -995,41 +929,31 @@ do_ipc_recv(struct proc *self, struct ipc_endpoint *ep, uint64 umsg_addr)
 static int
 do_ipc_reply(struct proc *self, uint64 rcvid, uint64 ureply_addr)
 {
-  if(rcvid == 0 || ureply_addr == 0)
+  if(ureply_addr == 0)
     return EIPC_INVAL;
 
-  int slot = (int)(rcvid & IPC_REPLY_MASK);
-  uint64 gen = rcvid >> IPC_REPLY_SHIFT;
-  if(gen == 0)
-    return EIPC_INVAL;
+  struct proc *caller = 0;
+  uint64 gen = 0;
+  int rc = decode_rcvid(rcvid, &caller, &gen);
+  if(rc != EIPC_OK)
+    return rc;
 
   struct ipc_reply_msg kreply;
   if(copyin(self->pagetable, (char *)&kreply, ureply_addr, sizeof(kreply)) < 0)
     return EIPC_INVAL;
 
-  acquire(&self->lock);
-  struct proc *caller = 0;
-  if(self->ipc_replies[slot].used && self->ipc_replies[slot].gen == gen)
-    caller = self->ipc_replies[slot].caller;
-  release(&self->lock);
-
-  if(caller == 0)
+  if(caller == self)
     return EIPC_DEAD;
 
   int delivered = 0;
   lock_two_procs(self, caller);
-  if(self->ipc_replies[slot].used &&
-     self->ipc_replies[slot].gen == gen &&
-     self->ipc_replies[slot].caller == caller &&
-     caller->state == BLOCKED_REPLY &&
-     caller->ipc_replier == self){
-    caller->ipc_reply_buf = kreply;
+  if(caller->state == BLOCKED_REPLY &&
+     caller->ipc_replier == self &&
+     caller->ipc_caller_gen == gen){
+    memmove(&caller->ipc_reply_buf, &kreply, sizeof(kreply));
     caller->ipc_ret = EIPC_OK;
     caller->ipc_replier = 0;
-    caller->ipc_reply_slot = -1;
-    self->ipc_replies[slot].used = 0;
-    self->ipc_replies[slot].gen = 0;
-    self->ipc_replies[slot].caller = 0;
+    caller->ipc_caller_gen = 0;
     caller->state = RUNNABLE;
     delivered = 1;
   }
@@ -1231,26 +1155,18 @@ do_ipc_grant_copy(struct proc *self, uint64 rcvid, int gslot, int dir,
   if(len > 0 && (srv_va >= MAXVA || len > MAXVA - srv_va))
     return EIPC_INVAL;
 
-  int rslot = (int)(rcvid & IPC_REPLY_MASK);
-  uint64 gen = rcvid >> IPC_REPLY_SHIFT;
-  if(gen == 0)
-    return EIPC_INVAL;
-
-  acquire(&self->lock);
   struct proc *caller = 0;
-  if(self->ipc_replies[rslot].used && self->ipc_replies[rslot].gen == gen)
-    caller = self->ipc_replies[rslot].caller;
-  release(&self->lock);
-
-  if(caller == 0)
+  uint64 gen = 0;
+  int rc = decode_rcvid(rcvid, &caller, &gen);
+  if(rc != EIPC_OK)
+    return rc;
+  if(caller == self)
     return EIPC_DEAD;
 
   lock_two_procs(self, caller);
-  if(!self->ipc_replies[rslot].used ||
-     self->ipc_replies[rslot].gen != gen ||
-     self->ipc_replies[rslot].caller != caller ||
-     caller->state != BLOCKED_REPLY ||
+  if(caller->state != BLOCKED_REPLY ||
      caller->ipc_replier != self ||
+     caller->ipc_caller_gen != gen ||
      caller->killed){
     unlock_two_procs(self, caller);
     return EIPC_DEAD;
@@ -1378,9 +1294,7 @@ sys_ipc_notify(void)
     release(&ep->lock);
     return EIPC_DEAD;
   }
-  int woke = ep_notify_locked(ep, bits);
+  ep_notify_locked(ep, bits);
   release(&ep->lock);
-  if(woke)
-    wakeup_idle_cpus();
   return EIPC_OK;
 }

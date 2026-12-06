@@ -26,25 +26,17 @@ sub entry {
     print " ret\n";
     print "#endif\n";
 }
-	
+
 entry("fork");
-entry("service_fork");
 entry("exit");
 entry("wait");
-entry("pipe");
-entry("read");
-entry("write");
-entry("close");
 entry("kill");
 entry("exec");
-entry("open");
 entry("mknod");
 entry("unlink");
-entry("fstat");
 entry("link");
 entry("mkdir");
 entry("chdir");
-entry("dup");
 entry("getpid");
 entry("mount");
 entry("umount");
@@ -70,5 +62,9 @@ entry("irq_ack");
 entry("dvmmap");
 entry("dvmunmap");
 entry("devinfo");
-entry("dev_register");
 entry("procdump");
+entry("fork_svc");
+entry("irq_grant");
+entry("proc_hook_register");
+entry("proc_hook_unregister");
+entry("kfs_cmd");

@@ -28,8 +28,7 @@ main()
     hal_intr_inithart();
     binit();         // buffer cache
     iinit();         // inode table
-    fileinit();      // file table
-    cons_proxy_init(); // wire devsw[CONSOLE] to user-space consdrvd proxy
+    kfs_tmp_init();  // temporary raw-inode bridge for vfsd
     vfsinit();       // virtual file system
     initramfsinit(); // read-only in-memory cpio boot archive
     hal_disk_init(); // emulated hard disk

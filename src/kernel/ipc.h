@@ -6,9 +6,6 @@
 #define NIPC_EP         64          // Max active IPC endpoints system-wide
 #define IPC_MSG_WORDS   4           // Inline payload words (32 bytes)
 #define NIPC_GRANTS     4           // Max call-scoped memory grants per RPC
-#define IPC_REPLY_SHIFT 4
-#define NIPC_REPLY      (1 << IPC_REPLY_SHIFT) // Max pending callers per server (16)
-#define IPC_REPLY_MASK  (NIPC_REPLY - 1)
 
 // IPC error codes
 #define EIPC_OK          0
@@ -43,7 +40,6 @@ struct ipc_grant {
   uint64 va;                        // Caller virtual address (never exposed to server)
   uint32 len;                       // Byte length of granted window
   uint16 flags;                     // Bitmask of IPC_GRANT_R | IPC_GRANT_W
-  uint16 _pad;                      // Explicit alignment padding
 };
 
 // Standard fixed-size IPC request / notification message (ipc_send / ipc_recv / ipc_call / ipc_call_grant)
@@ -55,28 +51,20 @@ struct ipc_request_msg {
   uint64 data[IPC_MSG_WORDS];       // Inline message words
   uint32 grant_len[NIPC_GRANTS];    // Kernel-stamped byte lengths of granted windows
   uint16 grant_flags[NIPC_GRANTS];  // Kernel-stamped rights (IPC_GRANT_R | IPC_GRANT_W) per slot
+  int    sender_pid;                // Kernel-stamped sender PID (0 on notify / kernel hook)
 };
 
 // Standard fixed-size IPC reply message (ipc_reply / ipc_call resp)
 struct ipc_reply_msg {
   int    status;                    // Service reply status (0 on success, <0 on error)
-  int    _pad;                      // Explicit alignment padding
   uint64 data[IPC_MSG_WORDS];       // Inline reply words
 };
 
 _Static_assert(sizeof(struct ipc_grant) == 16, "ipc_grant must be 16 bytes");
-_Static_assert(sizeof(struct ipc_request_msg) == 88, "ipc_request_msg must be 88 bytes");
+_Static_assert(sizeof(struct ipc_request_msg) == 96, "ipc_request_msg must be 96 bytes");
 _Static_assert(sizeof(struct ipc_reply_msg) == 40, "ipc_reply_msg must be 40 bytes");
 
-struct proc;
 struct ipc_endpoint;
-
-// Per-process pending reply slot (server side)
-struct ipc_reply_slot {
-  int used;
-  uint64 gen;                       // Monotonic generation counter (prevents rcvid ABA)
-  struct proc *caller;              // Client blocked in BLOCKED_REPLY
-};
 
 // Per-process capability table entry
 struct ipc_cap {

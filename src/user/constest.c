@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause
 //
-// Focused verification suite for user-space console driver (consdrvd).
-//
-// Usage:
-//   constest            - run standard I/O, concurrency, and permission tests
-//   constest --f5 <pid> - test F5 crash isolation: block on read(0), kill
-//                         consdrvd <pid>, verify bounded -1 return and recovery
+// Focused verification suite for user-space console stack (uartd + consoled + vfsd).
+// Covers devinfo(), UART0_IRQ exclusive authority & procdump() gating, edge-case
+// reads/writes, lazy-page fault-in across grants, and multi-writer concurrency.
 //
 
 #include "kernel/types.h"
@@ -36,15 +33,30 @@ test_devinfo_and_security(void)
   if(devinfo(DEV_ID_UART0, (struct dev_info *)0) != -1)
     fail("devinfo(NULL) should fail");
 
-  // Unprivileged processes must not hijack console registration, UART0_IRQ,
-  // or trigger kernel procdump.
+  // Unprivileged processes must not grant/hijack/manipulate UART0_IRQ
+  // or trigger kernel procdump().
+  if(irq_grant(getpid(), info.irq) != -1)
+    fail("unprivileged irq_grant should fail");
+
   int ep = ipc_ep_create();
   if(ep < 0)
     fail("ipc_ep_create failed");
-  if(dev_register(1, ep) != -1)
-    fail("unprivileged dev_register should fail");
-  if(irq_bind(info.irq, ep, 1) != EIPC_BUSY)
-    fail("hijacking consdrvd UART0_IRQ should return EIPC_BUSY");
+  int rcap = ipc_cap_mint(ep, CAP_R, 0);
+  if(rcap < 0)
+    fail("ipc_cap_mint CAP_R failed");
+
+  if(irq_bind(info.irq, rcap, 1) != EIPC_BUSY)
+    fail("hijacking active UART0_IRQ should return EIPC_BUSY");
+  if(irq_ack(info.irq, rcap) != EIPC_PERM)
+    fail("unprivileged irq_ack should return EIPC_PERM");
+  if(irq_enable(info.irq, rcap) != EIPC_PERM)
+    fail("unprivileged irq_enable should return EIPC_PERM");
+  if(irq_disable(info.irq, rcap) != EIPC_PERM)
+    fail("unprivileged irq_disable should return EIPC_PERM");
+  if(irq_unbind(info.irq, rcap) != EIPC_PERM)
+    fail("unprivileged irq_unbind should return EIPC_PERM");
+
+  ipc_close(rcap);
   ipc_close(ep);
 
   if(procdump() != -1)
@@ -70,7 +82,7 @@ test_write_edge_cases(void)
   if(write(1, lazy, tlen) != tlen)
     fail("lazy page console write failed");
 
-  // Multi-chunk write exceeding consdrvd TX_BUF_SIZE (1024).
+  // Multi-chunk write exceeding stage buffers.
   char big[1200];
   memset(big, '.', sizeof(big));
   big[0] = '[';
@@ -87,7 +99,7 @@ test_read_edge_and_kill(void)
   if(read(0, buf, 0) != 0)
     fail("read(0, valid, 0) != 0");
 
-  // Blocked reader killed by parent must exit promptly without wedging consdrvd.
+  // Blocked reader killed by parent must exit promptly without wedging console.
   int pid = fork();
   if(pid < 0)
     fail("fork blocked reader failed");
@@ -131,62 +143,9 @@ test_concurrent_writers(void)
   }
 }
 
-static void
-test_f5_crash_recovery(int cons_pid)
-{
-  int pfd[2];
-  if(pipe(pfd) < 0)
-    fail("pipe failed");
-
-  int reader = fork();
-  if(reader < 0)
-    fail("fork f5 reader failed");
-  if(reader == 0){
-    close(pfd[0]);
-    char c;
-    int r = read(0, &c, 1);
-    write(pfd[1], &r, sizeof(r));
-    close(pfd[1]);
-    exit(0);
-  }
-  close(pfd[1]);
-
-  pause(2);
-  if(kill(cons_pid) != 0)
-    fail("kill consdrvd failed");
-
-  int r = 0;
-  if(read(pfd[0], &r, sizeof(r)) != (int)sizeof(r))
-    fail("failed to read f5 reader result");
-  close(pfd[0]);
-  wait(0);
-
-  if(r != -1)
-    fail("blocked read(0) did not return -1 on consdrvd exit");
-
-  // Wait for init to respawn consdrvd and re-register console endpoint.
-  const char *msg = "constest: F5_RECOVERED\n";
-  int mlen = strlen(msg);
-  int ok = 0;
-  for(int tries = 0; tries < 50; tries++){
-    if(write(1, msg, mlen) == mlen){
-      ok = 1;
-      break;
-    }
-    pause(1);
-  }
-  if(!ok)
-    exit(2);
-  exit(0);
-}
-
 int
-main(int argc, char *argv[])
+main(void)
 {
-  if(argc == 3 && strcmp(argv[1], "--f5") == 0){
-    test_f5_crash_recovery(atoi(argv[2]));
-  }
-
   test_devinfo_and_security();
   test_write_edge_cases();
   test_read_edge_and_kill();

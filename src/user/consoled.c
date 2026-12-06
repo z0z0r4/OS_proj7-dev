@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: BSD-2-Clause
+//
+// Standalone user-space console line-discipline service (consoled).
+// Sits above uartd (raw 16550A byte stream) and implements canonical line
+// editing (\b, Ctrl-U, Ctrl-D EOF, Ctrl-P procdump, \r->\n, echo), notifying
+// vfsd asynchronously whenever committed input lines become available.
+//
+
+#include "kernel/types.h"
+#include "kernel/ipc.h"
+#include "kernel/uart_abi.h"
+#include "kernel/console_abi.h"
+#include "kernel/vfs_abi.h"
+#include "user/user.h"
+
+#define C(x)           ((x) - '@')
+#define INPUT_BUF_SIZE 512
+
+static int recv_cap;
+static int uart_cap;
+static int vfs_notify_cap;
+
+static char console_buf[INPUT_BUF_SIZE];
+static uint console_r;
+static uint console_w;
+static uint console_e;
+
+static void
+uart_send_bytes(const char *buf, int n)
+{
+  if(n <= 0)
+    return;
+  struct ipc_request_msg req;
+  struct ipc_reply_msg resp;
+  struct ipc_grant grant;
+
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = UART_OP_WRITE;
+  grant.va = (uint64)buf;
+  grant.len = (uint32)n;
+  grant.flags = IPC_GRANT_R;
+
+  ipc_call_grant(uart_cap, &req, &resp, &grant, 1);
+}
+
+static void
+echo_backspace(void)
+{
+  uart_send_bytes("\b \b", 3);
+}
+
+static void
+echo_char(char c)
+{
+  uart_send_bytes(&c, 1);
+}
+
+static int
+process_rx_char(uchar raw)
+{
+  int c = (int)raw;
+  if(c == C('P')){
+    procdump();
+    return 0;
+  }
+
+  int committed = 0;
+  switch(c){
+  case C('U'):
+    while(console_e != console_w &&
+          console_buf[(console_e - 1) % INPUT_BUF_SIZE] != '\n'){
+      console_e--;
+      echo_backspace();
+    }
+    break;
+  case C('H'):
+  case '\x7f':
+    if(console_e != console_w){
+      console_e--;
+      echo_backspace();
+    }
+    break;
+  default:
+    if(c != 0 && (console_e - console_r) < INPUT_BUF_SIZE){
+      c = (c == '\r') ? '\n' : c;
+      echo_char((char)c);
+      console_buf[console_e++ % INPUT_BUF_SIZE] = (char)c;
+      if(c == '\n' || c == C('D') || (console_e - console_r) == INPUT_BUF_SIZE){
+        console_w = console_e;
+        committed = 1;
+      }
+    }
+    break;
+  }
+  return committed;
+}
+
+static void
+pull_uart_rx(void)
+{
+  uchar raw[128];
+  int notify_vfs = 0;
+
+  for(;;){
+    struct ipc_request_msg req;
+    struct ipc_reply_msg resp;
+    struct ipc_grant grant;
+
+    memset(&req, 0, sizeof(req));
+    memset(&resp, 0, sizeof(resp));
+    req.tag = UART_OP_READ_POLL;
+    grant.va = (uint64)raw;
+    grant.len = sizeof(raw);
+    grant.flags = IPC_GRANT_W;
+
+    if(ipc_call_grant(uart_cap, &req, &resp, &grant, 1) != EIPC_OK || resp.status <= 0)
+      break;
+
+    int got = resp.status;
+    for(int i = 0; i < got; i++){
+      if(process_rx_char(raw[i]))
+        notify_vfs = 1;
+    }
+    if(got < (int)sizeof(raw))
+      break;
+  }
+
+  if(notify_vfs && vfs_notify_cap >= 0)
+    ipc_notify(vfs_notify_cap, VFS_NOTIFY_CONSOLE_RX);
+}
+
+static void
+handle_write(const struct ipc_request_msg *req)
+{
+  struct ipc_reply_msg rep;
+  memset(&rep, 0, sizeof(rep));
+
+  uint32 n = req->grant_len[0];
+  if(n == 0){
+    rep.status = 0;
+    ipc_reply(req->rcvid, &rep);
+    return;
+  }
+  if((req->grant_flags[0] & IPC_GRANT_R) == 0){
+    rep.status = -1;
+    ipc_reply(req->rcvid, &rep);
+    return;
+  }
+
+  char stage[256];
+  uint32 off = 0;
+  while(off < n){
+    uint32 chunk = n - off;
+    if(chunk > sizeof(stage))
+      chunk = sizeof(stage);
+    if(ipc_grant_read(req->rcvid, 0, stage, off, chunk) != EIPC_OK){
+      rep.status = (off > 0) ? (int)off : -1;
+      ipc_reply(req->rcvid, &rep);
+      return;
+    }
+    uart_send_bytes(stage, (int)chunk);
+    off += chunk;
+  }
+
+  rep.status = (int)n;
+  ipc_reply(req->rcvid, &rep);
+}
+
+static void
+handle_read_poll(const struct ipc_request_msg *req)
+{
+  struct ipc_reply_msg rep;
+  memset(&rep, 0, sizeof(rep));
+
+  if(console_r == console_w)
+    pull_uart_rx();
+
+  uint32 target = req->grant_len[0];
+  if(target == 0){
+    rep.status = 0;
+    ipc_reply(req->rcvid, &rep);
+    return;
+  }
+  if((req->grant_flags[0] & IPC_GRANT_W) == 0){
+    rep.status = -1;
+    ipc_reply(req->rcvid, &rep);
+    return;
+  }
+  if(console_r == console_w){
+    rep.status = CONSOLE_AGAIN;
+    ipc_reply(req->rcvid, &rep);
+    return;
+  }
+
+  uint32 copied = 0;
+  char stage[128];
+  uint32 slen = 0;
+
+  while(copied + slen < target && console_r != console_w){
+    uint rpos = console_r++;
+    char c = console_buf[rpos % INPUT_BUF_SIZE];
+
+    if(c == C('D')){
+      if(copied + slen > 0){
+        // Leave Ctrl-D for the next read() so caller observes a 0-byte EOF next.
+        console_r--;
+      }
+      break;
+    }
+
+    stage[slen++] = c;
+    if(slen == sizeof(stage) || c == '\n'){
+      if(ipc_grant_write(req->rcvid, 0, copied, stage, slen) != EIPC_OK){
+        console_r = rpos + 1 - slen;
+        rep.status = (copied > 0) ? (int)copied : -1;
+        ipc_reply(req->rcvid, &rep);
+        return;
+      }
+      copied += slen;
+      slen = 0;
+      if(c == '\n')
+        break;
+    }
+  }
+
+  if(slen > 0){
+    if(ipc_grant_write(req->rcvid, 0, copied, stage, slen) != EIPC_OK){
+      console_r -= slen;
+      rep.status = (copied > 0) ? (int)copied : -1;
+      ipc_reply(req->rcvid, &rep);
+      return;
+    }
+    copied += slen;
+  }
+
+  rep.status = (int)copied;
+  ipc_reply(req->rcvid, &rep);
+}
+
+int
+main(int argc, char *argv[])
+{
+  if(argc < 4)
+    exit(1);
+
+  recv_cap = atoi(argv[1]);
+  uart_cap = atoi(argv[2]);
+  vfs_notify_cap = atoi(argv[3]);
+
+  struct ipc_request_msg req;
+  while(ipc_recv(recv_cap, &req) == EIPC_OK){
+    if(req.tag == IPC_TAG_NOTIFY){
+      if(req.notify & CONSOLE_NOTIFY_UART_RX)
+        pull_uart_rx();
+      continue;
+    }
+
+    if(req.tag == CONSOLE_OP_PING){
+      struct ipc_reply_msg rep;
+      memset(&rep, 0, sizeof(rep));
+      rep.status = 0;
+      if(req.rcvid != 0)
+        ipc_reply(req.rcvid, &rep);
+    } else if(req.tag == CONSOLE_OP_WRITE){
+      if(req.rcvid != 0)
+        handle_write(&req);
+    } else if(req.tag == CONSOLE_OP_READ_POLL){
+      if(req.rcvid != 0)
+        handle_read_poll(&req);
+    } else if(req.rcvid != 0){
+      struct ipc_reply_msg rep;
+      memset(&rep, 0, sizeof(rep));
+      rep.status = EIPC_INVAL;
+      ipc_reply(req.rcvid, &rep);
+    }
+  }
+
+  exit(0);
+}
