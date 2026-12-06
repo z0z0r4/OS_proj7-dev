@@ -51,6 +51,7 @@ struct ipc_request_msg {
   uint64 data[IPC_MSG_WORDS];       // Inline message words
   uint32 grant_len[NIPC_GRANTS];    // Kernel-stamped byte lengths of granted windows
   uint16 grant_flags[NIPC_GRANTS];  // Kernel-stamped rights (IPC_GRANT_R | IPC_GRANT_W) per slot
+  int    sender_pid;                // Kernel-stamped sender PID (0 on notify / kernel hook)
 };
 
 // Standard fixed-size IPC reply message (ipc_reply / ipc_call resp)
@@ -60,7 +61,7 @@ struct ipc_reply_msg {
 };
 
 _Static_assert(sizeof(struct ipc_grant) == 16, "ipc_grant must be 16 bytes");
-_Static_assert(sizeof(struct ipc_request_msg) == 88, "ipc_request_msg must be 88 bytes");
+_Static_assert(sizeof(struct ipc_request_msg) == 96, "ipc_request_msg must be 96 bytes");
 _Static_assert(sizeof(struct ipc_reply_msg) == 40, "ipc_reply_msg must be 40 bytes");
 
 struct ipc_endpoint;

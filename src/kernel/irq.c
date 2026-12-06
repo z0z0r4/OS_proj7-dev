@@ -203,7 +203,7 @@ irq_lookup_owned_locked(int irq, int cap)
 
   struct ipc_endpoint *ep = 0;
   uint64 ep_gen = 0;
-  int rc = ipc_cap_resolve(myproc(), cap, CAP_R, &ep, &ep_gen);
+  int rc = ipc_cap_resolve(myproc(), cap, CAP_R, &ep, &ep_gen, 0);
   if(rc < 0)
     return rc;
 
@@ -303,7 +303,7 @@ sys_irq_bind(void)
 
   struct ipc_endpoint *ep = 0;
   uint64 ep_gen = 0;
-  int rc = ipc_cap_resolve(p, cap, CAP_R, &ep, &ep_gen);
+  int rc = ipc_cap_resolve(p, cap, CAP_R, &ep, &ep_gen, 0);
   if(rc < 0)
     return rc;
 
@@ -450,7 +450,7 @@ irq_is_owner(int irq, struct proc *p)
   for(int i = 0; i < NOIPC; i++){
     struct ipc_endpoint *cap_ep = 0;
     uint64 cap_gen = 0;
-    if(ipc_cap_resolve(p, i, CAP_R, &cap_ep, &cap_gen) == EIPC_OK &&
+    if(ipc_cap_resolve(p, i, CAP_R, &cap_ep, &cap_gen, 0) == EIPC_OK &&
        cap_ep == ep && cap_gen == ep_gen)
       return 1;
   }

@@ -266,13 +266,14 @@ int             ipc_proc_fork_slot(struct proc *, struct proc *, int);
 int             ipc_cap_check(struct proc *, int, uint32);
 void            ipc_proc_exit(struct proc *);
 void            ipc_proc_kill(struct proc *, int);
-int             ipc_cap_resolve(struct proc *, int, uint32, struct ipc_endpoint **, uint64 *);
+int             ipc_cap_resolve(struct proc *, int, uint32, struct ipc_endpoint **, uint64 *, uint64 *);
 int             ipc_ep_attach_source(struct ipc_endpoint *, uint64);
 void            ipc_ep_detach_source(struct ipc_endpoint *);
 void            ipc_ep_notify(struct ipc_endpoint *, uint64);
 int             ipc_cap_retain_send(struct proc *, int, struct ipc_endpoint **, uint64 *, uint64 *);
 int             ipc_ep_retain_send(struct ipc_endpoint *, uint64);
 void            ipc_ep_release_send(struct ipc_endpoint *);
+int             ipc_kcall(struct ipc_endpoint *, uint64, uint64, const struct ipc_request_msg *, struct ipc_reply_msg *);
 int             ipc_kcall_grant(struct ipc_endpoint *, uint64, uint64, const struct ipc_request_msg *, struct ipc_reply_msg *, const struct ipc_grant *, int);
 
 // irq.c
