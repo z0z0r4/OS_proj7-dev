@@ -275,8 +275,6 @@ UPROGS=\
 	$(BUILD)/$U/_dorphan\
 	$(BUILD)/$U/_ipctest\
 	$(BUILD)/$U/_cowtest\
-	$(BUILD)/$U/_ctrd\
-	$(BUILD)/$U/_ctrcli\
 	$(BUILD)/$U/_dvmmaptest\
 	$(BUILD)/$U/_constest\
 
