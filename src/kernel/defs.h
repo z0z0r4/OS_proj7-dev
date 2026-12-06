@@ -153,6 +153,7 @@ void            printfinit(void);
 int             cpuid(void);
 void            kexit(int);
 int             kfork(void);
+int             kfork_service(int, int);
 int             growproc(int);
 void            proc_mapstacks(pagetable_t);
 pagetable_t     proc_pagetable(struct proc *);
@@ -261,6 +262,8 @@ void            virtio_disk_watchdog(void);
 void            ipcinit(void);
 void            ipc_proc_init(struct proc *);
 void            ipc_proc_fork(struct proc *, struct proc *);
+int             ipc_proc_fork_slot(struct proc *, struct proc *, int);
+int             ipc_cap_check(struct proc *, int, uint32);
 void            ipc_proc_exit(struct proc *);
 void            ipc_proc_kill(struct proc *, int);
 int             ipc_cap_resolve(struct proc *, int, uint32, struct ipc_endpoint **, uint64 *);
@@ -277,6 +280,10 @@ void            irqinit(void);
 int             irq_dispatch(int);
 void            irq_unbind_ep(struct ipc_endpoint *, uint64);
 int             irq_is_owner(int, struct proc *);
+int             irq_route_bound(int);
+int             irq_authority_grant(struct proc *, int);
+void            irq_authority_release(struct proc *);
+int             proc_irq_authorized(struct proc *, int);
 
 // devmap.c
 void            devmap_init(struct proc *);

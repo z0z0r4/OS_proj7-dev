@@ -28,6 +28,7 @@ sub entry {
 }
 	
 entry("fork");
+entry("service_fork");
 entry("exit");
 entry("wait");
 entry("pipe");

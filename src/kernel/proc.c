@@ -4,6 +4,7 @@
 #include "riscv.h"
 #include "spinlock.h"
 #include "proc.h"
+#include "irq.h"
 #include "defs.h"
 
 struct cpu cpus[NCPU];
@@ -208,6 +209,9 @@ freeproc(struct proc *p)
   p->chan = 0;
   p->killed = 0;
   p->xstate = 0;
+  // Drop any delegated IRQ authority before the slot can be reused.
+  // No-op for processes that never held one.
+  irq_authority_release(p);
   ipc_proc_init(p);
   p->state = UNUSED;
 
@@ -310,17 +314,24 @@ growproc(int n)
   return 0;
 }
 
-// Create a new process, copying the parent.
-// Sets up child kernel stack to return as if from fork() system call.
-int
-kfork(void)
+// Shared process-creation core for kfork() and kfork_service().
+// copy_all_caps selects ordinary fork semantics (full capability-table
+// inheritance); otherwise exactly one capability slot is copied and the
+// child receives the delegated IRQ authority (irq >= 0).
+//
+// Fallible policy steps (IRQ authority grant, capability validation) run
+// before open-file/cwd references are taken, so a failure can be rolled
+// back by freeproc() without leaking file or inode references. The child
+// is only made RUNNABLE after every step has succeeded, so no other CPU
+// can observe a service process with partially initialized authority.
+static int
+do_fork(int flags, int server_cap_slot, int irq, int copy_all_caps)
 {
   int i, pid;
   struct proc *np;
   struct proc *p = myproc();
 
-  // Allocate process from the ordinary user pool (never service slots).
-  if((np = allocproc(0)) == 0){
+  if((np = allocproc(flags)) == 0){
     return -1;
   }
 
@@ -338,12 +349,29 @@ kfork(void)
   // Cause fork to return 0 in the child.
   np->trapframe->a0 = 0;
 
-  // increment reference counts on open file descriptors.
+  // Allocate the exclusive IRQ authority before any irreversible reference
+  // copy; granting can fail if another service already owns the IRQ.
+  if(irq >= 0 && irq_authority_grant(np, irq) < 0){
+    freeproc(np);
+    release(&np->lock);
+    return -1;
+  }
+
+  // Service children receive only the explicitly named capability; ordinary
+  // children keep the inherited full-table semantics.
+  if(copy_all_caps){
+    ipc_proc_fork(p, np);
+  } else if(ipc_proc_fork_slot(p, np, server_cap_slot) < 0){
+    freeproc(np);
+    release(&np->lock);
+    return -1;
+  }
+
+  // No failure paths past this point: take file/cwd references last.
   for(i = 0; i < NOFILE; i++)
     if(p->ofile[i])
       np->ofile[i] = filedup(p->ofile[i]);
   np->cwd = idup(p->cwd);
-  ipc_proc_fork(p, np);
 
   safestrcpy(np->name, p->name, sizeof(p->name));
 
@@ -360,6 +388,32 @@ kfork(void)
   release(&np->lock);
 
   return pid;
+}
+
+// Create a new process, copying the parent.
+// Sets up child kernel stack to return as if from fork() system call.
+int
+kfork(void)
+{
+  return do_fork(0, -1, -1, 1);
+}
+
+// Create a service process in the reserved slot pool. Only initproc may
+// call this (enforced here and in sys_service_fork()); the child inherits
+// exactly one receive-only server capability and the named IRQ authority.
+int
+kfork_service(int server_cap_slot, int irq)
+{
+  struct proc *p = myproc();
+  if(p != initproc)
+    return -1;
+  if(irq < 0 || irq >= NIRQ)
+    return -1;
+  // Defence in depth: sys_service_fork() already checked this, but keeping
+  // the invariant here makes kfork_service() safe for future kernel callers.
+  if(ipc_cap_check(p, server_cap_slot, CAP_R) < 0)
+    return -1;
+  return do_fork(PFLAG_SERVICE, server_cap_slot, irq, 0);
 }
 
 // Pass p's abandoned children to init.
@@ -403,6 +457,11 @@ kexit(int status)
   p->cwd = 0;
 
   ipc_proc_exit(p);
+
+  // Revoke delegated IRQ authority at process death, after IPC teardown
+  // (which may auto-unbind the route). freeproc() repeats this as an
+  // idempotent safety net for failed creations and slot reuse.
+  irq_authority_release(p);
 
   // Free the exiting process's own user address space and trapframe in
   // parallel here (with no locks held) rather than serializing all zombie

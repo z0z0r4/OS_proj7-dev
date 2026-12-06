@@ -8,6 +8,7 @@ struct dev_info;
 
 // system calls
 int fork(void);
+int service_fork(int server_cap_slot, int irq);
 int exit(int) __attribute__((noreturn));
 int wait(int*);
 int pipe(int*);

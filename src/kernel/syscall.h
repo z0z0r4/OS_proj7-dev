@@ -43,3 +43,4 @@
 #define SYS_devinfo         42
 #define SYS_dev_register    43
 #define SYS_procdump        44
+#define SYS_service_fork    45
