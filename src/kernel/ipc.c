@@ -689,7 +689,6 @@ ipc_send_core(struct proc *self, struct ipc_endpoint *ep, uint64 ep_gen,
   memset(kgrants, 0, sizeof(kgrants));
   for(int i = 0; i < ngrants; i++){
     kgrants[i] = grants_in[i];
-    kgrants[i]._pad = 0;
     if((kgrants[i].flags & ~IPC_GRANT_ALL) != 0)
       return EIPC_INVAL;
     if(kgrants[i].flags == IPC_GRANT_NONE){
@@ -702,7 +701,9 @@ ipc_send_core(struct proc *self, struct ipc_endpoint *ep, uint64 ep_gen,
     }
   }
 
-  struct ipc_request_msg kmsg = *req_in;
+  struct ipc_request_msg kmsg;
+  memset(&kmsg, 0, sizeof(kmsg));
+  memmove(&kmsg, req_in, sizeof(kmsg));
   if(kmsg.tag == IPC_TAG_NOTIFY)
     return EIPC_INVAL;
   kmsg.badge = badge;
@@ -728,7 +729,7 @@ ipc_send_core(struct proc *self, struct ipc_endpoint *ep, uint64 ep_gen,
   if(!is_call){
     struct proc *srv = recvq_pop(ep);
     if(srv != 0){
-      srv->ipc_buf = kmsg;
+      memmove(&srv->ipc_buf, &kmsg, sizeof(kmsg));
       acquire(&srv->lock);
       srv->ipc_wait_ep = 0;
       srv->ipc_ret = EIPC_OK;
@@ -769,7 +770,7 @@ ipc_send_core(struct proc *self, struct ipc_endpoint *ep, uint64 ep_gen,
       self->ipc_ngrants = ngrants;
 
       kmsg.rcvid = rcvid;
-      srv->ipc_buf = kmsg;
+      memmove(&srv->ipc_buf, &kmsg, sizeof(kmsg));
       srv->ipc_wait_ep = 0;
       srv->ipc_ret = EIPC_OK;
       srv->state = RUNNABLE;
@@ -786,7 +787,7 @@ ipc_send_core(struct proc *self, struct ipc_endpoint *ep, uint64 ep_gen,
       drain_and_clear_grants_locked(self);
       int ret = self->ipc_ret;
       if(ret == EIPC_OK && resp_out != 0)
-        *resp_out = self->ipc_reply_buf;
+        memmove(resp_out, &self->ipc_reply_buf, sizeof(*resp_out));
       release(&self->lock);
       return ret;
     }
@@ -804,7 +805,7 @@ ipc_send_core(struct proc *self, struct ipc_endpoint *ep, uint64 ep_gen,
     memmove(self->ipc_grants, kgrants, sizeof(kgrants));
     self->ipc_ngrants = ngrants;
   }
-  self->ipc_buf = kmsg;
+  memmove(&self->ipc_buf, &kmsg, sizeof(kmsg));
   self->ipc_need_reply = is_call;
   self->ipc_wait_ep = ep;
   self->ipc_ret = EIPC_OK;
@@ -818,7 +819,7 @@ ipc_send_core(struct proc *self, struct ipc_endpoint *ep, uint64 ep_gen,
     drain_and_clear_grants_locked(self);
   int ret = self->ipc_ret;
   if(is_call && ret == EIPC_OK && resp_out != 0)
-    *resp_out = self->ipc_reply_buf;
+    memmove(resp_out, &self->ipc_reply_buf, sizeof(*resp_out));
   release(&self->lock);
   return ret;
 }
@@ -907,7 +908,7 @@ do_ipc_recv(struct proc *self, struct ipc_endpoint *ep, uint64 umsg_addr)
         ep->sendq_tail = prev;
       cli->ipc_qnext = 0;
 
-      kmsg = cli->ipc_buf;
+      memmove(&kmsg, &cli->ipc_buf, sizeof(kmsg));
       kmsg.rcvid = 0;
 
       acquire(&cli->lock);
@@ -942,7 +943,7 @@ do_ipc_recv(struct proc *self, struct ipc_endpoint *ep, uint64 umsg_addr)
       ep->sendq_tail = prev;
     cli->ipc_qnext = 0;
 
-    kmsg = cli->ipc_buf;
+    memmove(&kmsg, &cli->ipc_buf, sizeof(kmsg));
     kmsg.rcvid = rcvid;
     cli->ipc_wait_ep = 0;
     cli->state = BLOCKED_REPLY;
@@ -978,7 +979,7 @@ do_ipc_recv(struct proc *self, struct ipc_endpoint *ep, uint64 umsg_addr)
   release(&ep->lock);
   sched();
   int ret = self->ipc_ret;
-  kmsg = self->ipc_buf;
+  memmove(&kmsg, &self->ipc_buf, sizeof(kmsg));
   release(&self->lock);
 
   if(ret == EIPC_OK){
@@ -1023,7 +1024,7 @@ do_ipc_reply(struct proc *self, uint64 rcvid, uint64 ureply_addr)
      self->ipc_replies[slot].caller == caller &&
      caller->state == BLOCKED_REPLY &&
      caller->ipc_replier == self){
-    caller->ipc_reply_buf = kreply;
+    memmove(&caller->ipc_reply_buf, &kreply, sizeof(kreply));
     caller->ipc_ret = EIPC_OK;
     caller->ipc_replier = 0;
     caller->ipc_reply_slot = -1;

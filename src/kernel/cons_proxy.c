@@ -56,7 +56,6 @@ cons_proxy_call(uint64 op, uint64 user_va, int n, uint16 grant_flags)
   grant.va = user_va;
   grant.len = (uint32)n;
   grant.flags = grant_flags;
-  grant._pad = 0;
 
   int rc = ipc_kcall_grant(ep, ep_gen, badge, &req, &resp, &grant, 1);
   ipc_ep_release_send(ep);

@@ -43,7 +43,6 @@ struct ipc_grant {
   uint64 va;                        // Caller virtual address (never exposed to server)
   uint32 len;                       // Byte length of granted window
   uint16 flags;                     // Bitmask of IPC_GRANT_R | IPC_GRANT_W
-  uint16 _pad;                      // Explicit alignment padding
 };
 
 // Standard fixed-size IPC request / notification message (ipc_send / ipc_recv / ipc_call / ipc_call_grant)
@@ -60,7 +59,6 @@ struct ipc_request_msg {
 // Standard fixed-size IPC reply message (ipc_reply / ipc_call resp)
 struct ipc_reply_msg {
   int    status;                    // Service reply status (0 on success, <0 on error)
-  int    _pad;                      // Explicit alignment padding
   uint64 data[IPC_MSG_WORDS];       // Inline reply words
 };
 

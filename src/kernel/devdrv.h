@@ -10,7 +10,6 @@ struct dev_info {
   uint64 pa;     // Pure physical MMIO base address (no direct-map bits)
   uint64 size;   // MMIO register window size in bytes
   int    irq;    // Hardware IRQ number for irq_bind()
-  int    _pad;
 };
 
 _Static_assert(sizeof(struct dev_info) == 24, "dev_info must be 24 bytes");
