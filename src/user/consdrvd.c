@@ -63,10 +63,10 @@ struct pending_writer {
   uint32 offset;
 };
 
-static struct pending_reader readers[NIPC_REPLY];
+static struct pending_reader readers[16];
 static int nreaders;
 
-static struct pending_writer writers[NIPC_REPLY];
+static struct pending_writer writers[16];
 static int nwriters;
 
 static inline uchar
@@ -418,9 +418,9 @@ main(int argc, char *argv[])
         reply_status(req.rcvid, EIPC_PERM);
         continue;
       }
-      if(nreaders >= NIPC_REPLY)
+      if(nreaders >= 16)
         prune_dead_readers();
-      if(nreaders >= NIPC_REPLY){
+      if(nreaders >= 16){
         reply_status(req.rcvid, -1);
         continue;
       }
@@ -438,9 +438,9 @@ main(int argc, char *argv[])
         reply_status(req.rcvid, EIPC_PERM);
         continue;
       }
-      if(nwriters >= NIPC_REPLY)
+      if(nwriters >= 16)
         prune_dead_writers();
-      if(nwriters >= NIPC_REPLY){
+      if(nwriters >= 16){
         reply_status(req.rcvid, -1);
         continue;
       }

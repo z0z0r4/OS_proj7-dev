@@ -6,9 +6,6 @@
 #define NIPC_EP         64          // Max active IPC endpoints system-wide
 #define IPC_MSG_WORDS   4           // Inline payload words (32 bytes)
 #define NIPC_GRANTS     4           // Max call-scoped memory grants per RPC
-#define IPC_REPLY_SHIFT 4
-#define NIPC_REPLY      (1 << IPC_REPLY_SHIFT) // Max pending callers per server (16)
-#define IPC_REPLY_MASK  (NIPC_REPLY - 1)
 
 // IPC error codes
 #define EIPC_OK          0
@@ -66,15 +63,7 @@ _Static_assert(sizeof(struct ipc_grant) == 16, "ipc_grant must be 16 bytes");
 _Static_assert(sizeof(struct ipc_request_msg) == 88, "ipc_request_msg must be 88 bytes");
 _Static_assert(sizeof(struct ipc_reply_msg) == 40, "ipc_reply_msg must be 40 bytes");
 
-struct proc;
 struct ipc_endpoint;
-
-// Per-process pending reply slot (server side)
-struct ipc_reply_slot {
-  int used;
-  uint64 gen;                       // Monotonic generation counter (prevents rcvid ABA)
-  struct proc *caller;              // Client blocked in BLOCKED_REPLY
-};
 
 // Per-process capability table entry
 struct ipc_cap {

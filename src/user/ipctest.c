@@ -425,11 +425,11 @@ test_async_notifications(void)
   printf("OK\n");
 }
 
-// 7. Test multi-slot deferred replies (out-of-order, ABA safety, >NIPC_REPLY backpressure)
+// 7. Test multi-caller deferred replies (out-of-order, ABA safety, 18-caller fan-in & notify priority)
 static void
 test_deferred_multi_reply_and_aba(void)
 {
-  printf("[7/10] testing multi-slot rcvid (out-of-order, ABA & full-table)... ");
+  printf("[7/10] testing multi-caller rcvid (out-of-order, ABA & 18-caller fan-in)... ");
 
   // Part A: Receive 3 concurrent ipc_calls WITHOUT replying, then reply in reverse order
   int ep = ipc_ep_create();
@@ -521,49 +521,9 @@ test_deferred_multi_reply_and_aba(void)
   wait(&st);
   ASSERT_EQ(st, 0, "newcomer exit");
 
-  // Part C: > NIPC_REPLY (18 > 16) concurrent callers + async notify while full
-  const int NOVER = NIPC_REPLY + 2;
-  int srv_pid = fork();
-  if(srv_pid == 0){
-    uint64 rcvids[NIPC_REPLY];
-    uint64 vals[NIPC_REPLY];
-    struct ipc_request_msg m;
-    struct ipc_reply_msg r;
-
-    // Fill all 16 reply slots without replying!
-    for(int i = 0; i < NIPC_REPLY; i++){
-      ASSERT_EQ(ipc_recv(ep, &m), EIPC_OK, "fill slot recv");
-      rcvids[i] = m.rcvid;
-      vals[i] = m.data[0];
-    }
-
-    // Even with all 16 reply slots full and 2 extra clients queued in sendq,
-    // server must STILL receive async notifications without deadlocking!
-    ASSERT_EQ(ipc_recv(ep, &m), EIPC_OK, "recv notify while reply slots full");
-    ASSERT_EQ(m.tag, IPC_TAG_NOTIFY, "received notify while full");
-    ASSERT_EQ(m.rcvid, 0, "notify rcvid is 0");
-
-    // Flush the 16 pending callers, freeing slots for the 2 queued in sendq
-    for(int i = 0; i < NIPC_REPLY; i++){
-      memset(&r, 0, sizeof(r));
-      r.status = EIPC_OK;
-      r.data[0] = vals[i] + 1000;
-      ASSERT_EQ(ipc_reply(rcvids[i], &r), EIPC_OK, "flush full slot");
-    }
-
-    // Now receive and reply to the remaining 2 queued callers from sendq
-    for(int i = 0; i < NOVER - NIPC_REPLY; i++){
-      ASSERT_EQ(ipc_recv(ep, &m), EIPC_OK, "recv queued overflow caller");
-      memset(&r, 0, sizeof(r));
-      r.status = EIPC_OK;
-      r.data[0] = m.data[0] + 1000;
-      ASSERT_EQ(ipc_reply(m.rcvid, &r), EIPC_OK, "reply queued overflow caller");
-    }
-    ipc_close(ep);
-    exit(0);
-  }
-
-  for(int i = 0; i < NOVER; i++){
+  // Part C: 18 concurrent deferred callers + Priority-1 async notify ahead of sendq
+  const int NCONC = 18;
+  for(int i = 0; i < NCONC; i++){
     int wcap = ipc_cap_mint(ep, CAP_W, 0x800 + i);
     if(fork() == 0){
       ipc_close(ep);
@@ -572,23 +532,54 @@ test_deferred_multi_reply_and_aba(void)
       memset(&req, 0, sizeof(req));
       req.tag = 77;
       req.data[0] = i;
-      ASSERT_EQ(ipc_call(wcap, &req, &resp), EIPC_OK, "overflow client call");
-      ASSERT_EQ(resp.status, EIPC_OK, "overflow reply status");
-      ASSERT_EQ(resp.data[0], (uint64)i + 1000, "overflow client result");
+      ASSERT_EQ(ipc_call(wcap, &req, &resp), EIPC_OK, "concurrent client call");
+      ASSERT_EQ(resp.status, EIPC_OK, "concurrent reply status");
+      ASSERT_EQ(resp.data[0], (uint64)i + 1000, "concurrent client result");
       ipc_close(wcap);
       exit(0);
     }
     ipc_close(wcap);
   }
 
-  // Let all 18 clients issue ipc_call (16 fill slots, 2 queue in sendq), then send notify
+  // Let all 18 clients queue in sendq, then post an async notify before server receives
   pause(3);
-  ASSERT_EQ(ipc_notify(ep, 0x42), EIPC_OK, "trigger flush notify");
+  ASSERT_EQ(ipc_notify(ep, 0x42), EIPC_OK, "post notify while sendq populated");
+
+  int srv_pid = fork();
+  if(srv_pid == 0){
+    uint64 rcvids[18];
+    uint64 vals[18];
+    struct ipc_request_msg m;
+    struct ipc_reply_msg r;
+
+    // Priority 1: pending async notification preempts queued sendq callers
+    ASSERT_EQ(ipc_recv(ep, &m), EIPC_OK, "recv notify ahead of sendq");
+    ASSERT_EQ(m.tag, IPC_TAG_NOTIFY, "received notify first");
+    ASSERT_EQ(m.notify, 0x42, "notify bitmask preserved");
+    ASSERT_EQ(m.rcvid, 0, "notify rcvid is 0");
+
+    // Accept all 18 callers into BLOCKED_REPLY simultaneously without replying first
+    for(int i = 0; i < NCONC; i++){
+      ASSERT_EQ(ipc_recv(ep, &m), EIPC_OK, "accept concurrent caller");
+      rcvids[i] = m.rcvid;
+      vals[i] = m.data[0];
+    }
+
+    // Reply to all 18 pending callers
+    for(int i = 0; i < NCONC; i++){
+      memset(&r, 0, sizeof(r));
+      r.status = EIPC_OK;
+      r.data[0] = vals[i] + 1000;
+      ASSERT_EQ(ipc_reply(rcvids[i], &r), EIPC_OK, "reply concurrent caller");
+    }
+    ipc_close(ep);
+    exit(0);
+  }
   ipc_close(ep);
 
-  for(int i = 0; i < NOVER + 1; i++){
+  for(int i = 0; i < NCONC + 1; i++){
     wait(&st);
-    ASSERT_EQ(st, 0, "overflow test child exit");
+    ASSERT_EQ(st, 0, "concurrent fan-in child exit");
   }
   printf("OK\n");
 }

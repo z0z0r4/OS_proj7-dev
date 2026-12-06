@@ -213,80 +213,87 @@ ipc_cap_check(struct proc *p, int cap, uint32 rights)
   return 0;
 }
 
-// Allocate a pending reply slot in srv for caller.
-// Caller must hold both srv->lock and caller->lock.
-// Returns non-zero rcvid on success, or 0 if all NIPC_REPLY slots are occupied.
-static uint64
-alloc_reply_slot_locked(struct proc *srv, struct proc *caller)
+#define IPC_RCVID_PROC_BITS 7
+#define IPC_RCVID_PROC_MASK ((1ULL << IPC_RCVID_PROC_BITS) - 1)
+#define IPC_RCVID_GEN_MASK  ((1ULL << (64 - IPC_RCVID_PROC_BITS)) - 1)
+
+_Static_assert(NPROC <= (1 << IPC_RCVID_PROC_BITS), "NPROC exceeds IPC_RCVID_PROC_BITS");
+
+static int
+decode_rcvid(uint64 rcvid, struct proc **caller_out, uint64 *gen_out)
 {
-  const uint64 GEN_MASK = (1ULL << (64 - IPC_REPLY_SHIFT)) - 1;
-  for(int i = 0; i < NIPC_REPLY; i++){
-    if(!srv->ipc_replies[i].used){
-      uint64 gen = (++srv->ipc_reply_gen) & GEN_MASK;
-      if(gen == 0)
-        gen = (++srv->ipc_reply_gen) & GEN_MASK;
-      srv->ipc_replies[i].used = 1;
-      srv->ipc_replies[i].gen = gen;
-      srv->ipc_replies[i].caller = caller;
-      caller->ipc_replier = srv;
-      caller->ipc_reply_slot = i;
-      return (gen << IPC_REPLY_SHIFT) | (uint64)i;
-    }
-  }
-  return 0;
+  if(rcvid == 0)
+    return EIPC_INVAL;
+  int cidx = (int)(rcvid & IPC_RCVID_PROC_MASK);
+  uint64 gen = rcvid >> IPC_RCVID_PROC_BITS;
+  if(gen == 0 || cidx < 0 || cidx >= NPROC)
+    return EIPC_INVAL;
+  *caller_out = &proc[cidx];
+  *gen_out = gen;
+  return EIPC_OK;
+}
+
+// Bind caller to server srv for a pending reply and mint an ABA-safe rcvid.
+// Caller must hold both srv->lock and caller->lock.
+static uint64
+bind_reply_caller_locked(struct proc *srv, struct proc *caller)
+{
+  uint64 gen = (++srv->ipc_reply_gen) & IPC_RCVID_GEN_MASK;
+  if(gen == 0)
+    gen = (++srv->ipc_reply_gen) & IPC_RCVID_GEN_MASK;
+
+  int cidx = (int)(caller - proc);
+  caller->ipc_replier = srv;
+  caller->ipc_caller_gen = gen;
+  return (gen << IPC_RCVID_PROC_BITS) | (uint64)cidx;
 }
 
 // Cancel one specific pending caller identified by rcvid on server srv.
 static void
 cancel_reply_rcvid(struct proc *srv, uint64 rcvid, int err)
 {
-  if(rcvid == 0)
-    return;
-
-  int slot = (int)(rcvid & IPC_REPLY_MASK);
-  uint64 gen = rcvid >> IPC_REPLY_SHIFT;
-  if(gen == 0)
-    return;
-
-  acquire(&srv->lock);
   struct proc *caller = 0;
-  if(srv->ipc_replies[slot].used && srv->ipc_replies[slot].gen == gen)
-    caller = srv->ipc_replies[slot].caller;
-  release(&srv->lock);
+  uint64 gen = 0;
+  if(decode_rcvid(rcvid, &caller, &gen) != EIPC_OK || caller == srv)
+    return;
 
-  if(caller != 0){
-    lock_two_procs(srv, caller);
-    if(srv->ipc_replies[slot].used &&
-       srv->ipc_replies[slot].gen == gen &&
-       srv->ipc_replies[slot].caller == caller &&
-       caller->state == BLOCKED_REPLY &&
-       caller->ipc_replier == srv){
-      srv->ipc_replies[slot].used = 0;
-      srv->ipc_replies[slot].gen = 0;
-      srv->ipc_replies[slot].caller = 0;
-      caller->ipc_replier = 0;
-      caller->ipc_reply_slot = -1;
-      caller->ipc_ret = err;
-      caller->state = RUNNABLE;
-    }
-    unlock_two_procs(srv, caller);
+  int woke = 0;
+  lock_two_procs(srv, caller);
+  if(caller->state == BLOCKED_REPLY &&
+     caller->ipc_replier == srv &&
+     caller->ipc_caller_gen == gen){
+    caller->ipc_replier = 0;
+    caller->ipc_caller_gen = 0;
+    caller->ipc_ret = err;
+    caller->state = RUNNABLE;
+    woke = 1;
   }
+  unlock_two_procs(srv, caller);
+  if(woke)
+    wakeup_idle_cpus();
 }
 
 // Cancel all unanswered callers attached to server srv with error code err.
 static void
 cancel_all_pending_callers(struct proc *srv, int err)
 {
-  for(int i = 0; i < NIPC_REPLY; i++){
-    acquire(&srv->lock);
-    uint64 rcvid = 0;
-    if(srv->ipc_replies[i].used)
-      rcvid = (srv->ipc_replies[i].gen << IPC_REPLY_SHIFT) | (uint64)i;
-    release(&srv->lock);
-
-    if(rcvid != 0)
-      cancel_reply_rcvid(srv, rcvid, err);
+  int woke = 0;
+  for(int i = 0; i < NPROC; i++){
+    struct proc *caller = &proc[i];
+    if(caller == srv)
+      continue;
+    lock_two_procs(srv, caller);
+    if(caller->state == BLOCKED_REPLY && caller->ipc_replier == srv){
+      caller->ipc_replier = 0;
+      caller->ipc_caller_gen = 0;
+      caller->ipc_ret = err;
+      caller->state = RUNNABLE;
+      woke = 1;
+    }
+    unlock_two_procs(srv, caller);
   }
+  if(woke)
+    wakeup_idle_cpus();
 }
 
 // Wake all queued senders or receivers when an endpoint loses all receivers or senders.
@@ -515,14 +522,12 @@ ipc_proc_init(struct proc *p)
   memset(p->ipc_caps, 0, sizeof(p->ipc_caps));
   memset(&p->ipc_buf, 0, sizeof(p->ipc_buf));
   memset(&p->ipc_reply_buf, 0, sizeof(p->ipc_reply_buf));
-  memset(p->ipc_replies, 0, sizeof(p->ipc_replies));
   p->ipc_ret = 0;
   p->ipc_need_reply = 0;
   p->ipc_qnext = 0;
   p->ipc_wait_ep = 0;
-  p->ipc_reply_gen = 0;
   p->ipc_replier = 0;
-  p->ipc_reply_slot = -1;
+  p->ipc_caller_gen = 0;
   memset(p->ipc_grants, 0, sizeof(p->ipc_grants));
   p->ipc_ngrants = 0;
   p->ipc_grant_in_use = 0;
@@ -633,19 +638,12 @@ ipc_proc_kill(struct proc *p, int pid)
 
       lock_two_procs(p, srv);
       if(p->pid == pid && p->state == BLOCKED_REPLY && p->ipc_replier == srv){
-        int slot = p->ipc_reply_slot;
-        if(slot >= 0 && slot < NIPC_REPLY &&
-           srv->ipc_replies[slot].used &&
-           srv->ipc_replies[slot].caller == p){
-          srv->ipc_replies[slot].used = 0;
-          srv->ipc_replies[slot].gen = 0;
-          srv->ipc_replies[slot].caller = 0;
-        }
         p->ipc_replier = 0;
-        p->ipc_reply_slot = -1;
+        p->ipc_caller_gen = 0;
         p->ipc_ret = EIPC_INTR;
         p->state = RUNNABLE;
         unlock_two_procs(p, srv);
+        wakeup_idle_cpus();
         return;
       }
       unlock_two_procs(p, srv);
@@ -739,32 +737,18 @@ ipc_send_core(struct proc *self, struct ipc_endpoint *ep, uint64 ep_gen,
       wakeup_idle_cpus();
       return EIPC_OK;
     }
-  } else {
-    // Fast path for ipc_call / ipc_call_grant: find a waiting receiver with a free reply slot.
-    struct proc *prev = 0;
-    for(struct proc *srv = ep->recvq_head; srv != 0; prev = srv, srv = srv->ipc_qnext){
-      lock_two_procs(self, srv);
-      if(self->killed){
-        unlock_two_procs(self, srv);
-        release(&ep->lock);
-        return EIPC_INTR;
-      }
+  } else if(ep->recvq_head != 0){
+    // Fast path for ipc_call / ipc_call_grant: hand off directly to waiting receiver.
+    struct proc *srv = ep->recvq_head;
+    lock_two_procs(self, srv);
+    if(self->killed){
+      unlock_two_procs(self, srv);
+      release(&ep->lock);
+      return EIPC_INTR;
+    }
+    recvq_pop(ep);
 
-      uint64 rcvid = alloc_reply_slot_locked(srv, self);
-      if(rcvid == 0){
-        // Server's reply table is full (e.g. waiting for IRQ to finish pending ops);
-        // leave srv sleeping on recvq and continue / fall back to sendq.
-        unlock_two_procs(self, srv);
-        continue;
-      }
-
-      if(prev)
-        prev->ipc_qnext = srv->ipc_qnext;
-      else
-        ep->recvq_head = srv->ipc_qnext;
-      if(ep->recvq_tail == srv)
-        ep->recvq_tail = prev;
-      srv->ipc_qnext = 0;
+    uint64 rcvid = bind_reply_caller_locked(srv, self);
 
       memmove(self->ipc_grants, kgrants, sizeof(kgrants));
       self->ipc_ngrants = ngrants;
@@ -786,11 +770,10 @@ ipc_send_core(struct proc *self, struct ipc_endpoint *ep, uint64 ep_gen,
       sched();
       drain_and_clear_grants_locked(self);
       int ret = self->ipc_ret;
-      if(ret == EIPC_OK && resp_out != 0)
-        memmove(resp_out, &self->ipc_reply_buf, sizeof(*resp_out));
-      release(&self->lock);
-      return ret;
-    }
+    if(ret == EIPC_OK && resp_out != 0)
+      memmove(resp_out, &self->ipc_reply_buf, sizeof(*resp_out));
+    release(&self->lock);
+    return ret;
   }
 
   // Slow path: no eligible receiver ready yet; enqueue self on ep->sendq.
@@ -895,19 +878,10 @@ do_ipc_recv(struct proc *self, struct ipc_endpoint *ep, uint64 umsg_addr)
     return EIPC_OK;
   }
 
-  // Priority 2: Dequeue an eligible sender from ep->sendq.
-  int slots_full = 0; // If reply slots are full, handle one ipc_send or ipc_notify first, skip ipc_call
-  struct proc *prev = 0;
-  for(struct proc *cli = ep->sendq_head; cli != 0; prev = cli, cli = cli->ipc_qnext){
+  // Priority 2: Dequeue the next FIFO sender from ep->sendq.
+  struct proc *cli = sendq_pop(ep);
+  if(cli != 0){
     if(!cli->ipc_need_reply){
-      if(prev)
-        prev->ipc_qnext = cli->ipc_qnext;
-      else
-        ep->sendq_head = cli->ipc_qnext;
-      if(ep->sendq_tail == cli)
-        ep->sendq_tail = prev;
-      cli->ipc_qnext = 0;
-
       memmove(&kmsg, &cli->ipc_buf, sizeof(kmsg));
       kmsg.rcvid = 0;
 
@@ -917,31 +891,16 @@ do_ipc_recv(struct proc *self, struct ipc_endpoint *ep, uint64 umsg_addr)
       cli->state = RUNNABLE;
       release(&cli->lock);
       release(&ep->lock);
+      wakeup_idle_cpus();
 
       if(copyout(self->pagetable, umsg_addr, (char *)&kmsg, sizeof(kmsg)) < 0)
         return EIPC_INVAL;
       return EIPC_OK;
     }
 
-    if(slots_full)
-      continue;
-
-    // Sender used ipc_call(): allocate a reply slot and transition BLOCKED_SEND -> BLOCKED_REPLY.
+    // Sender used ipc_call(): bind pending reply and transition BLOCKED_SEND -> BLOCKED_REPLY.
     lock_two_procs(self, cli);
-    uint64 rcvid = alloc_reply_slot_locked(self, cli);
-    if(rcvid == 0){
-      unlock_two_procs(self, cli);
-      slots_full = 1;
-      continue;
-    }
-
-    if(prev)
-      prev->ipc_qnext = cli->ipc_qnext;
-    else
-      ep->sendq_head = cli->ipc_qnext;
-    if(ep->sendq_tail == cli)
-      ep->sendq_tail = prev;
-    cli->ipc_qnext = 0;
+    uint64 rcvid = bind_reply_caller_locked(self, cli);
 
     memmove(&kmsg, &cli->ipc_buf, sizeof(kmsg));
     kmsg.rcvid = rcvid;
@@ -996,41 +955,31 @@ do_ipc_recv(struct proc *self, struct ipc_endpoint *ep, uint64 umsg_addr)
 static int
 do_ipc_reply(struct proc *self, uint64 rcvid, uint64 ureply_addr)
 {
-  if(rcvid == 0 || ureply_addr == 0)
+  if(ureply_addr == 0)
     return EIPC_INVAL;
 
-  int slot = (int)(rcvid & IPC_REPLY_MASK);
-  uint64 gen = rcvid >> IPC_REPLY_SHIFT;
-  if(gen == 0)
-    return EIPC_INVAL;
+  struct proc *caller = 0;
+  uint64 gen = 0;
+  int rc = decode_rcvid(rcvid, &caller, &gen);
+  if(rc != EIPC_OK)
+    return rc;
 
   struct ipc_reply_msg kreply;
   if(copyin(self->pagetable, (char *)&kreply, ureply_addr, sizeof(kreply)) < 0)
     return EIPC_INVAL;
 
-  acquire(&self->lock);
-  struct proc *caller = 0;
-  if(self->ipc_replies[slot].used && self->ipc_replies[slot].gen == gen)
-    caller = self->ipc_replies[slot].caller;
-  release(&self->lock);
-
-  if(caller == 0)
+  if(caller == self)
     return EIPC_DEAD;
 
   int delivered = 0;
   lock_two_procs(self, caller);
-  if(self->ipc_replies[slot].used &&
-     self->ipc_replies[slot].gen == gen &&
-     self->ipc_replies[slot].caller == caller &&
-     caller->state == BLOCKED_REPLY &&
-     caller->ipc_replier == self){
+  if(caller->state == BLOCKED_REPLY &&
+     caller->ipc_replier == self &&
+     caller->ipc_caller_gen == gen){
     memmove(&caller->ipc_reply_buf, &kreply, sizeof(kreply));
     caller->ipc_ret = EIPC_OK;
     caller->ipc_replier = 0;
-    caller->ipc_reply_slot = -1;
-    self->ipc_replies[slot].used = 0;
-    self->ipc_replies[slot].gen = 0;
-    self->ipc_replies[slot].caller = 0;
+    caller->ipc_caller_gen = 0;
     caller->state = RUNNABLE;
     delivered = 1;
   }
@@ -1232,26 +1181,18 @@ do_ipc_grant_copy(struct proc *self, uint64 rcvid, int gslot, int dir,
   if(len > 0 && (srv_va >= MAXVA || len > MAXVA - srv_va))
     return EIPC_INVAL;
 
-  int rslot = (int)(rcvid & IPC_REPLY_MASK);
-  uint64 gen = rcvid >> IPC_REPLY_SHIFT;
-  if(gen == 0)
-    return EIPC_INVAL;
-
-  acquire(&self->lock);
   struct proc *caller = 0;
-  if(self->ipc_replies[rslot].used && self->ipc_replies[rslot].gen == gen)
-    caller = self->ipc_replies[rslot].caller;
-  release(&self->lock);
-
-  if(caller == 0)
+  uint64 gen = 0;
+  int rc = decode_rcvid(rcvid, &caller, &gen);
+  if(rc != EIPC_OK)
+    return rc;
+  if(caller == self)
     return EIPC_DEAD;
 
   lock_two_procs(self, caller);
-  if(!self->ipc_replies[rslot].used ||
-     self->ipc_replies[rslot].gen != gen ||
-     self->ipc_replies[rslot].caller != caller ||
-     caller->state != BLOCKED_REPLY ||
+  if(caller->state != BLOCKED_REPLY ||
      caller->ipc_replier != self ||
+     caller->ipc_caller_gen != gen ||
      caller->killed){
     unlock_two_procs(self, caller);
     return EIPC_DEAD;
