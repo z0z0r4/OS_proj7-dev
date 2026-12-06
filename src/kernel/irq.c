@@ -117,6 +117,26 @@ irq_authority_grant(struct proc *p, int irq)
   return 0;
 }
 
+int
+irq_grant_pid(int pid, int irq)
+{
+  if(pid <= 0 || irq < 0 || irq >= NIRQ)
+    return -1;
+  if(!irq_delegatable(irq) || irq_route_bound(irq))
+    return -1;
+
+  for(struct proc *p = proc; p < &proc[NPROC]; p++){
+    acquire(&p->lock);
+    if(p->state != UNUSED && p->pid == pid){
+      int rc = irq_authority_grant(p, irq);
+      release(&p->lock);
+      return rc;
+    }
+    release(&p->lock);
+  }
+  return -1;
+}
+
 // Drop every IRQ authority held by p. Idempotent and safe for processes
 // that never held one; only entries owned by p are cleared, so one service
 // exiting can never revoke another service's authority.

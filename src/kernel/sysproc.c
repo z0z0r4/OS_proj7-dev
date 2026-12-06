@@ -30,39 +30,6 @@ sys_fork(void)
   return kfork();
 }
 
-// Patch 1A Stage 1: create a service process with explicit capability
-// assembly and exclusive IRQ authority. Only initproc may call it; the
-// child inherits exactly one receive-only server capability.
-uint64
-sys_service_fork(void)
-{
-  int cap, irq;
-
-  argint(0, &cap);
-  argint(1, &irq);
-
-  struct proc *p = myproc();
-  if(p != initproc)
-    return -1;
-
-  // This stage delegates only the UART0 line; kernel-reserved IRQs and
-  // every other IRQ number are rejected.
-  if(irq != UART0_IRQ)
-    return -1;
-
-  // Require exactly CAP_R: no send or capability-mint rights for a service.
-  if(ipc_cap_check(p, cap, CAP_R) < 0)
-    return -1;
-
-  // Refuse to spawn over a leftover active route. sys_irq_bind() remains
-  // the authoritative routing conflict check (EIPC_BUSY); this early check
-  // keeps the spawn path from silently proceeding over stale state.
-  if(irq_route_bound(irq))
-    return -1;
-
-  return kfork_service(cap, irq);
-}
-
 uint64
 sys_wait(void)
 {
@@ -145,8 +112,25 @@ uint64
 sys_procdump(void)
 {
   struct proc *p = myproc();
-  if(p != initproc && !irq_is_owner(UART0_IRQ, p))
+  if((p->flags & PFLAG_SERVICE) == 0 && p != initproc)
     return (uint64)-1;
   procdump();
   return 0;
+}
+
+uint64
+sys_fork_svc(void)
+{
+  return (uint64)kfork_svc();
+}
+
+uint64
+sys_irq_grant(void)
+{
+  int pid, irq;
+  argint(0, &pid);
+  argint(1, &irq);
+  if(myproc() != initproc)
+    return (uint64)-1;
+  return (uint64)irq_grant_pid(pid, irq);
 }

@@ -197,22 +197,6 @@ lookup_cap(struct proc *p, int cap, uint32 req_rights,
   return EIPC_OK;
 }
 
-// Validate that process p holds capability `cap` with exactly `rights`.
-// Service creation requires a receive-only server capability; unlike
-// lookup_cap(), which checks a superset, this rejects any extra rights.
-// Returns 0 on an exact match, -1 otherwise.
-int
-ipc_cap_check(struct proc *p, int cap, uint32 rights)
-{
-  if(p == 0 || cap < 0 || cap >= NOIPC)
-    return -1;
-  if(!p->ipc_caps[cap].used || p->ipc_caps[cap].ep == 0)
-    return -1;
-  if(p->ipc_caps[cap].rights != rights)
-    return -1;
-  return 0;
-}
-
 #define IPC_RCVID_PROC_BITS 7
 #define IPC_RCVID_PROC_MASK ((1ULL << IPC_RCVID_PROC_BITS) - 1)
 #define IPC_RCVID_GEN_MASK  ((1ULL << (64 - IPC_RCVID_PROC_BITS)) - 1)
@@ -629,35 +613,6 @@ ipc_proc_fork(struct proc *parent, struct proc *child)
       child->ipc_caps[i] = parent->ipc_caps[i];
     }
   }
-}
-
-// Copy exactly one capability slot from parent to child, keeping the same
-// slot index so the capability number passed through exec remains valid.
-// The slot is validated before any reference count is touched: on failure
-// the endpoint state is unchanged. The child slot must be free (allocproc()
-// initialized it via ipc_proc_init()). Ordinary fork() keeps using the
-// full-table ipc_proc_fork() above.
-int
-ipc_proc_fork_slot(struct proc *parent, struct proc *child, int slot)
-{
-  if(parent == 0 || child == 0 || slot < 0 || slot >= NOIPC)
-    return -1;
-  if(!parent->ipc_caps[slot].used || parent->ipc_caps[slot].ep == 0)
-    return -1;
-
-  struct ipc_endpoint *ep = parent->ipc_caps[slot].ep;
-  uint32 rights = parent->ipc_caps[slot].rights;
-
-  acquire(&ep->lock);
-  ep->refcnt++;
-  if(rights & CAP_R)
-    ep->recv_refs++;
-  if(rights & CAP_W)
-    ep->send_refs++;
-  release(&ep->lock);
-
-  child->ipc_caps[slot] = parent->ipc_caps[slot];
-  return 0;
 }
 
 void

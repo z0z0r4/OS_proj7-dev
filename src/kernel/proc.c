@@ -314,24 +314,14 @@ growproc(int n)
   return 0;
 }
 
-// Shared process-creation core for kfork() and kfork_service().
-// copy_all_caps selects ordinary fork semantics (full capability-table
-// inheritance); otherwise exactly one capability slot is copied and the
-// child receives the delegated IRQ authority (irq >= 0).
-//
-// Fallible policy steps (IRQ authority grant, capability validation) run
-// before open-file/cwd references are taken, so a failure can be rolled
-// back by freeproc() without leaking file or inode references. The child
-// is only made RUNNABLE after every step has succeeded, so no other CPU
-// can observe a service process with partially initialized authority.
 static int
-do_fork(int flags, int server_cap_slot, int irq, int copy_all_caps)
+do_fork(int svc_flags)
 {
   int i, pid;
   struct proc *np;
   struct proc *p = myproc();
 
-  if((np = allocproc(flags)) == 0){
+  if((np = allocproc(svc_flags)) == 0){
     return -1;
   }
 
@@ -349,29 +339,12 @@ do_fork(int flags, int server_cap_slot, int irq, int copy_all_caps)
   // Cause fork to return 0 in the child.
   np->trapframe->a0 = 0;
 
-  // Allocate the exclusive IRQ authority before any irreversible reference
-  // copy; granting can fail if another service already owns the IRQ.
-  if(irq >= 0 && irq_authority_grant(np, irq) < 0){
-    freeproc(np);
-    release(&np->lock);
-    return -1;
-  }
-
-  // Service children receive only the explicitly named capability; ordinary
-  // children keep the inherited full-table semantics.
-  if(copy_all_caps){
-    ipc_proc_fork(p, np);
-  } else if(ipc_proc_fork_slot(p, np, server_cap_slot) < 0){
-    freeproc(np);
-    release(&np->lock);
-    return -1;
-  }
-
-  // No failure paths past this point: take file/cwd references last.
+  // increment reference counts on open file descriptors.
   for(i = 0; i < NOFILE; i++)
     if(p->ofile[i])
       np->ofile[i] = filedup(p->ofile[i]);
   np->cwd = idup(p->cwd);
+  ipc_proc_fork(p, np);
 
   safestrcpy(np->name, p->name, sizeof(p->name));
 
@@ -386,34 +359,25 @@ do_fork(int flags, int server_cap_slot, int irq, int copy_all_caps)
   acquire(&np->lock);
   np->state = RUNNABLE;
   release(&np->lock);
+  wakeup_idle_cpus();
 
   return pid;
 }
 
-// Create a new process, copying the parent.
-// Sets up child kernel stack to return as if from fork() system call.
+// Create a new process from the ordinary user pool (never service slots).
 int
 kfork(void)
 {
-  return do_fork(0, -1, -1, 1);
+  return do_fork(0);
 }
 
-// Create a service process in the reserved slot pool. Only initproc may
-// call this (enforced here and in sys_service_fork()); the child inherits
-// exactly one receive-only server capability and the named IRQ authority.
+// Create a resident microkernel service process in the reserved PFLAG_SERVICE pool.
 int
-kfork_service(int server_cap_slot, int irq)
+kfork_svc(void)
 {
-  struct proc *p = myproc();
-  if(p != initproc)
+  if(myproc() != initproc)
     return -1;
-  if(irq < 0 || irq >= NIRQ)
-    return -1;
-  // Defence in depth: sys_service_fork() already checked this, but keeping
-  // the invariant here makes kfork_service() safe for future kernel callers.
-  if(ipc_cap_check(p, server_cap_slot, CAP_R) < 0)
-    return -1;
-  return do_fork(PFLAG_SERVICE, server_cap_slot, irq, 0);
+  return do_fork(PFLAG_SERVICE);
 }
 
 // Pass p's abandoned children to init.

@@ -28,7 +28,8 @@ sub entry {
 }
 	
 entry("fork");
-entry("service_fork");
+entry("fork_svc");
+entry("irq_grant");
 entry("exit");
 entry("wait");
 entry("pipe");

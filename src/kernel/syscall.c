@@ -124,7 +124,8 @@ extern uint64 sys_dvmunmap(void);
 extern uint64 sys_devinfo(void);
 extern uint64 sys_dev_register(void);
 extern uint64 sys_procdump(void);
-extern uint64 sys_service_fork(void);
+extern uint64 sys_fork_svc(void);
+extern uint64 sys_irq_grant(void);
 
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
@@ -173,7 +174,8 @@ static uint64 (*syscalls[])(void) = {
 [SYS_devinfo]        sys_devinfo,
 [SYS_dev_register]   sys_dev_register,
 [SYS_procdump]       sys_procdump,
-[SYS_service_fork]   sys_service_fork,
+[SYS_fork_svc]       sys_fork_svc,
+[SYS_irq_grant]      sys_irq_grant,
 };
 
 void
