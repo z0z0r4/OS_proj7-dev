@@ -275,6 +275,7 @@ UPROGS=\
 	$(BUILD)/$U/_cowtest\
 	$(BUILD)/$U/_dvmmaptest\
 	$(BUILD)/$U/_constest\
+	$(BUILD)/$U/_fdtest\
 
 EXT2_BLOCKS := $(shell awk '/^#define[[:space:]]+EXT2SIZE/{print $$3}' $K/param.h)
 
