@@ -3,7 +3,173 @@
 #include "kernel/fcntl.h"
 #include "kernel/riscv.h"
 #include "kernel/vm.h"
+#include "kernel/param.h"
+#include "kernel/ipc.h"
+#include "kernel/vfs_abi.h"
 #include "user/user.h"
+
+int
+open(const char *path, int omode)
+{
+  struct ipc_request_msg req;
+  struct ipc_reply_msg resp;
+  struct ipc_grant grant;
+
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = VFS_OP_OPEN;
+  req.data[0] = (uint64)omode;
+
+  grant.va = (uint64)path;
+  grant.len = MAXPATH;
+  grant.flags = IPC_GRANT_R;
+
+  if(ipc_call_grant(CAP_VFSD, &req, &resp, &grant, 1) != EIPC_OK)
+    return -1;
+  return resp.status;
+}
+
+int
+read(int fd, void *buf, int n)
+{
+  if(fd < 0 || fd >= NOFILE || n < 0)
+    return -1;
+
+  struct ipc_request_msg req;
+  struct ipc_reply_msg resp;
+  struct ipc_grant grant;
+
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = VFS_OP_READ;
+  req.data[0] = (uint64)fd;
+  req.data[1] = (uint64)n;
+
+  if(n == 0){
+    if(ipc_call(CAP_VFSD, &req, &resp) != EIPC_OK)
+      return -1;
+    return resp.status;
+  }
+
+  grant.va = (uint64)buf;
+  grant.len = (uint32)n;
+  grant.flags = IPC_GRANT_W;
+
+  if(ipc_call_grant(CAP_VFSD, &req, &resp, &grant, 1) != EIPC_OK)
+    return -1;
+  return resp.status;
+}
+
+int
+write(int fd, const void *buf, int n)
+{
+  if(fd < 0 || fd >= NOFILE || n < 0)
+    return -1;
+
+  struct ipc_request_msg req;
+  struct ipc_reply_msg resp;
+  struct ipc_grant grant;
+
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = VFS_OP_WRITE;
+  req.data[0] = (uint64)fd;
+  req.data[1] = (uint64)n;
+
+  if(n == 0){
+    if(ipc_call(CAP_VFSD, &req, &resp) != EIPC_OK)
+      return -1;
+    return resp.status;
+  }
+
+  grant.va = (uint64)buf;
+  grant.len = (uint32)n;
+  grant.flags = IPC_GRANT_R;
+
+  if(ipc_call_grant(CAP_VFSD, &req, &resp, &grant, 1) != EIPC_OK)
+    return -1;
+  return resp.status;
+}
+
+int
+close(int fd)
+{
+  if(fd < 0 || fd >= NOFILE)
+    return -1;
+
+  struct ipc_request_msg req;
+  struct ipc_reply_msg resp;
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = VFS_OP_CLOSE;
+  req.data[0] = (uint64)fd;
+
+  if(ipc_call(CAP_VFSD, &req, &resp) != EIPC_OK)
+    return -1;
+  return resp.status;
+}
+
+int
+dup(int fd)
+{
+  if(fd < 0 || fd >= NOFILE)
+    return -1;
+
+  struct ipc_request_msg req;
+  struct ipc_reply_msg resp;
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = VFS_OP_DUP;
+  req.data[0] = (uint64)fd;
+
+  if(ipc_call(CAP_VFSD, &req, &resp) != EIPC_OK)
+    return -1;
+  return resp.status;
+}
+
+int
+fstat(int fd, struct stat *st)
+{
+  if(fd < 0 || fd >= NOFILE)
+    return -1;
+
+  struct ipc_request_msg req;
+  struct ipc_reply_msg resp;
+  struct ipc_grant grant;
+
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = VFS_OP_FSTAT;
+  req.data[0] = (uint64)fd;
+
+  grant.va = (uint64)st;
+  grant.len = sizeof(struct stat);
+  grant.flags = IPC_GRANT_W;
+
+  if(ipc_call_grant(CAP_VFSD, &req, &resp, &grant, 1) != EIPC_OK)
+    return -1;
+  return resp.status;
+}
+
+int
+pipe(int *p)
+{
+  struct ipc_request_msg req;
+  struct ipc_reply_msg resp;
+  struct ipc_grant grant;
+
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = VFS_OP_PIPE;
+
+  grant.va = (uint64)p;
+  grant.len = 2 * sizeof(int);
+  grant.flags = IPC_GRANT_W;
+
+  if(ipc_call_grant(CAP_VFSD, &req, &resp, &grant, 1) != EIPC_OK)
+    return -1;
+  return resp.status;
+}
 
 //
 // wrapper so that it's OK if main() does not call exit().
