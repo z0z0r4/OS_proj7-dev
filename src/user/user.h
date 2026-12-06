@@ -10,6 +10,8 @@ struct dev_info;
 int fork(void);
 int fork_svc(void);
 int irq_grant(int pid, int irq);
+int proc_hook_register(int cap);
+int proc_hook_unregister(void);
 int exit(int) __attribute__((noreturn));
 int wait(int*);
 int pipe(int*);

@@ -45,3 +45,5 @@
 #define SYS_procdump        44
 #define SYS_fork_svc        45
 #define SYS_irq_grant       46
+#define SYS_proc_hook_register   47
+#define SYS_proc_hook_unregister 48

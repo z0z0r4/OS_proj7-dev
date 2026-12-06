@@ -126,6 +126,8 @@ extern uint64 sys_dev_register(void);
 extern uint64 sys_procdump(void);
 extern uint64 sys_fork_svc(void);
 extern uint64 sys_irq_grant(void);
+extern uint64 sys_proc_hook_register(void);
+extern uint64 sys_proc_hook_unregister(void);
 
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
@@ -176,6 +178,8 @@ static uint64 (*syscalls[])(void) = {
 [SYS_procdump]       sys_procdump,
 [SYS_fork_svc]       sys_fork_svc,
 [SYS_irq_grant]      sys_irq_grant,
+[SYS_proc_hook_register]   sys_proc_hook_register,
+[SYS_proc_hook_unregister] sys_proc_hook_unregister,
 };
 
 void

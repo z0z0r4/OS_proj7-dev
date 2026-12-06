@@ -73,3 +73,5 @@ entry("dvmunmap");
 entry("devinfo");
 entry("dev_register");
 entry("procdump");
+entry("proc_hook_register");
+entry("proc_hook_unregister");

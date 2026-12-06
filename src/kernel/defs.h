@@ -154,6 +154,8 @@ int             cpuid(void);
 void            kexit(int);
 int             kfork(void);
 int             kfork_svc(void);
+int             proc_hook_register(int);
+int             proc_hook_unregister(void);
 int             growproc(int);
 void            proc_mapstacks(pagetable_t);
 pagetable_t     proc_pagetable(struct proc *);

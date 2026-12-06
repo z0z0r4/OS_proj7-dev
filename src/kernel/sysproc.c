@@ -134,3 +134,17 @@ sys_irq_grant(void)
     return (uint64)-1;
   return (uint64)irq_grant_pid(pid, irq);
 }
+
+uint64
+sys_proc_hook_register(void)
+{
+  int cap;
+  argint(0, &cap);
+  return (uint64)proc_hook_register(cap);
+}
+
+uint64
+sys_proc_hook_unregister(void)
+{
+  return (uint64)proc_hook_unregister();
+}
