@@ -1,6 +1,6 @@
 ---
 name: xv6-ipc-boundary
-description: "Architecture-independent IPC ABI, capability boundary, and service crash-recovery contracts for an xv6 microkernel. Use when designing or modifying kernel IPC transport, service lifecycle, fd/device proxy protocols, or crash recovery policy. Do not use for RISC-V/LoongArch hardware register, PTE, or IRQ-controller quirks, or single-backend filesystem logic."
+description: "Architecture-independent IPC ABI, capability boundary, and service crash-recovery contracts for an xv6 microkernel. Use when designing or modifying kernel IPC transport, service lifecycle hooks, user-space service protocols, or crash recovery policy. Do not use for RISC-V/LoongArch hardware register, PTE, or IRQ-controller quirks, or single-backend filesystem logic."
 ---
 
 # xv6 IPC & Service Boundary
@@ -9,9 +9,9 @@ Keep IPC transport clean, decoupled, and fault-isolated while enforcing strict s
 
 ## 1. Mechanism vs. Policy & Low Coupling
 
-- **Kernel owns mechanics**: scheduling, VM/protection, traps, generic IPC transport and endpoint/capability authorization, device grant lifecycle, IRQ routing, native pipes, and emergency polling output (`early_putc`).
-- **User services own policy and state**: filesystem, block, console, and supervisor policy/state stay out of the kernel IPC layer—zero FS, block, or console opcodes or structs in kernel IPC code.
-- **Explicit narrow interfaces**: Cross-boundary communication uses fixed-width message headers and capability-checked endpoints; avoid hidden global state or cross-layer callbacks.
+- **Kernel owns mechanics**: scheduling, VM/protection (including COW), traps, generic IPC transport and endpoint/capability/grant authorization, generic process-lifecycle hooks, IRQ routing and exclusive authority, device MMIO mapping, read-only `initramfs` boot loading, and emergency polling output (`early_uart_putc`).
+- **User services own policy and state**: FD tables, pipes, UART/console, filesystem, block, and supervisor policy/state live in user space—zero FS, FD, block, or console opcodes or structs in kernel IPC code.
+- **Explicit, orthogonal interfaces**: Cross-boundary communication uses fixed-width message headers, separate request/reply structs without field overloading, and capability-checked endpoints; avoid hidden global state, kernel proxy layers, or cross-layer callbacks.
 
 ## 2. Wire ABI & OOM Progress
 
@@ -22,20 +22,21 @@ Keep IPC transport clean, decoupled, and fault-isolated while enforcing strict s
 ## 3. Concurrency & Wait Interruptibility
 
 - **Cross-address-space transfer safety**: Never hold a spinlock across user-memory copies or RPCs. Pin active cross-address-space grants (`in_use` refcount) until completion before reusing or freeing their slots.
-- **Lock-safe process lifecycle RPCs**: In `fork()`, release child `p->lock` while the child is still `USED` before issuing any VFS/service RPC, then transition to `RUNNABLE` only after success.
-- **Killable waits**: Blocking IPC and service waits must check `killed()` so terminated clients and services exit promptly.
+- **Lock-safe process lifecycle RPCs**: In `fork()`, release child `p->lock` while the child is still `USED` before issuing generic process-lifecycle hook RPCs, then transition to `RUNNABLE` only after success (rolling back earlier subscribers on partial failure).
+- **Killable waits**: Blocking IPC and service waits must check `killed()` so terminated clients and services exit promptly (non-interruptible exit-cleanup hooks still unwind cleanly on `EIPC_DEAD`).
 
 ## 4. Service Fault Isolation & Recovery Policy
 
-- **No blind RPC replay**: Track request lifecycle (`UNSENT` -> `DISPATCHED` -> `COMMITTED` -> `REPLIED`) and never silently replay uncertain non-idempotent writes across a service restart.
-- **Generation invalidation**: Bump endpoint/handle epochs across service restarts so stale handles fail cleanly instead of silently re-opening reused paths, and drain old in-flight requests before a restarted service resumes I/O.
-- **Fail-stop DMA page quarantine**: Return DMA pages to the allocator or restart a DMA-capable service only after the architecture HAL confirms hardware quiescence; otherwise fail-stop the device and quarantine those pages permanently.
+- **No blind RPC replay**: Never silently replay uncertain non-idempotent writes across a service restart.
+- **Generation invalidation**: Invalidate stale endpoints/handles across service restarts so old sessions fail cleanly instead of silently re-opening reused paths, and drain in-flight requests before a restarted service resumes I/O.
+- **Fail-stop DMA page quarantine**: Return pinned device-DMA physical pages to the allocator or restart a DMA-capable service only after the architecture HAL confirms hardware DMA quiescence; otherwise fail-stop the device and quarantine those pages permanently.
 - **Valid fault-injection triggers**: Because xv6 maps user `.text` readable at VA `0x0`, fault-injection tests must provoke an illegal **write** (e.g., write to VA `0x0` or an unmapped address), not a NULL read.
 
 ## Verification
 
-Verify both kernel targets serially (and run the kernel-IPC purity static check once `src/kernel/ipc.c` exists):
+Verify both kernel targets serially and run the repository static check (including kernel-IPC and shared-ABI purity):
 
 ```bash
 make -C src ARCH=riscv kernel/kernel && make -C src ARCH=loongarch kernel/kernel
+python3 .github/scripts/check_repo.py
 ```
