@@ -1,4 +1,4 @@
-// init: Bootstraps microkernel services (uartd, consoled, vfsd)
+// init: Bootstraps microkernel services (uartd, consoled, virtio_diskd, vfsd)
 // and launches the interactive shell.
 
 #include "kernel/types.h"
@@ -12,6 +12,8 @@
 #include "kernel/uart_abi.h"
 #include "kernel/console_abi.h"
 #include "kernel/vfs_abi.h"
+#include "kernel/blk_abi.h"
+#include "kernel/kfs_tmp.h"
 #include "user/user.h"
 #include "kernel/fcntl.h"
 
@@ -20,10 +22,19 @@ char *argv[] = { "sh", 0 };
 static void
 fmt_int(int val, char *buf)
 {
+  char tmp[12];
   int n = 0;
-  if(val >= 10)
-    buf[n++] = '0' + (val / 10);
-  buf[n++] = '0' + (val % 10);
+  if(val <= 0){
+    buf[0] = '0';
+    buf[1] = '\0';
+    return;
+  }
+  while(val > 0){
+    tmp[n++] = '0' + (val % 10);
+    val /= 10;
+  }
+  for(int i = 0; i < n; i++)
+    buf[i] = tmp[n - 1 - i];
   buf[n] = '\0';
 }
 
@@ -73,102 +84,164 @@ place_cap_at_slot(int grant_cap, uint32 rights, uint64 badge, int target_slot)
   return landed;
 }
 
+// Spawn a PFLAG_SERVICE process running path with integer argv[1..nargs],
+// retaining only capability slots k0..k2 (-1 for unused) in the child.
 static int
-bootstrap_core_services(void)
+spawn_service(const char *path, const char *name,
+              int k0, int k1, int k2,
+              const int *args, int nargs)
+{
+  if(nargs < 0 || nargs > 4)
+    return -1;
+  int pid = fork_svc();
+  if(pid < 0)
+    return -1;
+  if(pid == 0){
+    close_all_except(k0, k1, k2);
+    char bufs[4][12];
+    char *sargv[6];
+    sargv[0] = (char *)name;
+    for(int i = 0; i < nargs; i++){
+      fmt_int(args[i], bufs[i]);
+      sargv[i + 1] = bufs[i];
+    }
+    sargv[nargs + 1] = 0;
+    exec(path, sargv);
+    exit(1);
+  }
+  return pid;
+}
+
+// Start uartd (/boot/uartd <recv_cap> <console_notify_cap>).
+// Consumes uart_ep; returns client send cap uart_cli or -1 on error.
+static int
+start_uartd(int uart_ep, int console_ep)
 {
   struct dev_info uart_info;
   if(devinfo(DEV_ID_UART0, &uart_info) < 0)
     return -1;
 
-  int uart_ep = ipc_ep_create();
-  int console_ep = ipc_ep_create();
-  int vfs_ep = ipc_ep_create();
-  if(uart_ep < 0 || console_ep < 0 || vfs_ep < 0)
-    return -1;
-
-  // 1. Spawn uartd (/boot/uartd <recv_cap> <console_notify_cap>)
   int uart_srv = ipc_cap_mint(uart_ep, CAP_R, 0);
   int console_notify = ipc_cap_mint(console_ep, CAP_W, 0);
   int uart_cli = ipc_cap_mint(uart_ep, CAP_W, 0);
+  ipc_close(uart_ep);
   if(uart_srv < 0 || console_notify < 0 || uart_cli < 0)
     return -1;
 
-  int pid = fork_svc();
-  if(pid < 0)
-    return -1;
-  if(pid == 0){
-    close_all_except(uart_srv, console_notify, -1);
-    char s0[4], s1[4];
-    fmt_int(uart_srv, s0);
-    fmt_int(console_notify, s1);
-    char *uargv[] = { "uartd", s0, s1, 0 };
-    exec("/boot/uartd", uargv);
-    exit(1);
-  }
+  int args[2] = { uart_srv, console_notify };
+  int pid = spawn_service("/boot/uartd", "uartd",
+                          uart_srv, console_notify, -1, args, 2);
   ipc_close(uart_srv);
   ipc_close(console_notify);
-  ipc_close(uart_ep);
-  if(irq_grant(pid, uart_info.irq) < 0)
-    return -1;
-  if(wait_service_ping(uart_cli, UART_OP_PING) < 0)
+  if(pid < 0 || irq_grant(pid, uart_info.irq) < 0 ||
+     wait_service_ping(uart_cli, UART_OP_PING) < 0)
     return -1;
 
-  // 2. Spawn consoled (/boot/consoled <recv_cap> <uart_cli> <vfs_notify>)
+  return uart_cli;
+}
+
+// Start consoled (/boot/consoled <recv_cap> <uart_cli> <vfs_notify>).
+// Consumes console_ep and uart_cli; returns console_cli or -1 on error.
+static int
+start_consoled(int console_ep, int uart_cli, int vfs_ep)
+{
   int console_srv = ipc_cap_mint(console_ep, CAP_R, 0);
   int vfs_notify = ipc_cap_mint(vfs_ep, CAP_W, 0);
   int console_cli = ipc_cap_mint(console_ep, CAP_W, 0);
+  ipc_close(console_ep);
   if(console_srv < 0 || vfs_notify < 0 || console_cli < 0)
     return -1;
 
-  pid = fork_svc();
-  if(pid < 0)
-    return -1;
-  if(pid == 0){
-    close_all_except(console_srv, uart_cli, vfs_notify);
-    char s0[4], s1[4], s2[4];
-    fmt_int(console_srv, s0);
-    fmt_int(uart_cli, s1);
-    fmt_int(vfs_notify, s2);
-    char *cargv[] = { "consoled", s0, s1, s2, 0 };
-    exec("/boot/consoled", cargv);
-    exit(1);
-  }
+  int args[3] = { console_srv, uart_cli, vfs_notify };
+  int pid = spawn_service("/boot/consoled", "consoled",
+                          console_srv, uart_cli, vfs_notify, args, 3);
   ipc_close(console_srv);
   ipc_close(uart_cli);
   ipc_close(vfs_notify);
-  ipc_close(console_ep);
-  if(wait_service_ping(console_cli, CONSOLE_OP_PING) < 0)
+  if(pid < 0 || wait_service_ping(console_cli, CONSOLE_OP_PING) < 0)
     return -1;
 
-  // 3. Spawn vfsd (/boot/vfsd <recv_cap> <hook_cap> <console_cli>)
+  return console_cli;
+}
+
+// Start virtio_diskd (/boot/virtio_diskd <recv_cap> <dev_id>) on DEV_ID_BLK0,
+// bind the transitional bio.c bridge (running root fsinit + WAL recovery),
+// and drop the raw block send cap so normal user processes never inherit it.
+static int
+start_virtio_diskd(int blk_ep)
+{
+  struct dev_info blk_info;
+  if(devinfo(DEV_ID_BLK0, &blk_info) < 0)
+    return -1;
+
+  int blk_srv = ipc_cap_mint(blk_ep, CAP_R, 0);
+  int blk_cli = ipc_cap_mint(blk_ep, CAP_W, BLK_VOL_RAW);
+  ipc_close(blk_ep);
+  if(blk_srv < 0 || blk_cli < 0)
+    return -1;
+
+  int args[2] = { blk_srv, DEV_ID_BLK0 };
+  int pid = spawn_service("/boot/virtio_diskd", "virtio_diskd",
+                          blk_srv, -1, -1, args, 2);
+  ipc_close(blk_srv);
+  if(pid < 0 || irq_grant(pid, blk_info.irq) < 0 ||
+     wait_service_ping(blk_cli, BLK_OP_PING) < 0 ||
+     kfs_cmd(KFS_BIND_BLK, blk_cli, 0, 0, 0) < 0)
+    return -1;
+
+  ipc_close(blk_cli);
+  return 0;
+}
+
+// Start vfsd (/boot/vfsd <recv_cap> <hook_cap> <console_cli>) and place the
+// inherited send-only capability at well-known slot CAP_VFSD (15).
+static int
+start_vfsd(int vfs_ep, int console_cli)
+{
   int vfs_srv = ipc_cap_mint(vfs_ep, CAP_R, 0);
   int vfs_hook = ipc_cap_mint(vfs_ep, CAP_W, 0);
   if(vfs_srv < 0 || vfs_hook < 0)
     return -1;
 
-  pid = fork_svc();
-  if(pid < 0)
-    return -1;
-  if(pid == 0){
-    close_all_except(vfs_srv, vfs_hook, console_cli);
-    char s0[4], s1[4], s2[4];
-    fmt_int(vfs_srv, s0);
-    fmt_int(vfs_hook, s1);
-    fmt_int(console_cli, s2);
-    char *vargv[] = { "vfsd", s0, s1, s2, 0 };
-    exec("/boot/vfsd", vargv);
-    exit(1);
-  }
+  int args[3] = { vfs_srv, vfs_hook, console_cli };
+  int pid = spawn_service("/boot/vfsd", "vfsd",
+                          vfs_srv, vfs_hook, console_cli, args, 3);
   ipc_close(vfs_srv);
   ipc_close(vfs_hook);
   ipc_close(console_cli);
+  if(pid < 0)
+    return -1;
 
-  // Place inherited CAP_VFSD (CAP_W only, badge=0) into well-known slot CAP_VFSD (15).
   int vfs_cli = place_cap_at_slot(vfs_ep, CAP_W, 0, CAP_VFSD);
   ipc_close(vfs_ep);
-  if(vfs_cli != CAP_VFSD)
+  if(vfs_cli != CAP_VFSD || wait_service_ping(CAP_VFSD, VFS_OP_PING) < 0)
     return -1;
-  if(wait_service_ping(CAP_VFSD, VFS_OP_PING) < 0)
+
+  return 0;
+}
+
+static int
+bootstrap_core_services(void)
+{
+  int uart_ep = ipc_ep_create();
+  int console_ep = ipc_ep_create();
+  int blk_ep = ipc_ep_create();
+  int vfs_ep = ipc_ep_create();
+  if(uart_ep < 0 || console_ep < 0 || blk_ep < 0 || vfs_ep < 0)
+    return -1;
+
+  int uart_cli = start_uartd(uart_ep, console_ep);
+  if(uart_cli < 0)
+    return -1;
+
+  int console_cli = start_consoled(console_ep, uart_cli, vfs_ep);
+  if(console_cli < 0)
+    return -1;
+
+  if(start_virtio_diskd(blk_ep) < 0)
+    return -1;
+
+  if(start_vfsd(vfs_ep, console_cli) < 0)
     return -1;
 
   close_all_except(CAP_VFSD, -1, -1);

@@ -531,6 +531,36 @@ uvm_copy_between(struct proc *dst_p, uint64 dst_va,
 }
 
 int
+uvm_copy_kbuf(struct proc *p, uint64 uva, char *kbuf, uint64 len, int to_user)
+{
+  if(len == 0)
+    return 0;
+  if(p == 0 || kbuf == 0)
+    return -1;
+  if(uva >= MAXVA || len > MAXVA - uva)
+    return -1;
+
+  while(len > 0){
+    char *u_kva = uvm_resolve_kva(p, uva, to_user);
+    if(u_kva == 0)
+      return -1;
+
+    uint64 rem = PGSIZE - (uva & (PGSIZE - 1));
+    uint64 n = (len < rem) ? len : rem;
+
+    if(to_user)
+      memmove(u_kva, kbuf, n);
+    else
+      memmove(kbuf, u_kva, n);
+
+    len -= n;
+    uva += n;
+    kbuf += n;
+  }
+  return 0;
+}
+
+int
 uvmmap_dev(pagetable_t pagetable, uint64 va, uint64 pa, uint64 size)
 {
   if((va % PGSIZE) != 0 || (pa % PGSIZE) != 0 || (size % PGSIZE) != 0 || size == 0)

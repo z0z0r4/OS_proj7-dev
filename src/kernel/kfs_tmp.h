@@ -8,8 +8,9 @@
 #define KFS_READI  2
 #define KFS_WRITEI 3
 #define KFS_STATI  4
-#define KFS_IPUT   5
-#define KFS_BIND   6
+#define KFS_IPUT     5
+#define KFS_BIND     6
+#define KFS_BIND_BLK 7
 
 struct kfs_open_info {
   int   kslot;

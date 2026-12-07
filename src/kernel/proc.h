@@ -202,6 +202,7 @@ struct proc {
   int ipc_nonintr;                    // 1 during non-interruptible kernel lifecycle RPCs
   struct ipc_grant ipc_grants[NIPC_GRANTS]; // Call-scoped memory grants
   int ipc_ngrants;                    // Number of active grant slots (0..NIPC_GRANTS)
+  int ipc_kgrant;                     // 1 if ipc_grants[0].va is a kernel buffer (ipc_kcall_grant)
   int ipc_grant_in_use;               // Active cross-space copies pinning pagetable
 
   // User-space device MMIO mappings (above p->sz, below TRAPFRAME)

@@ -76,18 +76,6 @@ hal_boot_secondary(void)
   // QEMU RISC-V virt boots all harts directly into _entry.
 }
 
-void
-hal_disk_init(void)
-{
-  virtio_disk_init();
-}
-
-void
-hal_disk_rw(struct buf *b, int write)
-{
-  virtio_disk_rw(b, write);
-}
-
 static int
 range_within(uint64 pa, uint64 size, uint64 base, uint64 limit)
 {
@@ -124,12 +112,16 @@ hal_dev_info(int dev_id, struct dev_info *out)
     out->pa = UART0;
     out->size = 8;
     out->irq = UART0_IRQ;
+    out->bus_type = DEV_BUS_MMIO;
+    out->instance = 0;
     return 0;
   }
   if(dev_id == DEV_ID_BLK0){
     out->pa = VIRTIO0;
     out->size = PGSIZE;
     out->irq = VIRTIO0_IRQ;
+    out->bus_type = DEV_BUS_MMIO;
+    out->instance = 0;
     return 0;
   }
   return -1;

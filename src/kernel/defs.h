@@ -30,8 +30,6 @@ int             block_read_bytes(uint, uint, uchar*, uint);
 int             block_write_bytes(uint, uint, uchar*, uint);
 
 // hal.c
-void            hal_disk_init(void);
-void            hal_disk_rw(struct buf*, int);
 void            hal_intr_init(void);
 void            hal_intr_inithart(void);
 uint64          hal_irq_claim(void);
@@ -65,6 +63,7 @@ int             kexec(char*, char**);
 
 // kfs_tmp.c / sysfile.c
 void            kfs_tmp_init(void);
+void            kfs_blk_rw(struct buf *, int);
 struct inode*   fs_create(char*, short, short, short);
 
 // fs.c
@@ -226,6 +225,7 @@ uint64          vmfault(pagetable_t, uint64, int);
 uint64          vmfault_proc(struct proc *, uint64, int);
 uint64          cow_alloc(pagetable_t, uint64);
 int             uvm_copy_between(struct proc *, uint64, struct proc *, uint64, uint64);
+int             uvm_copy_kbuf(struct proc *, uint64, char *, uint64, int);
 int             uvmmap_dev(pagetable_t, uint64, uint64, uint64);
 int             uvmmap_dma_page(pagetable_t, uint64, uint64);
 
@@ -237,13 +237,6 @@ void            plic_disable_irq(int);
 int             plic_claim(void);
 void            plic_complete(int);
 void            plic_complete_on_hart(int, int);
-
-// virtio_disk.c
-void            virtio_disk_init(void);
-void            virtio_disk_rw(struct buf *, int);
-void            virtio_disk_intr(void);
-int             virtio_disk_pending(void);
-void            virtio_disk_watchdog(void);
 
 // ipc.c
 void            ipcinit(void);
@@ -258,6 +251,7 @@ void            ipc_ep_notify(struct ipc_endpoint *, uint64);
 int             ipc_ep_retain_send(struct ipc_endpoint *, uint64);
 void            ipc_ep_release_send(struct ipc_endpoint *);
 int             ipc_kcall(struct ipc_endpoint *, uint64, uint64, const struct ipc_request_msg *, struct ipc_reply_msg *);
+int             ipc_kcall_grant(struct ipc_endpoint *, uint64, uint64, const struct ipc_request_msg *, struct ipc_reply_msg *, void *, uint32, uint16);
 
 // irq.c
 void            irqinit(void);

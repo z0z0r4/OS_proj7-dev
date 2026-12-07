@@ -206,20 +206,10 @@ devintr()
         handled |= (1UL << i);
     }
 
-    if((irq & ~handled) & (1UL << UART0_IRQ)){
-      handled |= (1UL << UART0_IRQ);
-      hal_irq_complete(1UL << UART0_IRQ);
-    }
-    if((irq & ~handled) & (1UL << VIRTIO0_IRQ)){
-      handled |= (1UL << VIRTIO0_IRQ);
-      // With legacy INTx signalling, a completion that arrives while
-      // the previous one is being acknowledged can be swallowed by
-      // the APIC/EXTIOI chain.  Loop until every posted completion has
-      // been processed.
-      do {
-        virtio_disk_intr();
-        hal_irq_complete(1UL << VIRTIO0_IRQ);
-      } while(virtio_disk_pending());
+    if((irq & ~handled) & ((1UL << UART0_IRQ) | (1UL << VIRTIO0_IRQ))){
+      uint64 drop = (irq & ~handled) & ((1UL << UART0_IRQ) | (1UL << VIRTIO0_IRQ));
+      handled |= drop;
+      hal_irq_complete(drop);
     }
     if(irq & ~handled){
       uint64 unknown = irq & ~handled;
@@ -247,11 +237,6 @@ devintr()
       tick = 1;
       if(cpu == 0)
         clockintr();
-    }
-    if(cpu == 0){
-      // Backstop for lost virtio completion interrupts: the timer
-      // does not depend on the external interrupt chain.
-      virtio_disk_watchdog();
     }
 
     w_csr_ticlr(CSR_TICLR_CLR);

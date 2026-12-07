@@ -31,7 +31,6 @@ main()
     kfs_tmp_init();  // temporary raw-inode bridge for vfsd
     vfsinit();       // virtual file system
     initramfsinit(); // read-only in-memory cpio boot archive
-    hal_disk_init(); // emulated hard disk
     userinit();      // first user process
     __sync_synchronize();
     started = 1;

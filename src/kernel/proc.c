@@ -825,16 +825,13 @@ forkret(void)
   release(&p->lock);
 
   if (first) {
-    // File system initialization must be run in the context of a
-    // regular process (e.g., because it calls sleep), and thus cannot
-    // be run from main().
-    fsinit(ROOTDEV);
-
     first = 0;
     // ensure other cores see first=0.
     __sync_synchronize();
 
     // Bootstrap PID 1 directly from the in-memory initramfs archive.
+    // Root filesystem initialization (fsinit) runs after /boot/init brings
+    // up user-space virtio_diskd and binds it via KFS_BIND_BLK.
     p->trapframe->a0 = kexec("/boot/init", (char *[]){ "/init", 0 });
     if (p->trapframe->a0 == -1) {
       panic("exec");
