@@ -195,7 +195,7 @@ kexec(char *path, char **argv)
   // Use the rest as the user stack.
   uint64 stack_bytes = (uint64)(USERSTACK + 1) * PGSIZE;
   uint64 newsz = PGROUNDUP(sz);
-  if(newsz < sz || newsz + stack_bytes < newsz || newsz + stack_bytes >= DEV_MMIO_BASE)
+  if(newsz < sz || newsz + stack_bytes < newsz || newsz + stack_bytes >= DEV_DMA_BASE)
     goto bad;
   sz = newsz;
   uint64 sz1;
@@ -250,6 +250,7 @@ kexec(char *path, char **argv)
   p->trapframe->epc = entry;  // initial program counter = main
 #endif
   p->trapframe->sp = sp; // initial stack pointer
+  pmem_cleanup(p, oldpagetable);
   devmap_cleanup(p, oldpagetable);
   proc_freepagetable(oldpagetable, oldsz);
 

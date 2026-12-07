@@ -27,6 +27,7 @@ COMMON_OBJS = \
   $K/ipc.o \
   $K/irq.o \
   $K/devmap.o \
+  $K/pmem.o \
   $K/initramfs.o \
   $K/initramfs_data.o
 
@@ -274,6 +275,7 @@ UPROGS=\
 	$(BUILD)/$U/_ipctest\
 	$(BUILD)/$U/_cowtest\
 	$(BUILD)/$U/_dvmmaptest\
+	$(BUILD)/$U/_pmemtest\
 	$(BUILD)/$U/_constest\
 	$(BUILD)/$U/_fdtest\
 

@@ -152,6 +152,18 @@ struct devmap {
   int    valid;   // 1 if slot is active
 };
 
+#define NPMEM          8   // max concurrent pinned physical memory mappings per process
+#define PMEM_MAX_PAGES 64  // max total pinned physical pages per process (256 KiB)
+
+// Tracks one user-space pinned physical memory mapping in [DEV_DMA_BASE, DEV_DMA_TOP).
+// Mapped pages are virtually contiguous and individually page-aligned,
+// but are NOT guaranteed to be physically contiguous across pages.
+struct pmem_map {
+  uint64 va;      // page-aligned base user VA in [DEV_DMA_BASE, DEV_DMA_TOP)
+  uint64 npages;  // number of mapped pages (physically non-contiguous across pages)
+  int    valid;   // 1 if slot is active
+};
+
 // Per-process state
 struct proc {
   struct spinlock lock;
@@ -194,6 +206,10 @@ struct proc {
 
   // User-space device MMIO mappings (above p->sz, below TRAPFRAME)
   struct devmap devmaps[NDEVMAP];
+
+  // User-space pinned physical memory mappings (above p->sz, below DEV_MMIO_BASE;
+  // virtually contiguous per region, NOT physically contiguous across pages)
+  struct pmem_map pmem_maps[NPMEM];
 };
 
 extern struct proc proc[NPROC];

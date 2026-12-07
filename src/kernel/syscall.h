@@ -40,3 +40,5 @@
 #define SYS_proc_hook_register   46
 #define SYS_proc_hook_unregister 47
 #define SYS_kfs_cmd              48
+#define SYS_pmem_alloc           49
+#define SYS_pmem_free            50
