@@ -32,9 +32,6 @@ kvmmake(void)
   // CLINT for inter-hart IPI delivery
   kvmmap(kpgtbl, CLINT, CLINT, 0x10000, PTE_R | PTE_W);
 
-  // virtio mmio disk interface
-  kvmmap(kpgtbl, VIRTIO0, VIRTIO0, PGSIZE, PTE_R | PTE_W);
-
   // PLIC
   kvmmap(kpgtbl, PLIC, PLIC, 0x4000000, PTE_R | PTE_W);
 
@@ -600,6 +597,36 @@ uvm_copy_between(struct proc *dst_p, uint64 dst_va,
     len -= n;
     dst_va += n;
     src_va += n;
+  }
+  return 0;
+}
+
+int
+uvm_copy_kbuf(struct proc *p, uint64 uva, char *kbuf, uint64 len, int to_user)
+{
+  if(len == 0)
+    return 0;
+  if(p == 0 || kbuf == 0)
+    return -1;
+  if(uva >= MAXVA || len > MAXVA - uva)
+    return -1;
+
+  while(len > 0){
+    char *u_kva = uvm_resolve_kva(p, uva, to_user);
+    if(u_kva == 0)
+      return -1;
+
+    uint64 rem = PGSIZE - (uva & (PGSIZE - 1));
+    uint64 n = (len < rem) ? len : rem;
+
+    if(to_user)
+      memmove(u_kva, kbuf, n);
+    else
+      memmove(kbuf, u_kva, n);
+
+    len -= n;
+    uva += n;
+    kbuf += n;
   }
   return 0;
 }

@@ -1,4 +1,4 @@
-// init: Bootstraps microkernel services (uartd, consoled, vfsd)
+// init: Bootstraps microkernel services (uartd, consoled, virtio_diskd, vfsd)
 // and launches the interactive shell.
 
 #include "kernel/types.h"
@@ -12,6 +12,8 @@
 #include "kernel/uart_abi.h"
 #include "kernel/console_abi.h"
 #include "kernel/vfs_abi.h"
+#include "kernel/blk_abi.h"
+#include "kernel/kfs_tmp.h"
 #include "user/user.h"
 #include "kernel/fcntl.h"
 
@@ -77,13 +79,17 @@ static int
 bootstrap_core_services(void)
 {
   struct dev_info uart_info;
+  struct dev_info blk_info;
   if(devinfo(DEV_ID_UART0, &uart_info) < 0)
+    return -1;
+  if(devinfo(DEV_ID_BLK0, &blk_info) < 0)
     return -1;
 
   int uart_ep = ipc_ep_create();
   int console_ep = ipc_ep_create();
+  int blk_ep = ipc_ep_create();
   int vfs_ep = ipc_ep_create();
-  if(uart_ep < 0 || console_ep < 0 || vfs_ep < 0)
+  if(uart_ep < 0 || console_ep < 0 || blk_ep < 0 || vfs_ep < 0)
     return -1;
 
   // 1. Spawn uartd (/boot/uartd <recv_cap> <console_notify_cap>)
@@ -140,7 +146,37 @@ bootstrap_core_services(void)
   if(wait_service_ping(console_cli, CONSOLE_OP_PING) < 0)
     return -1;
 
-  // 3. Spawn vfsd (/boot/vfsd <recv_cap> <hook_cap> <console_cli>)
+  // 3. Spawn virtio_diskd (/boot/virtio_diskd <recv_cap> <dev_id>) on DEV_ID_BLK0
+  int blk_srv = ipc_cap_mint(blk_ep, CAP_R, 0);
+  int blk_cli = ipc_cap_mint(blk_ep, CAP_W, BLK_VOL_RAW);
+  if(blk_srv < 0 || blk_cli < 0)
+    return -1;
+
+  pid = fork_svc();
+  if(pid < 0)
+    return -1;
+  if(pid == 0){
+    close_all_except(blk_srv, -1, -1);
+    char s0[4], s1[4];
+    fmt_int(blk_srv, s0);
+    fmt_int(DEV_ID_BLK0, s1);
+    char *bargv[] = { "virtio_diskd", s0, s1, 0 };
+    exec("/boot/virtio_diskd", bargv);
+    exit(1);
+  }
+  ipc_close(blk_srv);
+  ipc_close(blk_ep);
+  if(irq_grant(pid, blk_info.irq) < 0)
+    return -1;
+  if(wait_service_ping(blk_cli, BLK_OP_PING) < 0)
+    return -1;
+  // Bind transitional bio.c -> virtio_diskd bridge and run root fsinit()
+  // (superblock + WAL crash recovery) now that DEV_ID_BLK0 is live.
+  if(kfs_cmd(KFS_BIND_BLK, blk_cli, 0, 0, 0) < 0)
+    return -1;
+  ipc_close(blk_cli);
+
+  // 4. Spawn vfsd (/boot/vfsd <recv_cap> <hook_cap> <console_cli>)
   int vfs_srv = ipc_cap_mint(vfs_ep, CAP_R, 0);
   int vfs_hook = ipc_cap_mint(vfs_ep, CAP_W, 0);
   if(vfs_srv < 0 || vfs_hook < 0)

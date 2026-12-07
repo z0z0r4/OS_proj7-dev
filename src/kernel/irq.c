@@ -48,7 +48,8 @@ static struct irq_route irq_routes[NIRQ];
 //     kfork_service, release from freeproc) or irq_lock (Stage 2 permission
 //     gates), but nothing is acquired while holding it.
 _Static_assert(UART0_IRQ < NIRQ, "UART0_IRQ must fit in the IRQ tables");
-_Static_assert(UART0_IRQ != VIRTIO0_IRQ, "UART0 must not be a kernel-reserved IRQ");
+_Static_assert(VIRTIO0_IRQ < NIRQ, "VIRTIO0_IRQ must fit in the IRQ tables");
+_Static_assert(UART0_IRQ != VIRTIO0_IRQ, "UART0_IRQ and VIRTIO0_IRQ must be distinct");
 
 static struct spinlock irq_auth_lock;
 static struct proc *irq_auth_owner[NIRQ];
@@ -57,7 +58,7 @@ static int irq_auth_pid[NIRQ];
 static int
 irq_delegatable(int irq)
 {
-  return irq == UART0_IRQ;
+  return irq == UART0_IRQ || irq == VIRTIO0_IRQ;
 }
 
 void
@@ -164,8 +165,6 @@ int
 proc_irq_authorized(struct proc *p, int irq)
 {
   if(p == 0 || irq < 0 || irq >= NIRQ)
-    return 0;
-  if(irq == VIRTIO0_IRQ)
     return 0;
   if(!irq_delegatable(irq))
     return 1;
@@ -314,10 +313,6 @@ sys_irq_bind(void)
 
   if(irq < 0 || irq >= NIRQ || bit == 0)
     return EIPC_INVAL;
-
-  // Guard IRQs currently owned by in-kernel xv6 drivers.
-  if(irq == VIRTIO0_IRQ)
-    return EIPC_BUSY;
 
   struct proc *p = myproc();
 

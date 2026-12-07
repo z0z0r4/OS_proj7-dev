@@ -42,8 +42,7 @@ ARCH_OBJS = \
   $K/trap.o \
   $K/kernelvec.o \
   $K/hal.o \
-  $K/plic.o \
-  $K/virtio_disk.o
+  $K/plic.o
 KERNEL_LD = $K/kernel.ld
 USER_LD = $U/user.ld
 ARCH_CFLAGS = -DARCH_RISCV -mcmodel=medany
@@ -63,9 +62,7 @@ ARCH_OBJS = \
   $K/arch/loongarch/trap.o \
   $K/arch/loongarch/hal.o \
   $K/arch/loongarch/apic.o \
-  $K/arch/loongarch/extioi.o \
-  $K/arch/loongarch/virtio_pci.o \
-  $K/virtio_disk.o
+  $K/arch/loongarch/extioi.o
 KERNEL_LD = $K/arch/loongarch/kernel.ld
 USER_LD = $K/arch/loongarch/user.ld
 ARCH_CFLAGS = -DARCH_LOONGARCH -I$K -I$K/arch/loongarch -march=loongarch64 -mabi=lp64s
@@ -198,7 +195,7 @@ $(BUILD)/$U/usys.o: $(BUILD)/$U/usys.S
 
 INITRAMFS_CPIO = $(BUILD)/initramfs.cpio
 INITRAMFS_STAGE = $(BUILD)/initramfs_stage
-INITRAMFS_BINS = init uartd consoled vfsd
+INITRAMFS_BINS = init uartd consoled vfsd virtio_diskd
 INITRAMFS_STAGED = $(addprefix $(INITRAMFS_STAGE)/, $(INITRAMFS_BINS))
 
 initramfs.cpio initramfs: $(INITRAMFS_CPIO)

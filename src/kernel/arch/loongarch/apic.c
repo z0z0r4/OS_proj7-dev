@@ -12,7 +12,9 @@ void
 apicinit(void)
 {
   initlock(&apic_lock, "apic");
-  apic_enabled_mask = (0x1UL << VIRTIO0_IRQ);
+  // External IRQs (UART0_IRQ, VIRTIO0_IRQ) are enabled on demand by their
+  // owning user-space drivers via irq_bind() + irq_enable().
+  apic_enabled_mask = 0;
 
   *(volatile uint64*)(LS7A_INT_MASK_REG) = ~apic_enabled_mask;
 

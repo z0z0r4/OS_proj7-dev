@@ -11,7 +11,7 @@ static uint64 extioi_enabled_mask;
 void extioi_init(void)
 {
     initlock(&extioi_lock, "extioi");
-    extioi_enabled_mask = (0x1UL << VIRTIO0_IRQ);
+    extioi_enabled_mask = 0;
 
     iocsr_writeq(extioi_enabled_mask,
                  LOONGARCH_IOCSR_EXTIOI_EN_BASE);
@@ -39,6 +39,10 @@ extioi_enable_irq(int irq)
         return;
 
     acquire(&extioi_lock);
+    uint64 route_reg = LOONGARCH_IOCSR_EXTIOI_ROUTE_BASE + ((uint64)irq & ~7UL);
+    uint64 route = iocsr_readq(route_reg);
+    route |= (0x1UL << ((irq % 8) * 8));
+    iocsr_writeq(route, route_reg);
     extioi_enabled_mask |= (1UL << irq);
     iocsr_writeq(extioi_enabled_mask, LOONGARCH_IOCSR_EXTIOI_EN_BASE);
     release(&extioi_lock);
