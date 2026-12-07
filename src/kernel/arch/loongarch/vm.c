@@ -177,7 +177,7 @@ uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, uint64 xperm)
   uint64 a;
   uint64 perm;
 
-  if(newsz >= DEV_MMIO_BASE)
+  if(newsz >= DEV_DMA_BASE)
     return 0;
   if(newsz < oldsz)
     return oldsz;
@@ -548,5 +548,26 @@ uvmmap_dev(pagetable_t pagetable, uint64 va, uint64 pa, uint64 size)
     }
     invtlb_va(va + off);
   }
+  return 0;
+}
+
+// Map one pinned physical RAM page for user-space DMA in [DEV_DMA_BASE, DEV_DMA_TOP).
+// Expects a pure physical bus address (no DMWIN high bits).
+// Coherent cached (MAT=1 via PTE_MAT), user R/W, non-executable, non-COW,
+// matching DMWIN0 / kalloc() so kernel copies and kfree() avoid cache aliasing.
+int
+uvmmap_dma_page(pagetable_t pagetable, uint64 va, uint64 pa)
+{
+  if((va % PGSIZE) != 0 || (pa % PGSIZE) != 0)
+    return -1;
+  if(pa & (DMWIN_MASK | DMWIN_UC_MASK))
+    return -1;
+  if(va < DEV_DMA_BASE || va + PGSIZE < va || va + PGSIZE > DEV_DMA_TOP)
+    return -1;
+
+  uint64 perm = PTE_P | PTE_W | PTE_D | PTE_PLV | PTE_MAT | PTE_NX;
+  if(mappages(pagetable, va, PGSIZE, pa, perm) != 0)
+    return -1;
+  invtlb_va(va);
   return 0;
 }

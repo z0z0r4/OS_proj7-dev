@@ -64,9 +64,14 @@ int irq_enable(int irq, int cap);
 int irq_disable(int irq, int cap);
 int irq_ack(int irq, int cap);
 
-// user-space device MMIO mapping & service control system calls
+// user-space device MMIO mapping, pinned physical memory & service control
 uint64 dvmmap(uint64 pa, uint64 size);
 int dvmunmap(uint64 va, uint64 size);
+// Pinned physical memory for DMA-capable drivers: mapped pages are virtually
+// contiguous and individually 4 KiB-aligned, NOT guaranteed to be physically
+// contiguous across pages (use per-page bus addresses in pas_out[0..npages-1]).
+uint64 pmem_alloc(uint64 npages, uint64 *pas_out);
+int pmem_free(uint64 va, uint64 npages);
 int devinfo(int dev_id, struct dev_info *out);
 int procdump(void);
 int fork_svc(void);

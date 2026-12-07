@@ -68,3 +68,5 @@ entry("irq_grant");
 entry("proc_hook_register");
 entry("proc_hook_unregister");
 entry("kfs_cmd");
+entry("pmem_alloc");
+entry("pmem_free");

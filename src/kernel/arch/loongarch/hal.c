@@ -218,3 +218,9 @@ hal_dev_info(int dev_id, struct dev_info *out)
   }
   return -1;
 }
+
+uint64
+hal_kva_to_bus_pa(void *kva)
+{
+  return ((uint64)kva) & ~DMWIN_MASK;
+}

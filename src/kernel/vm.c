@@ -222,7 +222,7 @@ uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, uint64 xperm)
   char *mem;
   uint64 a;
 
-  if(newsz >= DEV_MMIO_BASE)
+  if(newsz >= DEV_DMA_BASE)
     return 0;
   if(newsz < oldsz)
     return oldsz;
@@ -633,5 +633,21 @@ uvmmap_dev(pagetable_t pagetable, uint64 va, uint64 pa, uint64 size)
     }
     sfence_vma_va(va + off);
   }
+  return 0;
+}
+
+// Map one pinned physical RAM page for user-space DMA in [DEV_DMA_BASE, DEV_DMA_TOP).
+// Coherent normal memory, user R/W, non-executable, non-COW.
+int
+uvmmap_dma_page(pagetable_t pagetable, uint64 va, uint64 pa)
+{
+  if((va % PGSIZE) != 0 || (pa % PGSIZE) != 0)
+    return -1;
+  if(va < DEV_DMA_BASE || va + PGSIZE < va || va + PGSIZE > DEV_DMA_TOP)
+    return -1;
+
+  if(mappages(pagetable, va, PGSIZE, pa, PTE_R | PTE_W | PTE_U) != 0)
+    return -1;
+  sfence_vma_va(va);
   return 0;
 }
