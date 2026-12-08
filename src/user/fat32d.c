@@ -15,11 +15,12 @@
 
 #include "kernel/types.h"
 #include "kernel/param.h"
-#include "kernel/stat.h"
-#include "kernel/fs.h"
+#include "include/fs_param.h"
+#include "include/stat.h"
+#include "include/fs.h"
 #include "kernel/ipc.h"
-#include "kernel/blk_abi.h"
-#include "kernel/fs_abi.h"
+#include "abi/blk_abi.h"
+#include "abi/fs_abi.h"
 #include "user/user.h"
 #include "user/bcache.h"
 

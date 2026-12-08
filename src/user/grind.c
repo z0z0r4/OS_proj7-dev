@@ -3,11 +3,12 @@
 //
 
 #include "kernel/param.h"
+#include "include/fs_param.h"
 #include "kernel/types.h"
-#include "kernel/stat.h"
+#include "include/stat.h"
 #include "user/user.h"
-#include "kernel/fs.h"
-#include "kernel/fcntl.h"
+#include "include/fs.h"
+#include "include/fcntl.h"
 #include "kernel/syscall.h"
 #include "kernel/memlayout.h"
 #include "kernel/riscv.h"

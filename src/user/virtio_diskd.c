@@ -15,9 +15,10 @@
 
 #include "kernel/types.h"
 #include "kernel/param.h"
+#include "include/fs_param.h"
 #include "kernel/ipc.h"
 #include "kernel/devdrv.h"
-#include "kernel/blk_abi.h"
+#include "abi/blk_abi.h"
 #include "user/user.h"
 
 #define PGSIZE               4096UL

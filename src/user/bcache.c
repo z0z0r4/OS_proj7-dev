@@ -5,7 +5,7 @@
 
 #include "kernel/types.h"
 #include "kernel/ipc.h"
-#include "kernel/blk_abi.h"
+#include "abi/blk_abi.h"
 #include "user/user.h"
 #include "user/bcache.h"
 

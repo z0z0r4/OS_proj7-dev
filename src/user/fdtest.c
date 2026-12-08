@@ -11,11 +11,12 @@
 
 #include "kernel/types.h"
 #include "kernel/param.h"
-#include "kernel/stat.h"
-#include "kernel/fcntl.h"
+#include "include/fs_param.h"
+#include "include/stat.h"
+#include "include/fcntl.h"
 #include "kernel/ipc.h"
-#include "kernel/proc_hook_abi.h"
-#include "kernel/vfs_abi.h"
+#include "abi/proc_hook_abi.h"
+#include "abi/vfs_abi.h"
 #include "abi/exec_abi.h"
 #include "user/user.h"
 

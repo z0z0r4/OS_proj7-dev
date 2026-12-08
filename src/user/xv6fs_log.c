@@ -5,7 +5,8 @@
 
 #include "kernel/types.h"
 #include "kernel/param.h"
-#include "kernel/fs.h"
+#include "include/fs_param.h"
+#include "include/fs.h"
 #include "user/user.h"
 #include "user/bcache.h"
 #include "user/xv6fs_log.h"

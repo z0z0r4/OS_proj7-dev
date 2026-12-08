@@ -6,7 +6,7 @@
 //
 
 #include "kernel/types.h"
-#include "kernel/stat.h"
+#include "include/stat.h"
 #include "kernel/ipc.h"
 #include "kernel/devdrv.h"
 #include "user/user.h"

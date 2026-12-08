@@ -2,19 +2,20 @@
 // ext2d, fat32d, vfsd) with least-privilege capabilities and launches sh.
 
 #include "kernel/types.h"
-#include "kernel/stat.h"
+#include "include/stat.h"
 #include "kernel/param.h"
-#include "kernel/fs.h"
-#include "kernel/file.h"
+#include "include/fs_param.h"
+#include "include/fs.h"
+#include "include/file.h"
 #include "kernel/ipc.h"
 #include "kernel/devdrv.h"
-#include "kernel/uart_abi.h"
-#include "kernel/console_abi.h"
-#include "kernel/vfs_abi.h"
-#include "kernel/blk_abi.h"
-#include "kernel/fs_abi.h"
+#include "abi/uart_abi.h"
+#include "abi/console_abi.h"
+#include "abi/vfs_abi.h"
+#include "abi/blk_abi.h"
+#include "abi/fs_abi.h"
 #include "user/user.h"
-#include "kernel/fcntl.h"
+#include "include/fcntl.h"
 
 char *argv[] = { "sh", 0 };
 

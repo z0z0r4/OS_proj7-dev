@@ -17,7 +17,7 @@
 #define _USER_BCACHE_H_
 
 #include "kernel/types.h"
-#include "kernel/blk_abi.h"
+#include "abi/blk_abi.h"
 
 struct bbuf {
   int          valid;           // 1 if data[] matches disk contents

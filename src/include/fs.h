@@ -1,9 +1,10 @@
-// On-disk file system format.
-// Both the kernel and user programs use this header file.
+#ifndef _INCLUDE_FS_H_
+#define _INCLUDE_FS_H_
 
+// On-disk xv6fs file system format.
 
 #define ROOTINO  1   // root i-number
-#define BSIZE 1024  // block size
+#define BSIZE 1024   // block size
 
 // Disk layout:
 // [ boot block | super block | log | inode blocks |
@@ -58,3 +59,4 @@ struct dirent {
   char name[DIRSIZ];
 };
 
+#endif // _INCLUDE_FS_H_

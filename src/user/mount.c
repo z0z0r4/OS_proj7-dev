@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #include "kernel/types.h"
-#include "kernel/stat.h"
+#include "include/stat.h"
 #include "user/user.h"
 
 static int

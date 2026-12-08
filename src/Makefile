@@ -241,7 +241,7 @@ $(BUILD)/$U/_fat32d: $(BUILD)/$U/fat32d.o $(BCACHE_LIB) $(ULIB) $(USER_LD)
 	$(OBJDUMP) -S $@ > $(BUILD)/$U/fat32d.asm
 	$(OBJDUMP) -t $@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $(BUILD)/$U/fat32d.sym
 
-$(MKFS): mkfs/mkfs.c $K/fs.h $K/param.h
+$(MKFS): mkfs/mkfs.c include/fs.h include/fs_param.h $K/param.h
 	@mkdir -p $(dir $@)
 	gcc -I. -o $@ mkfs/mkfs.c
 
@@ -292,9 +292,9 @@ UPROGS=\
 	$(BUILD)/$U/_fdtest\
 	$(BUILD)/$U/_bcachetest\
 
-EXT2_BLOCKS := $(shell awk '/^#define[[:space:]]+EXT2SIZE/{print $$3}' $K/param.h)
+EXT2_BLOCKS := $(shell awk '/^#define[[:space:]]+EXT2SIZE/{print $$3}' include/fs_param.h)
 
-$(EXT2IMG): hello.c $K/param.h
+$(EXT2IMG): hello.c include/fs_param.h
 	@command -v mkfs.ext2 >/dev/null || { echo "missing mkfs.ext2 (install e2fsprogs)"; exit 1; }
 	@command -v debugfs >/dev/null || { echo "missing debugfs (install e2fsprogs)"; exit 1; }
 	@mkdir -p $(dir $@)
@@ -307,7 +307,7 @@ $(EXT2IMG): hello.c $K/param.h
 	debugfs -w -R "write $(BUILD)/hostbig.bin hostbig.bin" $(EXT2IMG)
 	rm -f $(BUILD)/hostbig.bin
 
-$(FAT32IMG): $(MKFAT32) $K/param.h
+$(FAT32IMG): $(MKFAT32) include/fs_param.h
 	@mkdir -p $(dir $@)
 	rm -f $(FAT32IMG)
 	$(MKFAT32) $(FAT32IMG)

@@ -5,7 +5,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "irq.h"
-#include "proc_hook_abi.h"
+#include "abi/proc_hook_abi.h"
 #include "defs.h"
 
 struct cpu cpus[NCPU];

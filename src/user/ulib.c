@@ -1,11 +1,12 @@
 #include "kernel/types.h"
-#include "kernel/stat.h"
-#include "kernel/fcntl.h"
+#include "include/stat.h"
+#include "include/fcntl.h"
 #include "kernel/riscv.h"
 #include "kernel/vm.h"
 #include "kernel/param.h"
+#include "include/fs_param.h"
 #include "kernel/ipc.h"
-#include "kernel/vfs_abi.h"
+#include "abi/vfs_abi.h"
 #include "user/user.h"
 
 int

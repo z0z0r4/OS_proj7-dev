@@ -1,10 +1,10 @@
-#ifndef _KERNEL_VFS_ABI_H_
-#define _KERNEL_VFS_ABI_H_
+#ifndef _ABI_VFS_ABI_H_
+#define _ABI_VFS_ABI_H_
 
 // Well-known capability slot inherited by user processes for central vfsd
 #define CAP_VFSD              15
 
-// POSIX FD opcodes (client -> vfsd via CAP_VFSD)
+// POSIX FD & namespace opcodes (client -> vfsd via CAP_VFSD)
 #define VFS_OP_OPEN           1
 #define VFS_OP_READ           2
 #define VFS_OP_WRITE          3
@@ -24,4 +24,4 @@
 // Async notification bit sent by consoled -> vfsd when console input arrives
 #define VFS_NOTIFY_CONSOLE_RX (1ULL << 0)
 
-#endif // _KERNEL_VFS_ABI_H_
+#endif // _ABI_VFS_ABI_H_

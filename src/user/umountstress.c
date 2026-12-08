@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #include "kernel/types.h"
-#include "kernel/stat.h"
-#include "kernel/fcntl.h"
+#include "include/stat.h"
+#include "include/fcntl.h"
 #include "user/user.h"
 
 #define DEFAULT_LOOPS 80

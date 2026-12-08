@@ -16,6 +16,7 @@
 
 #include "kernel/types.h"
 #include "kernel/param.h"
+#include "include/fs_param.h"
 #include "user/bcache.h"
 
 struct superblock;
