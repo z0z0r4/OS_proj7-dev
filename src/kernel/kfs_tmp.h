@@ -11,6 +11,11 @@
 #define KFS_IPUT     5
 #define KFS_BIND     6
 #define KFS_BIND_BLK 7
+#define KFS_BIND_FS  8
+
+#define KFS_FS_XV6   1
+#define KFS_FS_EXT2  2
+#define KFS_FS_FAT32 3
 
 struct kfs_open_info {
   int   kslot;

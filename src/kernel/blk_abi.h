@@ -27,5 +27,8 @@
 
 // Volume badges stamped on CAP_W capabilities for partition isolation
 #define BLK_VOL_RAW         0UL
+#define BLK_VOL_XV6         1UL
+#define BLK_VOL_EXT2        2UL
+#define BLK_VOL_FAT32       3UL
 
 #endif // _KERNEL_BLK_ABI_H_

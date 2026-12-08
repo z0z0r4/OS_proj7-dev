@@ -73,10 +73,12 @@ ABI_FORBIDDEN_HW_ADDR_RE = re.compile(
 )
 
 # Forbidden kernel ELF symbols after filesystems and regular drivers move to user space.
+# Each entry maps (category, regex, legacy_kernel_source) so static checks activate
+# incrementally as each subsystem leaves the kernel, while --check-elf checks all rules.
 ELF_FORBIDDEN_SYMBOL_RULES = [
-    ("ext2 filesystem", re.compile(r"^ext2_")),
-    ("fat32 filesystem", re.compile(r"^fat32_")),
-    ("VFS layer", re.compile(r"^vfs_")),
+    ("ext2 filesystem", re.compile(r"^ext2_"), "src/kernel/ext2.c"),
+    ("fat32 filesystem", re.compile(r"^fat32_"), "src/kernel/fat32.c"),
+    ("VFS layer", re.compile(r"^vfs_"), "src/kernel/vfs.c"),
     (
         "xv6fs / inode / directory layer",
         re.compile(
@@ -84,22 +86,26 @@ ELF_FORBIDDEN_SYMBOL_RULES = [
             r"iupdate|itrunc|ireclaim|dirlookup|dirlink|namei|nameiparent|"
             r"readi|writei|stati|balloc|bfree|bzero)$"
         ),
+        "src/kernel/fs.c",
     ),
     (
         "block cache / raw block layer",
         re.compile(r"^(?:binit|bread|bwrite|brelse|bpin|bunpin|block_(?:read|write)_bytes)$"),
+        "src/kernel/bio.c",
     ),
     (
         "WAL log layer",
         re.compile(r"^(?:initlog|begin_op|end_op|log_write|recover_from_log|commit|install_trans)$"),
+        "src/kernel/log.c",
     ),
-    ("virtio block/PCI driver", re.compile(r"^(?:virtio_disk_|virtio_pci_|hal_disk_)")),
+    ("virtio block/PCI driver", re.compile(r"^(?:virtio_disk_|virtio_pci_|hal_disk_)"), "src/kernel/virtio_disk.c"),
     (
         "UART / console driver",
         re.compile(
             r"^(?:uartinit|uartintr|uartstart|uartputc|uartgetc|uart_rx_pending|"
             r"uart_tx_pending|consoleinit|consoleintr|consoleread|consolewrite)$"
         ),
+        "src/kernel/uart.c",
     ),
 ]
 
@@ -350,9 +356,9 @@ def extract_elf_defined_symbols(path: str) -> list[str]:
     raise RuntimeError("no ELF symbol reader found (tried readelf, nm)")
 
 
-def check_kernel_elf_symbols(elf_paths: list[str], auto_post_migration: bool) -> list[str]:
+def check_kernel_elf_symbols(elf_paths: list[str], active_rules: list[tuple[str, re.Pattern]]) -> list[str]:
     targets = list(elf_paths)
-    if not targets and auto_post_migration:
+    if not targets and active_rules:
         candidates = [
             "src/kernel/kernel",
             "build/riscv/kernel/kernel",
@@ -360,10 +366,10 @@ def check_kernel_elf_symbols(elf_paths: list[str], auto_post_migration: bool) ->
         ]
         targets = [c for c in candidates if os.path.exists(os.path.join(ROOT, c))]
 
-    if not targets:
+    if not targets or not active_rules:
         print(
             "[repo-check] kernel ELF symbol check reserved "
-            "(activates post-migration or via --check-elf <elf-or-sym>)"
+            "(activates as subsystems leave the kernel or via --check-elf <elf-or-sym>)"
         )
         return []
 
@@ -382,7 +388,7 @@ def check_kernel_elf_symbols(elf_paths: list[str], auto_post_migration: bool) ->
         for sym in sorted(set(syms)):
             if sym in ELF_ALLOWED_SYMBOLS:
                 continue
-            for category, regex in ELF_FORBIDDEN_SYMBOL_RULES:
+            for category, regex in active_rules:
                 if regex.search(sym):
                     hits.append((category, sym))
                     break
@@ -392,7 +398,8 @@ def check_kernel_elf_symbols(elf_paths: list[str], auto_post_migration: bool) ->
             )
         print(
             f"[repo-check] checked kernel ELF symbols in {target} "
-            f"({len(set(syms))} defined, {len(hits)} violation(s))"
+            f"({len(active_rules)}/{len(ELF_FORBIDDEN_SYMBOL_RULES)} rule(s), "
+            f"{len(set(syms))} defined, {len(hits)} violation(s))"
         )
     return errors
 
@@ -427,25 +434,31 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
     if args.list_forbidden_elf_symbols:
         print("Forbidden post-migration kernel ELF symbol patterns:")
-        for category, regex in ELF_FORBIDDEN_SYMBOL_RULES:
-            print(f"  - {category}: {regex.pattern}")
+        for category, regex, legacy_src in ELF_FORBIDDEN_SYMBOL_RULES:
+            print(f"  - {category} (activates when {legacy_src} is removed): {regex.pattern}")
         print("Allowed minimal kernel symbols:", ", ".join(sorted(ELF_ALLOWED_SYMBOLS)))
         return 0
 
     files = git_ls_files()
-    # Auto-activate ELF purity check once microkernel migration removes in-kernel fs.c
-    # and introduces src/kernel/ipc.c.
-    post_migration = (
-        os.path.exists(os.path.join(ROOT, "src", "kernel", "ipc.c"))
-        and not os.path.exists(os.path.join(ROOT, "src", "kernel", "fs.c"))
-    )
+    # Explicit --check-elf enforces all rules; automatic mode enforces every
+    # subsystem whose legacy kernel implementation file has been removed.
+    if args.check_elf:
+        active_elf_rules = [(cat, rx) for cat, rx, _ in ELF_FORBIDDEN_SYMBOL_RULES]
+    elif os.path.exists(os.path.join(ROOT, "src", "kernel", "ipc.c")):
+        active_elf_rules = [
+            (cat, rx)
+            for cat, rx, legacy_src in ELF_FORBIDDEN_SYMBOL_RULES
+            if not os.path.exists(os.path.join(ROOT, legacy_src))
+        ]
+    else:
+        active_elf_rules = []
 
     errors = []
     errors.extend(check_markdown_links(files))
     errors.extend(check_tracked_artifacts(files))
     errors.extend(check_kernel_ipc_purity())
     errors.extend(check_shared_abi_headers(files, args.abi_header))
-    errors.extend(check_kernel_elf_symbols(args.check_elf, post_migration))
+    errors.extend(check_kernel_elf_symbols(args.check_elf, active_elf_rules))
 
     if errors:
         print("\nRepository checks FAILED:", file=sys.stderr)

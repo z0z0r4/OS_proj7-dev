@@ -97,8 +97,10 @@ int             vfs_write(struct vnode*, int, uint64, uint, uint);
 void            vfs_stat(struct vnode*, struct stat*);
 void            vfs_trunc(struct vnode*);
 
-// fs.c
-struct fs_ops*  xv6fs_get_fs_ops(void);
+// fs_ipc.c
+void            fs_ipc_init(void);
+int             fs_ipc_bind(int, struct ipc_endpoint *, uint64, uint64);
+struct fs_ops*  fs_ipc_get_fs_ops(void);
 
 // ext2.c
 struct fs_ops*  ext2_get_fs_ops(void);
@@ -112,12 +114,6 @@ void            kfree(void *);
 void            kinit(void);
 int             kref_inc(void *);
 int             kref_get(void *);
-
-// log.c
-void            initlog(int, struct superblock*);
-void            log_write(struct buf*);
-void            begin_op(void);
-void            end_op(void);
 
 // printf.c
 int             printf(char*, ...) __attribute__ ((format (printf, 1, 2)));
@@ -245,6 +241,7 @@ int             ipc_ep_retain_send(struct ipc_endpoint *, uint64);
 void            ipc_ep_release_send(struct ipc_endpoint *);
 int             ipc_kcall(struct ipc_endpoint *, uint64, uint64, const struct ipc_request_msg *, struct ipc_reply_msg *);
 int             ipc_kcall_grant(struct ipc_endpoint *, uint64, uint64, const struct ipc_request_msg *, struct ipc_reply_msg *, void *, uint32, uint16);
+int             ipc_kcall_ugrant(struct ipc_endpoint *, uint64, uint64, const struct ipc_request_msg *, struct ipc_reply_msg *, uint64, uint32, uint16);
 
 // irq.c
 void            irqinit(void);

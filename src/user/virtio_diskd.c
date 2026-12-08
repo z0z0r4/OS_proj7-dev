@@ -14,6 +14,7 @@
 //
 
 #include "kernel/types.h"
+#include "kernel/param.h"
 #include "kernel/ipc.h"
 #include "kernel/devdrv.h"
 #include "kernel/blk_abi.h"
@@ -908,6 +909,39 @@ init_blk_hw(void)
   return 0;
 }
 
+static int
+resolve_volume(uint64 badge, uint64 *base_out, uint64 *size_out)
+{
+  uint64 base = 0;
+  uint64 size = 0;
+
+  if(badge == BLK_VOL_RAW){
+    base = 0;
+    size = disk_blocks;
+  } else if(badge == BLK_VOL_XV6){
+    if(disk_blocks < FSSIZE)
+      return EIPC_INVAL;
+    base = 0;
+    size = FSSIZE;
+  } else if(badge == BLK_VOL_EXT2){
+    if(disk_blocks < (uint64)FSSIZE + EXT2SIZE)
+      return EIPC_INVAL;
+    base = FSSIZE;
+    size = EXT2SIZE;
+  } else if(badge == BLK_VOL_FAT32){
+    if(disk_blocks <= FAT32START)
+      return EIPC_INVAL;
+    base = FAT32START;
+    size = disk_blocks - FAT32START;
+  } else {
+    return EIPC_PERM;
+  }
+
+  *base_out = base;
+  *size_out = size;
+  return EIPC_OK;
+}
+
 static void
 handle_io_req(const struct ipc_request_msg *req)
 {
@@ -915,8 +949,11 @@ handle_io_req(const struct ipc_request_msg *req)
     reply_status(req->rcvid, -1);
     return;
   }
-  if(req->badge != BLK_VOL_RAW){
-    reply_status(req->rcvid, EIPC_PERM);
+
+  uint64 vol_base = 0, vol_size = 0;
+  int vrc = resolve_volume(req->badge, &vol_base, &vol_size);
+  if(vrc != EIPC_OK){
+    reply_status(req->rcvid, vrc);
     return;
   }
 
@@ -928,10 +965,11 @@ handle_io_req(const struct ipc_request_msg *req)
     reply_status(req->rcvid, EIPC_INVAL);
     return;
   }
-  if(blockno >= disk_blocks || nblocks > disk_blocks - blockno){
+  if(blockno >= vol_size || nblocks > vol_size - blockno){
     reply_status(req->rcvid, EIPC_INVAL);
     return;
   }
+  uint64 phys_blockno = vol_base + blockno;
 
   uint32 nbytes = (uint32)(nblocks * BLK_BSIZE);
   uint16 need_flag = is_write ? IPC_GRANT_R : IPC_GRANT_W;
@@ -942,7 +980,7 @@ handle_io_req(const struct ipc_request_msg *req)
 
   int s = alloc_slot();
   if(s >= 0){
-    submit_slot(s, req->rcvid, is_write, blockno, nblocks);
+    submit_slot(s, req->rcvid, is_write, phys_blockno, nblocks);
     return;
   }
 
@@ -953,7 +991,7 @@ handle_io_req(const struct ipc_request_msg *req)
   struct pending_req *pr = &waiters[waiter_w++ % MAX_WAITERS];
   pr->rcvid = req->rcvid;
   pr->tag = req->tag;
-  pr->blockno = blockno;
+  pr->blockno = phys_blockno;
   pr->nblocks = nblocks;
   pr->badge = req->badge;
 }
@@ -986,13 +1024,19 @@ main(int argc, char *argv[])
     } else if(req.tag == BLK_OP_INFO){
       struct ipc_reply_msg rep;
       memset(&rep, 0, sizeof(rep));
-      if(!hw_ready || req.badge != BLK_VOL_RAW){
+      uint64 vol_base = 0, vol_size = 0;
+      if(!hw_ready){
         rep.status = -1;
       } else {
-        rep.status = 0;
-        rep.data[0] = disk_blocks;
-        rep.data[1] = BLK_BSIZE;
-        rep.data[2] = BLK_MAX_IO_BLOCKS;
+        int vrc = resolve_volume(req.badge, &vol_base, &vol_size);
+        if(vrc != EIPC_OK){
+          rep.status = vrc;
+        } else {
+          rep.status = 0;
+          rep.data[0] = vol_size;
+          rep.data[1] = BLK_BSIZE;
+          rep.data[2] = BLK_MAX_IO_BLOCKS;
+        }
       }
       if(req.rcvid != 0)
         ipc_reply(req.rcvid, &rep);
