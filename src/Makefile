@@ -13,10 +13,7 @@ COMMON_OBJS = \
   $K/main.o \
   $K/syscall.o \
   $K/sysproc.o \
-  $K/bio.o \
-  $K/block.o \
   $K/fs_ipc.o \
-  $K/fat32.o \
   $K/vnode.o \
   $K/vfs.o \
   $K/sleeplock.o \
@@ -195,7 +192,7 @@ $(BUILD)/$U/usys.o: $(BUILD)/$U/usys.S
 
 INITRAMFS_CPIO = $(BUILD)/initramfs.cpio
 INITRAMFS_STAGE = $(BUILD)/initramfs_stage
-INITRAMFS_BINS = init uartd consoled vfsd virtio_diskd xv6fsd ext2d
+INITRAMFS_BINS = init uartd consoled vfsd virtio_diskd xv6fsd ext2d fat32d
 INITRAMFS_STAGED = $(addprefix $(INITRAMFS_STAGE)/, $(INITRAMFS_BINS))
 
 initramfs.cpio initramfs: $(INITRAMFS_CPIO)
@@ -243,6 +240,12 @@ $(BUILD)/$U/_ext2d: $(BUILD)/$U/ext2d.o $(BCACHE_LIB) $(ULIB) $(USER_LD)
 	$(LD) $(LDFLAGS) -T $(USER_LD) -o $@ $(BUILD)/$U/ext2d.o $(BCACHE_LIB) $(ULIB)
 	$(OBJDUMP) -S $@ > $(BUILD)/$U/ext2d.asm
 	$(OBJDUMP) -t $@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $(BUILD)/$U/ext2d.sym
+
+$(BUILD)/$U/_fat32d: $(BUILD)/$U/fat32d.o $(BCACHE_LIB) $(ULIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(LD) $(LDFLAGS) -T $(USER_LD) -o $@ $(BUILD)/$U/fat32d.o $(BCACHE_LIB) $(ULIB)
+	$(OBJDUMP) -S $@ > $(BUILD)/$U/fat32d.asm
+	$(OBJDUMP) -t $@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $(BUILD)/$U/fat32d.sym
 
 $(MKFS): mkfs/mkfs.c $K/fs.h $K/param.h
 	@mkdir -p $(dir $@)

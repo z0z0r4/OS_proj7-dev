@@ -831,8 +831,8 @@ forkret(void)
     __sync_synchronize();
 
     // Bootstrap PID 1 directly from the in-memory initramfs archive.
-    // Root filesystem initialization (fsinit) runs after /boot/init brings
-    // up user-space virtio_diskd and binds it via KFS_BIND_BLK.
+    // Root filesystem mount runs after /boot/init brings up virtio_diskd and
+    // xv6fsd and binds FS_XV6 via KFS_BIND_FS.
     p->trapframe->a0 = kexec("/boot/init", (char *[]){ "/init", 0 });
     if (p->trapframe->a0 == -1) {
       panic("exec");

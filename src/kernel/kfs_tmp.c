@@ -14,10 +14,8 @@
 #include "proc.h"
 #include "fs.h"
 #include "sleeplock.h"
-#include "buf.h"
 #include "vfs.h"
 #include "fcntl.h"
-#include "blk_abi.h"
 #include "kfs_tmp.h"
 
 extern struct proc *initproc;
@@ -28,56 +26,12 @@ static struct {
   int owner_pid;
 } kfs_table;
 
-static struct {
-  struct spinlock lock;
-  struct ipc_endpoint *ep;
-  uint64 ep_gen;
-  uint64 badge;
-  int ready;
-} kblk_bridge;
-
 void
 kfs_tmp_init(void)
 {
   initlock(&kfs_table.lock, "kfs_tmp");
   memset(kfs_table.vps, 0, sizeof(kfs_table.vps));
   kfs_table.owner_pid = 0;
-
-  initlock(&kblk_bridge.lock, "kblk_tmp");
-  kblk_bridge.ep = 0;
-  kblk_bridge.ep_gen = 0;
-  kblk_bridge.badge = 0;
-  kblk_bridge.ready = 0;
-}
-
-static int
-do_kfs_bind_blk(int cap)
-{
-  struct proc *self = myproc();
-  if(self != initproc)
-    return -1;
-
-  struct ipc_endpoint *ep = 0;
-  uint64 ep_gen = 0;
-  uint64 badge = 0;
-  if(ipc_cap_resolve(self, cap, CAP_W, &ep, &ep_gen, &badge) != EIPC_OK)
-    return -1;
-
-  acquire(&kblk_bridge.lock);
-  if(kblk_bridge.ready){
-    release(&kblk_bridge.lock);
-    return -1;
-  }
-  if(ipc_ep_retain_send(ep, ep_gen) != EIPC_OK){
-    release(&kblk_bridge.lock);
-    return -1;
-  }
-  kblk_bridge.ep = ep;
-  kblk_bridge.ep_gen = ep_gen;
-  kblk_bridge.badge = badge;
-  kblk_bridge.ready = 1;
-  release(&kblk_bridge.lock);
-  return 0;
 }
 
 static int
@@ -110,48 +64,6 @@ do_kfs_bind_fs(int fstype, int cap)
       panic("do_kfs_bind_fs: vfs_root");
   }
   return 0;
-}
-
-void
-kfs_blk_rw(struct buf *b, int write)
-{
-  uint64 blockno = b->blockno;
-
-  if(b->dev == ROOTDEV){
-    if(blockno >= FSSIZE)
-      panic("kfs_blk_rw: rootdev out of range");
-  } else if(b->dev == EXT2DEV){
-    if(blockno >= EXT2SIZE)
-      panic("kfs_blk_rw: ext2dev out of range");
-    blockno += FSSIZE;
-  } else if(b->dev == FAT32DEV){
-    blockno += FAT32START;
-  } else {
-    panic("kfs_blk_rw: invalid dev");
-  }
-
-  acquire(&kblk_bridge.lock);
-  if(!kblk_bridge.ready){
-    release(&kblk_bridge.lock);
-    panic("kfs_blk_rw: virtio_diskd not bound");
-  }
-  struct ipc_endpoint *ep = kblk_bridge.ep;
-  uint64 ep_gen = kblk_bridge.ep_gen;
-  uint64 badge = kblk_bridge.badge;
-  release(&kblk_bridge.lock);
-
-  struct ipc_request_msg req;
-  struct ipc_reply_msg resp;
-  memset(&req, 0, sizeof(req));
-  memset(&resp, 0, sizeof(resp));
-  req.tag = write ? BLK_OP_WRITE : BLK_OP_READ;
-  req.data[0] = blockno;
-  req.data[1] = 1;
-
-  uint16 gflags = write ? IPC_GRANT_R : IPC_GRANT_W;
-  int rc = ipc_kcall_grant(ep, ep_gen, badge, &req, &resp, b->data, BSIZE, gflags);
-  if(rc != EIPC_OK || resp.status != BSIZE)
-    panic("kfs_blk_rw: block ipc failed");
 }
 
 static int
@@ -341,9 +253,6 @@ sys_kfs_cmd(void)
   argaddr(2, &a2);
   argaddr(3, &a3);
   argaddr(4, &a4);
-
-  if(op == KFS_BIND_BLK)
-    return (uint64)do_kfs_bind_blk((int)a1);
 
   if(op == KFS_BIND_FS)
     return (uint64)do_kfs_bind_fs((int)a1, (int)a2);
