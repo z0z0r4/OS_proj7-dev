@@ -123,6 +123,7 @@ extern uint64 sys_proc_hook_unregister(void);
 extern uint64 sys_kfs_cmd(void);
 extern uint64 sys_pmem_alloc(void);
 extern uint64 sys_pmem_free(void);
+extern uint64 sys_exec_bind(void);
 
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
@@ -170,6 +171,7 @@ static uint64 (*syscalls[])(void) = {
 [SYS_kfs_cmd]              sys_kfs_cmd,
 [SYS_pmem_alloc]           sys_pmem_alloc,
 [SYS_pmem_free]            sys_pmem_free,
+[SYS_exec_bind]            sys_exec_bind,
 };
 
 void

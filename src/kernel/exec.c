@@ -7,6 +7,76 @@
 #include "defs.h"
 #include "elf.h"
 #include "initramfs.h"
+#include "abi/exec_abi.h"
+
+extern struct proc *initproc;
+
+static struct {
+  struct spinlock lock;
+  struct ipc_endpoint *ep;
+  uint64 ep_gen;
+  uint64 badge;
+  int owner_pid;
+} exec_loader;
+
+void
+execinit(void)
+{
+  initlock(&exec_loader.lock, "exec_loader");
+  exec_loader.ep = 0;
+  exec_loader.ep_gen = 0;
+  exec_loader.badge = 0;
+  exec_loader.owner_pid = 0;
+}
+
+int
+exec_bind(int cap)
+{
+  struct proc *p = myproc();
+  if(cap < 0)
+    return -1;
+  if(!(p->flags & PFLAG_SERVICE) && p != initproc)
+    return -1;
+
+  struct ipc_endpoint *ep = 0;
+  uint64 ep_gen = 0;
+  uint64 badge = 0;
+  if(ipc_cap_resolve(p, cap, CAP_W, &ep, &ep_gen, &badge) != EIPC_OK)
+    return -1;
+  if(ipc_ep_retain_send(ep, ep_gen) != EIPC_OK)
+    return -1;
+
+  struct ipc_endpoint *old_ep = 0;
+  acquire(&exec_loader.lock);
+  old_ep = exec_loader.ep;
+  exec_loader.ep = ep;
+  exec_loader.ep_gen = ep_gen;
+  exec_loader.badge = badge;
+  exec_loader.owner_pid = p->pid;
+  release(&exec_loader.lock);
+
+  if(old_ep != 0)
+    ipc_ep_release_send(old_ep);
+  return 0;
+}
+
+void
+exec_unbind_pid(int pid)
+{
+  struct ipc_endpoint *old_ep = 0;
+  acquire(&exec_loader.lock);
+  if(exec_loader.ep != 0 && exec_loader.owner_pid == pid){
+    old_ep = exec_loader.ep;
+    exec_loader.ep = 0;
+    exec_loader.ep_gen = 0;
+    exec_loader.badge = 0;
+    exec_loader.owner_pid = 0;
+  }
+  release(&exec_loader.lock);
+
+  if(old_ep != 0)
+    ipc_ep_release_send(old_ep);
+}
 
 struct elf_source {
   int (*read_at)(void *ctx, uchar *dst, uint64 off, uint64 n);

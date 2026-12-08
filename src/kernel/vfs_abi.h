@@ -13,6 +13,13 @@
 #define VFS_OP_FSTAT          6
 #define VFS_OP_PIPE           7
 #define VFS_OP_PING           8
+#define VFS_OP_CHDIR          9
+#define VFS_OP_MKDIR          10
+#define VFS_OP_MKNOD          11
+#define VFS_OP_UNLINK         12
+#define VFS_OP_LINK           13
+#define VFS_OP_MOUNT          14
+#define VFS_OP_UMOUNT         15
 
 // Async notification bit sent by consoled -> vfsd when console input arrives
 #define VFS_NOTIFY_CONSOLE_RX (1ULL << 0)

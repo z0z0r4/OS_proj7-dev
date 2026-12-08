@@ -70,3 +70,4 @@ entry("proc_hook_unregister");
 entry("kfs_cmd");
 entry("pmem_alloc");
 entry("pmem_free");
+entry("exec_bind");

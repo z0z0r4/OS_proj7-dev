@@ -609,8 +609,9 @@ kexit(int status)
   if(p == initproc)
     panic("init exiting");
 
-  // Reclaim any leaked proc_hook if the hook owner exits without unregistering.
+  // Reclaim any leaked proc_hook or exec loader binding if owner exits.
   do_proc_hook_unregister(p->pid);
+  exec_unbind_pid(p->pid);
 
   // Notify user-space vfsd to close all open FDs before waking waiting parent.
   proc_notify_exit(p->pid);

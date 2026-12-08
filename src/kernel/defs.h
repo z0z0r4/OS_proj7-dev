@@ -46,6 +46,9 @@ void            early_uart_putc(int);
 void            early_uart_puts(const char*);
 
 // exec.c
+void            execinit(void);
+int             exec_bind(int);
+void            exec_unbind_pid(int);
 int             kexec(char*, char**);
 
 // kfs_tmp.c

@@ -42,3 +42,4 @@
 #define SYS_kfs_cmd              48
 #define SYS_pmem_alloc           49
 #define SYS_pmem_free            50
+#define SYS_exec_bind            51

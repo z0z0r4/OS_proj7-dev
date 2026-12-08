@@ -21,6 +21,7 @@ main()
     kvminithart();   // turn on paging
     procinit();      // process table
     ipcinit();       // microkernel IPC endpoints
+    execinit();      // user-space ELF stream loader binding
     irqinit();       // user-space IRQ routing table
     trapinit();      // trap vectors
     trapinithart();  // install kernel trap vector

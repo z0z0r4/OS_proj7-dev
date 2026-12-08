@@ -148,3 +148,11 @@ sys_proc_hook_unregister(void)
 {
   return (uint64)proc_hook_unregister();
 }
+
+uint64
+sys_exec_bind(void)
+{
+  int cap;
+  argint(0, &cap);
+  return (uint64)exec_bind(cap);
+}
