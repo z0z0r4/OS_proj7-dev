@@ -79,7 +79,6 @@ int irq_grant(int pid, int irq);
 int proc_hook_register(int cap);
 int proc_hook_unregister(void);
 int exec_bind(int cap);
-int kfs_cmd(int op, uint64 a1, uint64 a2, uint64 a3, uint64 a4);
 
 // ulib.c
 int stat(const char*, struct stat*);

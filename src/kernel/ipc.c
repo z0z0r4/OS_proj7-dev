@@ -560,15 +560,6 @@ ipc_kcall_grant(struct ipc_endpoint *ep, uint64 ep_gen, uint64 badge,
 }
 
 int
-ipc_kcall_ugrant(struct ipc_endpoint *ep, uint64 ep_gen, uint64 badge,
-                 const struct ipc_request_msg *req, struct ipc_reply_msg *resp,
-                 uint64 uva, uint32 ulen, uint16 uflags)
-{
-  return ipc_kcall_grant_common(ep, ep_gen, badge, req, resp,
-                                uva, ulen, uflags, 0);
-}
-
-int
 ipc_kcall(struct ipc_endpoint *ep, uint64 ep_gen, uint64 badge,
           const struct ipc_request_msg *req, struct ipc_reply_msg *resp)
 {

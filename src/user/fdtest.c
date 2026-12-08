@@ -16,7 +16,7 @@
 #include "kernel/ipc.h"
 #include "kernel/proc_hook_abi.h"
 #include "kernel/vfs_abi.h"
-#include "kernel/kfs_tmp.h"
+#include "abi/exec_abi.h"
 #include "user/user.h"
 
 static void
@@ -371,6 +371,20 @@ test_unlinkopen_crash_and_badptr(void)
 
   if(pipe((int *)0) != -1)
     fail("pipe into read-only text VA 0 must fail");
+  if(chdir((const char *)0xffffffffffff0000ULL) != -1)
+    fail("chdir bad ptr must fail");
+  if(mkdir((const char *)0xffffffffffff0000ULL) != -1)
+    fail("mkdir bad ptr must fail");
+  if(mknod((const char *)0xffffffffffff0000ULL, 1, 0) != -1)
+    fail("mknod bad ptr must fail");
+  if(unlink((const char *)0xffffffffffff0000ULL) != -1)
+    fail("unlink bad ptr must fail");
+  if(link("README", (const char *)0xffffffffffff0000ULL) != -1)
+    fail("link bad ptr must fail");
+  if(mount("ext2", (const char *)0xffffffffffff0000ULL, 2) != -1)
+    fail("mount bad ptr must fail");
+  if(umount((const char *)0xffffffffffff0000ULL) != -1)
+    fail("umount bad ptr must fail");
 
   printf("OK\n");
 }
@@ -386,13 +400,17 @@ test_privilege_isolation(void)
     fail("ordinary process allowed proc_hook_register()");
   if(proc_hook_unregister() != -1)
     fail("ordinary process allowed proc_hook_unregister()");
-  if(kfs_cmd(KFS_BIND, 0, 0, 0, 0) != -1)
-    fail("ordinary process allowed kfs_cmd(KFS_BIND)");
-  if(kfs_cmd(KFS_IPUT, 0, 0, 0, 0) != -1)
-    fail("ordinary process allowed kfs_cmd()");
+  if(exec_bind(CAP_VFSD) != -1)
+    fail("ordinary process allowed exec_bind()");
 
   struct ipc_request_msg req;
   struct ipc_reply_msg resp;
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = EXEC_OP_OPEN;
+  req.data[0] = 1;
+  if(ipc_call(CAP_VFSD, &req, &resp) != EIPC_OK || resp.status != -1)
+    fail("spoofed EXEC_OP_OPEN was not rejected");
   memset(&req, 0, sizeof(req));
   memset(&resp, 0, sizeof(resp));
   req.tag = PROC_HOOK_EXIT;

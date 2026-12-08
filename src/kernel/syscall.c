@@ -85,17 +85,10 @@ extern uint64 sys_exit(void);
 extern uint64 sys_wait(void);
 extern uint64 sys_kill(void);
 extern uint64 sys_exec(void);
-extern uint64 sys_chdir(void);
 extern uint64 sys_getpid(void);
 extern uint64 sys_sbrk(void);
 extern uint64 sys_pause(void);
 extern uint64 sys_uptime(void);
-extern uint64 sys_mknod(void);
-extern uint64 sys_unlink(void);
-extern uint64 sys_link(void);
-extern uint64 sys_mkdir(void);
-extern uint64 sys_mount(void);
-extern uint64 sys_umount(void);
 extern uint64 sys_ipc_ep_create(void);
 extern uint64 sys_ipc_cap_mint(void);
 extern uint64 sys_ipc_close(void);
@@ -120,7 +113,6 @@ extern uint64 sys_fork_svc(void);
 extern uint64 sys_irq_grant(void);
 extern uint64 sys_proc_hook_register(void);
 extern uint64 sys_proc_hook_unregister(void);
-extern uint64 sys_kfs_cmd(void);
 extern uint64 sys_pmem_alloc(void);
 extern uint64 sys_pmem_free(void);
 extern uint64 sys_exec_bind(void);
@@ -133,17 +125,10 @@ static uint64 (*syscalls[])(void) = {
 [SYS_wait]               sys_wait,
 [SYS_kill]               sys_kill,
 [SYS_exec]               sys_exec,
-[SYS_chdir]              sys_chdir,
 [SYS_getpid]             sys_getpid,
 [SYS_sbrk]               sys_sbrk,
 [SYS_pause]              sys_pause,
 [SYS_uptime]             sys_uptime,
-[SYS_mknod]              sys_mknod,
-[SYS_unlink]             sys_unlink,
-[SYS_link]               sys_link,
-[SYS_mkdir]              sys_mkdir,
-[SYS_mount]              sys_mount,
-[SYS_umount]             sys_umount,
 [SYS_ipc_ep_create]      sys_ipc_ep_create,
 [SYS_ipc_cap_mint]       sys_ipc_cap_mint,
 [SYS_ipc_close]          sys_ipc_close,
@@ -168,7 +153,6 @@ static uint64 (*syscalls[])(void) = {
 [SYS_irq_grant]          sys_irq_grant,
 [SYS_proc_hook_register]   sys_proc_hook_register,
 [SYS_proc_hook_unregister] sys_proc_hook_unregister,
-[SYS_kfs_cmd]              sys_kfs_cmd,
 [SYS_pmem_alloc]           sys_pmem_alloc,
 [SYS_pmem_free]            sys_pmem_free,
 [SYS_exec_bind]            sys_exec_bind,

@@ -1,11 +1,6 @@
 struct context;
-struct vnode;
-struct mount;
 struct proc;
 struct spinlock;
-struct sleeplock;
-struct stat;
-struct superblock;
 struct ipc_endpoint;
 struct ipc_request_msg;
 struct ipc_reply_msg;
@@ -51,46 +46,6 @@ int             exec_bind(int);
 void            exec_unbind_pid(int);
 int             kexec(char*, char**);
 
-// kfs_tmp.c
-void            kfs_tmp_init(void);
-
-// vnode.c
-void            vinit(void);
-struct vnode*   vget(struct mount*, uint);
-struct vnode*   vdup(struct vnode*);
-void            vlock(struct vnode*);
-void            vunlock(struct vnode*);
-void            vunhash(struct vnode*);
-void            vput(struct vnode*);
-void            vunlockput(struct vnode*);
-int             vfs_mount_busy(struct mount*);
-
-// vfs.c
-void            vfsinit(void);
-int             vfs_mount_root(void);
-struct vnode*   vfs_root(void);
-int             namecmp(const char*, const char*);
-struct vnode*   vfs_namei(char*);
-struct vnode*   vfs_nameiparent(char*, char*);
-int             vfs_mount(char*, char*, int);
-int             vfs_umount(char*);
-struct mount*   vfs_mountpoint(struct vnode*);
-struct vnode*   vfs_mounted_root(struct vnode*);
-struct vnode*   vfs_lookup(struct vnode*, char*);
-struct vnode*   vfs_create_path(char*, short, short, short, int);
-int             vfs_unlink_path(char*);
-int             vfs_link_path(char*, char*);
-int             vfs_read(struct vnode*, int, uint64, uint, uint);
-int             vfs_readdir(struct vnode*, int, uint64, uint*, uint);
-int             vfs_write(struct vnode*, int, uint64, uint, uint);
-void            vfs_stat(struct vnode*, struct stat*);
-void            vfs_trunc(struct vnode*);
-
-// fs_ipc.c
-void            fs_ipc_init(void);
-int             fs_ipc_bind(int, struct ipc_endpoint *, uint64, uint64);
-struct fs_ops*  fs_ipc_get_fs_ops(void);
-
 // kalloc.c
 void*           kalloc(void);
 void            kfree(void *);
@@ -110,7 +65,6 @@ int             kfork(void);
 int             kfork_svc(void);
 int             proc_hook_register(int);
 int             proc_hook_unregister(void);
-struct vnode*   proc_dup_cwd(int);
 int             growproc(int);
 void            proc_mapstacks(pagetable_t);
 pagetable_t     proc_pagetable(struct proc *);
@@ -144,12 +98,6 @@ void            initlock(struct spinlock*, char*);
 void            release(struct spinlock*);
 void            push_off(void);
 void            pop_off(void);
-
-// sleeplock.c
-void            acquiresleep(struct sleeplock*);
-void            releasesleep(struct sleeplock*);
-int             holdingsleep(struct sleeplock*);
-void            initsleeplock(struct sleeplock*, char*);
 
 // string.c
 int             memcmp(const void*, const void*, uint);
@@ -224,7 +172,6 @@ int             ipc_ep_retain_send(struct ipc_endpoint *, uint64);
 void            ipc_ep_release_send(struct ipc_endpoint *);
 int             ipc_kcall(struct ipc_endpoint *, uint64, uint64, const struct ipc_request_msg *, struct ipc_reply_msg *);
 int             ipc_kcall_grant(struct ipc_endpoint *, uint64, uint64, const struct ipc_request_msg *, struct ipc_reply_msg *, void *, uint32, uint16);
-int             ipc_kcall_ugrant(struct ipc_endpoint *, uint64, uint64, const struct ipc_request_msg *, struct ipc_reply_msg *, uint64, uint32, uint16);
 
 // irq.c
 void            irqinit(void);

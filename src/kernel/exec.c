@@ -110,14 +110,44 @@ mem_elf_read(void *ctx, uchar *dst, uint64 off, uint64 n)
   return 0;
 }
 
+struct ipc_elf_ctx {
+  struct ipc_endpoint *ep;
+  uint64 ep_gen;
+  uint64 badge;
+  int    slot;
+  uint64 gen;
+};
+
 static int
-vfs_elf_read(void *ctx, uchar *dst, uint64 off, uint64 n)
+ipc_elf_read(void *ctx, uchar *dst, uint64 off, uint64 n)
 {
-  struct vnode *vp = (struct vnode *)ctx;
+  struct ipc_elf_ctx *ec = (struct ipc_elf_ctx *)ctx;
   if(off > 0xffffffffULL || n > 0xffffffffULL || off + n < off)
     return -1;
-  if(vfs_read(vp, 0, (uint64)dst, (uint)off, (uint)n) != (int)n)
-    return -1;
+
+  uint64 done = 0;
+  while(done < n){
+    uint64 chunk = n - done;
+    if(chunk > PGSIZE)
+      chunk = PGSIZE;
+
+    struct ipc_request_msg req;
+    struct ipc_reply_msg rep;
+    memset(&req, 0, sizeof(req));
+    memset(&rep, 0, sizeof(rep));
+    req.tag = EXEC_OP_READ;
+    req.data[0] = (uint64)ec->slot;
+    req.data[1] = ec->gen;
+    req.data[2] = off + done;
+    req.data[3] = chunk;
+
+    if(ipc_kcall_grant(ec->ep, ec->ep_gen, ec->badge, &req, &rep,
+                       dst + done, (uint32)chunk, IPC_GRANT_W) != EIPC_OK ||
+       rep.status != (int)chunk)
+      return -1;
+
+    done += chunk;
+  }
   return 0;
 }
 
@@ -184,36 +214,59 @@ load_elf_image(struct proc *p, struct elf_source *src,
 }
 
 static int
-exec_load_from_vfs(struct proc *p, char *path,
+exec_load_from_ipc(struct proc *p, char *path,
                    pagetable_t *pt_out, uint64 *sz_out, uint64 *entry_out)
 {
-  struct vnode *vp;
-  struct elf_source src;
-  int rc;
+  struct ipc_endpoint *ep = 0;
+  uint64 ep_gen = 0;
+  uint64 badge = 0;
 
-  vp = vfs_namei(path);
-  if(vp == 0 && path[0] != '/'){
-    // Bare command names (no '/') fall back to the root directory,
-    // so programs installed in "/" work from any working directory.
-    int i, slash = 0;
-    char rootpath[MAXPATH];
-
-    for(i = 0; path[i]; i++)
-      if(path[i] == '/')
-        slash = 1;
-    if(!slash && strlen(path) + 2 <= sizeof(rootpath)){
-      rootpath[0] = '/';
-      safestrcpy(rootpath + 1, path, sizeof(rootpath) - 1);
-      vp = vfs_namei(rootpath);
-    }
+  acquire(&exec_loader.lock);
+  if(exec_loader.ep != 0 && exec_loader.owner_pid != p->pid &&
+     ipc_ep_retain_send(exec_loader.ep, exec_loader.ep_gen) == EIPC_OK){
+    ep = exec_loader.ep;
+    ep_gen = exec_loader.ep_gen;
+    badge = exec_loader.badge;
   }
-  if(vp == 0)
+  release(&exec_loader.lock);
+  if(ep == 0)
     return -1;
 
-  src.read_at = vfs_elf_read;
-  src.ctx = vp;
-  rc = load_elf_image(p, &src, pt_out, sz_out, entry_out);
-  vput(vp);
+  uint32 plen = (uint32)strlen(path) + 1;
+  struct ipc_request_msg req;
+  struct ipc_reply_msg rep;
+  memset(&req, 0, sizeof(req));
+  memset(&rep, 0, sizeof(rep));
+  req.tag = EXEC_OP_OPEN;
+  req.data[0] = (uint64)p->pid;
+
+  if(ipc_kcall_grant(ep, ep_gen, badge, &req, &rep,
+                     path, plen, IPC_GRANT_R) != EIPC_OK ||
+     rep.status < 0){
+    ipc_ep_release_send(ep);
+    return -1;
+  }
+
+  struct ipc_elf_ctx ctx;
+  ctx.ep = ep;
+  ctx.ep_gen = ep_gen;
+  ctx.badge = badge;
+  ctx.slot = rep.status;
+  ctx.gen = rep.data[0];
+
+  struct elf_source src;
+  src.read_at = ipc_elf_read;
+  src.ctx = &ctx;
+  int rc = load_elf_image(p, &src, pt_out, sz_out, entry_out);
+
+  memset(&req, 0, sizeof(req));
+  memset(&rep, 0, sizeof(rep));
+  req.tag = EXEC_OP_CLOSE;
+  req.data[0] = (uint64)ctx.slot;
+  req.data[1] = ctx.gen;
+  ipc_kcall(ep, ep_gen, badge, &req, &rep);
+
+  ipc_ep_release_send(ep);
   return rc;
 }
 
@@ -247,7 +300,7 @@ kexec(char *path, char **argv)
     if (exec_load_from_initramfs(p, initramfs_path, &pagetable, &sz, &entry) < 0)
       return -1;
   } else {
-    if(exec_load_from_vfs(p, path, &pagetable, &sz, &entry) < 0)
+    if(exec_load_from_ipc(p, path, &pagetable, &sz, &entry) < 0)
       return -1;
   }
 

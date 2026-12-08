@@ -13,13 +13,7 @@ COMMON_OBJS = \
   $K/main.o \
   $K/syscall.o \
   $K/sysproc.o \
-  $K/fs_ipc.o \
-  $K/vnode.o \
-  $K/vfs.o \
-  $K/sleeplock.o \
-  $K/kfs_tmp.o \
   $K/exec.o \
-  $K/sysfile.o \
   $K/ipc.o \
   $K/irq.o \
   $K/devmap.o \

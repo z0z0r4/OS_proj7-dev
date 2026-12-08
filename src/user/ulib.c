@@ -171,6 +171,105 @@ pipe(int *p)
   return resp.status;
 }
 
+static int
+vfs_path1_call(uint64 tag, const char *path, uint64 d0, uint64 d1)
+{
+  struct ipc_request_msg req;
+  struct ipc_reply_msg resp;
+  struct ipc_grant grant;
+
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = tag;
+  req.data[0] = d0;
+  req.data[1] = d1;
+
+  grant.va = (uint64)path;
+  grant.len = MAXPATH;
+  grant.flags = IPC_GRANT_R;
+
+  if(ipc_call_grant(CAP_VFSD, &req, &resp, &grant, 1) != EIPC_OK)
+    return -1;
+  return resp.status;
+}
+
+int
+chdir(const char *path)
+{
+  return vfs_path1_call(VFS_OP_CHDIR, path, 0, 0);
+}
+
+int
+mkdir(const char *path)
+{
+  return vfs_path1_call(VFS_OP_MKDIR, path, 0, 0);
+}
+
+int
+mknod(const char *path, short major, short minor)
+{
+  return vfs_path1_call(VFS_OP_MKNOD, path, (uint64)(int)major, (uint64)(int)minor);
+}
+
+int
+unlink(const char *path)
+{
+  return vfs_path1_call(VFS_OP_UNLINK, path, 0, 0);
+}
+
+int
+umount(const char *path)
+{
+  return vfs_path1_call(VFS_OP_UMOUNT, path, 0, 0);
+}
+
+int
+link(const char *old, const char *new)
+{
+  struct ipc_request_msg req;
+  struct ipc_reply_msg resp;
+  struct ipc_grant grants[2];
+
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = VFS_OP_LINK;
+
+  grants[0].va = (uint64)old;
+  grants[0].len = MAXPATH;
+  grants[0].flags = IPC_GRANT_R;
+  grants[1].va = (uint64)new;
+  grants[1].len = MAXPATH;
+  grants[1].flags = IPC_GRANT_R;
+
+  if(ipc_call_grant(CAP_VFSD, &req, &resp, grants, 2) != EIPC_OK)
+    return -1;
+  return resp.status;
+}
+
+int
+mount(const char *fstype, const char *path, int dev)
+{
+  struct ipc_request_msg req;
+  struct ipc_reply_msg resp;
+  struct ipc_grant grants[2];
+
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = VFS_OP_MOUNT;
+  req.data[0] = (uint64)dev;
+
+  grants[0].va = (uint64)fstype;
+  grants[0].len = 16;
+  grants[0].flags = IPC_GRANT_R;
+  grants[1].va = (uint64)path;
+  grants[1].len = MAXPATH;
+  grants[1].flags = IPC_GRANT_R;
+
+  if(ipc_call_grant(CAP_VFSD, &req, &resp, grants, 2) != EIPC_OK)
+    return -1;
+  return resp.status;
+}
+
 //
 // wrapper so that it's OK if main() does not call exit().
 //
