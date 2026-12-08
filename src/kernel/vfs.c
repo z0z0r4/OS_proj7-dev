@@ -1,4 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause
+//
+// Filesystem-agnostic Virtual File System layer:
+//   - Mount table & mount lifecycle (mount / umount / cross-mount traversal)
+//   - Pathname resolution (namex / vfs_namei / vfs_nameiparent)
+//   - Uniform vnode operation dispatch (zero FS-type branches or WAL coupling)
+
 #include "types.h"
 #include "riscv.h"
 #include "defs.h"
@@ -7,7 +13,7 @@
 #include "fs.h"
 #include "spinlock.h"
 #include "sleeplock.h"
-#include "file.h"
+#include "proc.h"
 #include "vfs.h"
 
 static struct {
@@ -15,66 +21,6 @@ static struct {
   struct sleeplock oplock;
   struct mount mount[NMOUNT];
 } mtable;
-
-// The default backend is the original xv6 filesystem.
-static struct inode*
-xv6_lookup(struct inode *dp, char *name)
-{
-  return dirlookup(dp, name, 0);
-}
-
-static int
-xv6_link(struct inode *ip, struct inode *dp, char *name)
-{
-  ilock(ip);
-  if(ip->type == T_DIR || ip->nlink < 1){
-    iunlock(ip);
-    return -1;
-  }
-
-  ip->nlink++;
-  iupdate(ip);
-  iunlock(ip);
-
-  ilock(dp);
-  if(dp->dev != ip->dev || dp->type != T_DIR || dp->nlink < 1 ||
-     dirlink(dp, name, ip->inum) < 0){
-    iunlock(dp);
-    ilock(ip);
-    ip->nlink--;
-    iupdate(ip);
-    iunlock(ip);
-    return -1;
-  }
-  iunlock(dp);
-
-  return 0;
-}
-
-static struct inode_ops xv6_inode_ops = {
-  .read = readi,
-  .write = writei,
-  .stat = stati,
-  .trunc = itrunc,
-  .lookup = xv6_lookup,
-  .create = 0,
-  .link = xv6_link,
-};
-
-static int
-xv6_mount(struct mount *mnt)
-{
-  if(mnt == 0)
-    return -1;
-  mnt->root = 0;
-  mnt->fs_private = 0;
-  return 0;
-}
-
-static struct fs_ops xv6_fs_ops = {
-  .mount = xv6_mount,
-  .unmount = 0,
-};
 
 static enum fs_type
 vfs_parse_fstype(char *fstype)
@@ -88,12 +34,12 @@ vfs_parse_fstype(char *fstype)
   return FS_NONE;
 }
 
-static struct fs_ops*
+static struct fs_ops *
 vfs_fsops(enum fs_type fstype)
 {
   switch(fstype){
   case FS_XV6:
-    return &xv6_fs_ops;
+    return xv6fs_get_fs_ops();
   case FS_EXT2:
     return ext2_get_fs_ops();
   case FS_FAT32:
@@ -106,32 +52,149 @@ vfs_fsops(enum fs_type fstype)
 void
 vfsinit(void)
 {
-  struct mount *root;
-
   initlock(&mtable.lock, "mtable");
   initsleeplock(&mtable.oplock, "mountop");
+  memset(mtable.mount, 0, sizeof(mtable.mount));
+}
 
-  root = &mtable.mount[0];
+// Mount the root xv6fs volume once the user-space block driver is bound.
+int
+vfs_mount_root(void)
+{
+  struct mount *root = &mtable.mount[0];
+  struct fs_ops *ops = xv6fs_get_fs_ops();
+
+  acquiresleep(&mtable.oplock);
+  acquire(&mtable.lock);
+  if(root->state != MOUNT_FREE){
+    release(&mtable.lock);
+    releasesleep(&mtable.oplock);
+    return -1;
+  }
+  memset(root, 0, sizeof(*root));
   root->state = MOUNTING;
   root->fstype = FS_XV6;
   root->dev = ROOTDEV;
-  root->mountpoint = 0;
-  root->root = 0;
-  root->fsops = &xv6_fs_ops;
-  root->fs_private = 0;
+  root->fsops = ops;
+  release(&mtable.lock);
 
-  if(root->fsops->mount(root) < 0)
-    panic("vfsinit: xv6 mount");
+  if(ops == 0 || ops->mount == 0 || ops->mount(root) < 0 || root->root == 0){
+    acquire(&mtable.lock);
+    memset(root, 0, sizeof(*root));
+    release(&mtable.lock);
+    releasesleep(&mtable.oplock);
+    return -1;
+  }
 
+  acquire(&mtable.lock);
   root->state = MOUNTED;
+  release(&mtable.lock);
+  releasesleep(&mtable.oplock);
+  return 0;
 }
 
-void
-vfs_init_inode(struct inode *ip)
+// Return a referenced vnode for the root filesystem's "/" directory.
+struct vnode *
+vfs_root(void)
 {
-  ip->fstype = FS_XV6;
-  ip->mnt = &mtable.mount[0];
-  ip->ops = &xv6_inode_ops;
+  struct vnode *root = 0;
+
+  acquire(&mtable.lock);
+  if(mtable.mount[0].state == MOUNTED && mtable.mount[0].root != 0){
+    root = mtable.mount[0].root;
+    mtable.mount[0].readers++;
+  }
+  release(&mtable.lock);
+
+  if(root != 0){
+    root = vdup(root);
+    acquire(&mtable.lock);
+    mtable.mount[0].readers--;
+    release(&mtable.lock);
+  }
+  return root;
+}
+
+int
+namecmp(const char *s, const char *t)
+{
+  return strncmp(s, t, DIRSIZ);
+}
+
+// Copy the next path element from path into name.
+static char *
+skipelem(char *path, char *name)
+{
+  char *s;
+  int len;
+
+  while(*path == '/')
+    path++;
+  if(*path == 0)
+    return 0;
+  s = path;
+  while(*path != '/' && *path != 0)
+    path++;
+  len = path - s;
+  if(len >= DIRSIZ)
+    memmove(name, s, DIRSIZ);
+  else {
+    memmove(name, s, len);
+    name[len] = 0;
+  }
+  while(*path == '/')
+    path++;
+  return path;
+}
+
+static struct vnode *
+namex(char *path, int nameiparent, char *name)
+{
+  struct vnode *vp, *next, *root;
+
+  if(*path == '/')
+    vp = vfs_root();
+  else
+    vp = vdup(myproc()->cwd);
+  if(vp == 0)
+    return 0;
+
+  while((path = skipelem(path, name)) != 0){
+    if(vp->type != T_DIR){
+      vput(vp);
+      return 0;
+    }
+    if(nameiparent && *path == '\0')
+      return vp;
+    if((next = vfs_lookup(vp, name)) == 0){
+      vput(vp);
+      return 0;
+    }
+    vput(vp);
+    if((root = vfs_mounted_root(next)) != 0){
+      vput(next);
+      next = root;
+    }
+    vp = next;
+  }
+  if(nameiparent){
+    vput(vp);
+    return 0;
+  }
+  return vp;
+}
+
+struct vnode *
+vfs_namei(char *path)
+{
+  char name[DIRSIZ];
+  return namex(path, 0, name);
+}
+
+struct vnode *
+vfs_nameiparent(char *path, char *name)
+{
+  return namex(path, 1, name);
 }
 
 static int
@@ -145,8 +208,9 @@ vfs_mount(char *fstype, char *path, int dev)
 {
   enum fs_type type;
   struct fs_ops *ops;
-  struct inode *mp, *parent;
+  struct vnode *mp, *parent;
   struct mount *mnt;
+  struct stat st;
   char name[DIRSIZ];
   int free, i;
 
@@ -158,53 +222,40 @@ vfs_mount(char *fstype, char *path, int dev)
   if(type == FS_NONE || ops == 0)
     return -1;
 
-  // The xv6 root filesystem is mounted at boot and cannot be
-  // mounted again.
+  // The xv6 root filesystem is mounted at boot and cannot be mounted again.
   if(type == FS_XV6)
     return -1;
 
   if(path[0] == '/' && path[1] == '\0')
     return -1;
 
-  // Serialize the complete path-resolution and publication sequence.
-  // mtable.lock remains a short-held spinlock and never covers disk I/O.
+  // Serialize mount/umount/unlink-mountpoint at the outermost lock level.
   acquiresleep(&mtable.oplock);
-  begin_op();
 
-  if((parent = nameiparent(path, name)) == 0){
-    end_op();
+  if((parent = vfs_nameiparent(path, name)) == 0){
     releasesleep(&mtable.oplock);
     return -1;
   }
 
-  // nameiparent() cannot provide the real parent for these aliases.
   if(namecmp(name, ".") == 0 || namecmp(name, "..") == 0){
-    iput(parent);
-    end_op();
+    vput(parent);
     releasesleep(&mtable.oplock);
     return -1;
   }
 
-  // Resolve the final component in the parent we just found. Besides
-  // avoiding a second path walk, this keeps parent and mp in one view.
-  ilock(parent);
   mp = vfs_lookup(parent, name);
-  iunlock(parent);
   if(mp == 0){
-    iput(parent);
-    end_op();
+    vput(parent);
     releasesleep(&mtable.oplock);
     return -1;
   }
 
-  // Keep mp locked until MOUNTING is visible. Unlink takes the same
-  // ip->lock then mtable.lock order and will observe either outcome.
-  ilock(mp);
+  memset(&st, 0, sizeof(st));
+  vfs_stat(mp, &st);
   if((mp->dev == ROOTDEV && mp->inum == ROOTINO) ||
-     mp->type != T_DIR || mp->nlink < 1){
-    iunlockput(mp);
-    iput(parent);
-    end_op();
+     mp->type != T_DIR || st.nlink < 1){
+    vput(mp);
+    vput(parent);
     releasesleep(&mtable.oplock);
     return -1;
   }
@@ -233,9 +284,8 @@ vfs_mount(char *fstype, char *path, int dev)
 
   if(free < 0){
     release(&mtable.lock);
-    iunlockput(mp);
-    iput(parent);
-    end_op();
+    vput(mp);
+    vput(parent);
     releasesleep(&mtable.oplock);
     return -1;
   }
@@ -248,18 +298,17 @@ vfs_mount(char *fstype, char *path, int dev)
   mnt->parent = parent;
   mnt->root = 0;
   mnt->fsops = ops;
+  mnt->vops = 0;
   mnt->fs_private = 0;
   mnt->state = MOUNTING;
   release(&mtable.lock);
-  iunlock(mp);
 
-  if(ops->mount(mnt) < 0){
+  if(ops->mount(mnt) < 0 || mnt->root == 0){
     acquire(&mtable.lock);
     memset(mnt, 0, sizeof(*mnt));
     release(&mtable.lock);
-    iput(mp);
-    iput(parent);
-    end_op();
+    vput(mp);
+    vput(parent);
     releasesleep(&mtable.oplock);
     return -1;
   }
@@ -268,7 +317,6 @@ vfs_mount(char *fstype, char *path, int dev)
   mnt->state = MOUNTED;
   release(&mtable.lock);
 
-  end_op();
   releasesleep(&mtable.oplock);
   return 0;
 }
@@ -291,8 +339,8 @@ vfs_has_child_mount(struct mount *mnt)
 int
 vfs_umount(char *path)
 {
-  struct inode *mp = 0, *parent = 0;
-  struct inode *root, *mountpoint, *mntparent;
+  struct vnode *mp = 0, *parent = 0;
+  struct vnode *root, *mountpoint, *mntparent;
   struct fs_ops *ops;
   struct mount *mnt = 0;
   char name[DIRSIZ];
@@ -302,20 +350,16 @@ vfs_umount(char *path)
     return -1;
 
   acquiresleep(&mtable.oplock);
-  begin_op();
 
-  if((parent = nameiparent(path, name)) == 0)
+  if((parent = vfs_nameiparent(path, name)) == 0)
     goto bad;
   if(namecmp(name, ".") == 0 || namecmp(name, "..") == 0)
     goto bad;
 
-  ilock(parent);
   mp = vfs_lookup(parent, name);
-  iunlock(parent);
   if(mp == 0)
     goto bad;
 
-  ilock(mp);
   acquire(&mtable.lock);
   for(i = 1; i < NMOUNT; i++){
     if(mtable.mount[i].state == MOUNTED &&
@@ -329,19 +373,15 @@ vfs_umount(char *path)
   if(mnt == 0 || mnt->readers != 0 || mnt->root == 0 || mnt->fsops == 0 ||
      mnt->fsops->unmount == 0 || vfs_has_child_mount(mnt)){
     release(&mtable.lock);
-    iunlock(mp);
     goto bad;
   }
   mnt->state = MOUNT_UNMOUNTING;
   release(&mtable.lock);
 
-  // Once UNMOUNTING is visible, no new path can enter this mount.
-  // Existing open files, cwd references and path walks make it busy.
   if(vfs_mount_busy(mnt)){
     acquire(&mtable.lock);
     mnt->state = MOUNTED;
     release(&mtable.lock);
-    iunlock(mp);
     goto bad;
   }
 
@@ -354,43 +394,37 @@ vfs_umount(char *path)
   mnt->parent = 0;
   release(&mtable.lock);
 
-  iput(root);
+  vput(root);
   ops->unmount(mnt);
 
   acquire(&mtable.lock);
   memset(mnt, 0, sizeof(*mnt));
   release(&mtable.lock);
-  iunlock(mp);
 
-  // Drop the path walk's references and the mount table's references.
-  iput(mp);
-  iput(mountpoint);
-  iput(parent);
-  iput(mntparent);
-  end_op();
+  vput(mp);
+  vput(mountpoint);
+  vput(parent);
+  vput(mntparent);
   releasesleep(&mtable.oplock);
   return 0;
 
 bad:
   if(mp != 0)
-    iput(mp);
+    vput(mp);
   if(parent != 0)
-    iput(parent);
-  end_op();
+    vput(parent);
   releasesleep(&mtable.oplock);
   return -1;
 }
 
-// A MOUNTING entry is already busy: unlink must not invalidate its
-// mount point while the backend is initialized. Mount calls are
-// serialized separately by mtable.oplock.
-struct mount*
-vfs_mountpoint(struct inode *ip)
+// Check whether vp is currently used as a mountpoint (including MOUNTING).
+struct mount *
+vfs_mountpoint(struct vnode *vp)
 {
   struct mount *mnt;
   int i;
 
-  if(ip == 0)
+  if(vp == 0)
     return 0;
 
   acquire(&mtable.lock);
@@ -398,8 +432,8 @@ vfs_mountpoint(struct inode *ip)
     mnt = &mtable.mount[i];
     if(mnt->state != MOUNT_FREE &&
        mnt->mountpoint != 0 &&
-       mnt->mountpoint->dev == ip->dev &&
-       mnt->mountpoint->inum == ip->inum){
+       mnt->mountpoint->dev == vp->dev &&
+       mnt->mountpoint->inum == vp->inum){
       release(&mtable.lock);
       return mnt;
     }
@@ -409,16 +443,15 @@ vfs_mountpoint(struct inode *ip)
   return 0;
 }
 
-// Return a referenced mounted root. MOUNTING entries remain hidden until
-// their backend initialization has completed and the mount is published.
-struct inode*
-vfs_mounted_root(struct inode *ip)
+// Return a referenced mounted root if vp is a published mountpoint.
+struct vnode *
+vfs_mounted_root(struct vnode *vp)
 {
-  struct inode *root = 0;
-  struct mount *mnt;
+  struct vnode *root = 0;
+  struct mount *mnt = 0;
   int i;
 
-  if(ip == 0)
+  if(vp == 0)
     return 0;
 
   acquire(&mtable.lock);
@@ -426,8 +459,8 @@ vfs_mounted_root(struct inode *ip)
     mnt = &mtable.mount[i];
     if(mnt->state == MOUNTED &&
        mnt->mountpoint != 0 &&
-       mnt->mountpoint->dev == ip->dev &&
-       mnt->mountpoint->inum == ip->inum){
+       mnt->mountpoint->dev == vp->dev &&
+       mnt->mountpoint->inum == vp->inum){
       root = mnt->root;
       mnt->readers++;
       break;
@@ -436,7 +469,7 @@ vfs_mounted_root(struct inode *ip)
   release(&mtable.lock);
 
   if(root != 0){
-    root = idup(root);
+    root = vdup(root);
     acquire(&mtable.lock);
     mnt->readers--;
     release(&mtable.lock);
@@ -444,11 +477,11 @@ vfs_mounted_root(struct inode *ip)
   return root;
 }
 
-struct inode*
-vfs_lookup(struct inode *dp, char *name)
+struct vnode *
+vfs_lookup(struct vnode *dp, char *name)
 {
   struct mount *mnt;
-  struct inode *parent;
+  struct vnode *parent;
   int i;
 
   if(dp == 0 || dp->ops == 0 || dp->ops->lookup == 0)
@@ -463,7 +496,7 @@ vfs_lookup(struct inode *dp, char *name)
         parent = mnt->parent;
         mnt->readers++;
         release(&mtable.lock);
-        parent = idup(parent);
+        parent = vdup(parent);
         acquire(&mtable.lock);
         mnt->readers--;
         release(&mtable.lock);
@@ -476,74 +509,132 @@ vfs_lookup(struct inode *dp, char *name)
   return dp->ops->lookup(dp, name);
 }
 
-struct inode*
-vfs_create(struct inode *dp, char *name, short type, short major, short minor)
+struct vnode *
+vfs_create_path(char *path, short type, short major, short minor,
+                int open_existing)
 {
-  if(dp == 0 || dp->ops == 0 || dp->ops->create == 0)
+  struct vnode *dp, *vp;
+  char name[DIRSIZ];
+
+  if((dp = vfs_nameiparent(path, name)) == 0)
     return 0;
-  return dp->ops->create(dp, name, type, major, minor);
+  if(namecmp(name, ".") == 0 || namecmp(name, "..") == 0){
+    vput(dp);
+    return 0;
+  }
+  if(dp->type != T_DIR || dp->ops == 0 || dp->ops->create == 0){
+    vput(dp);
+    return 0;
+  }
+  vp = dp->ops->create(dp, name, type, major, minor, open_existing);
+  vput(dp);
+  return vp;
 }
 
 int
-vfs_unlink(struct inode *dp, char *name)
+vfs_unlink_path(char *path)
 {
-  if(dp == 0 || dp->ops == 0 || dp->ops->unlink == 0)
+  struct vnode *dp, *target;
+  char name[DIRSIZ];
+  int r;
+
+  if((dp = vfs_nameiparent(path, name)) == 0)
     return -1;
-  return dp->ops->unlink(dp, name);
+  if(namecmp(name, ".") == 0 || namecmp(name, "..") == 0){
+    vput(dp);
+    return -1;
+  }
+  if(dp->type != T_DIR || dp->ops == 0 || dp->ops->unlink == 0){
+    vput(dp);
+    return -1;
+  }
+
+  // Enforce mountpoint unlink rejection strictly in VFS (zero backend-to-VFS
+  // reverse callbacks). Holding mtable.oplock across target lookup and backend
+  // unlink closes any race with concurrent vfs_mount() on the same directory.
+  acquiresleep(&mtable.oplock);
+  target = vfs_lookup(dp, name);
+  if(target == 0){
+    releasesleep(&mtable.oplock);
+    vput(dp);
+    return -1;
+  }
+  if(vfs_mountpoint(target) != 0){
+    vput(target);
+    releasesleep(&mtable.oplock);
+    vput(dp);
+    return -1;
+  }
+  vput(target);
+
+  r = dp->ops->unlink(dp, name);
+  releasesleep(&mtable.oplock);
+  vput(dp);
+  return r;
 }
 
 int
-vfs_link(struct inode *ip, struct inode *dp, char *name)
+vfs_link_path(char *oldpath, char *newpath)
 {
-  if(ip == 0 || dp == 0 || ip->ops == 0 || ip->ops->link == 0)
+  struct vnode *ip, *dp;
+  char name[DIRSIZ];
+  int r = -1;
+
+  if((ip = vfs_namei(oldpath)) == 0)
     return -1;
-  if(ip->fstype != dp->fstype || ip->dev != dp->dev)
+  if((dp = vfs_nameiparent(newpath, name)) == 0){
+    vput(ip);
     return -1;
-  return ip->ops->link(ip, dp, name);
+  }
+  if(ip->mnt == dp->mnt && ip->ops != 0 && ip->ops->link != 0)
+    r = ip->ops->link(ip, dp, name);
+  vput(dp);
+  vput(ip);
+  return r;
 }
 
 int
-vfs_readi(struct inode *ip, int user_dst, uint64 dst, uint off, uint n)
+vfs_read(struct vnode *vp, int user_dst, uint64 dst, uint off, uint n)
 {
-  if(ip == 0 || ip->ops == 0 || ip->ops->read == 0)
+  if(vp == 0 || vp->ops == 0 || vp->ops->read == 0)
     return -1;
-  return ip->ops->read(ip, user_dst, dst, off, n);
+  return vp->ops->read(vp, user_dst, dst, off, n);
 }
 
 int
-vfs_readdir(struct inode *ip, int user_dst, uint64 dst, uint *off, uint n)
+vfs_readdir(struct vnode *vp, int user_dst, uint64 dst, uint *off, uint n)
 {
   int r;
 
-  if(ip == 0 || ip->ops == 0)
+  if(vp == 0 || vp->ops == 0)
     return -1;
-  if(ip->ops->readdir)
-    return ip->ops->readdir(ip, user_dst, dst, off, n);
-  if((r = vfs_readi(ip, user_dst, dst, *off, n)) > 0)
+  if(vp->ops->readdir)
+    return vp->ops->readdir(vp, user_dst, dst, off, n);
+  if((r = vfs_read(vp, user_dst, dst, *off, n)) > 0)
     *off += r;
   return r;
 }
 
 int
-vfs_writei(struct inode *ip, int user_src, uint64 src, uint off, uint n)
+vfs_write(struct vnode *vp, int user_src, uint64 src, uint off, uint n)
 {
-  if(ip == 0 || ip->ops == 0 || ip->ops->write == 0)
+  if(vp == 0 || vp->ops == 0 || vp->ops->write == 0)
     return -1;
-  return ip->ops->write(ip, user_src, src, off, n);
+  return vp->ops->write(vp, user_src, src, off, n);
 }
 
 void
-vfs_stati(struct inode *ip, struct stat *st)
+vfs_stat(struct vnode *vp, struct stat *st)
 {
-  if(ip == 0 || ip->ops == 0 || ip->ops->stat == 0)
+  if(vp == 0 || vp->ops == 0 || vp->ops->stat == 0)
     return;
-  ip->ops->stat(ip, st);
+  vp->ops->stat(vp, st);
 }
 
 void
-vfs_itrunc(struct inode *ip)
+vfs_trunc(struct vnode *vp)
 {
-  if(ip == 0 || ip->ops == 0 || ip->ops->trunc == 0)
+  if(vp == 0 || vp->ops == 0 || vp->ops->trunc == 0)
     return;
-  ip->ops->trunc(ip);
+  vp->ops->trunc(vp);
 }

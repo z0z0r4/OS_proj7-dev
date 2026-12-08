@@ -1,4 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause
+//
+// ext2 filesystem backend.
+// Owns its private ext2_inode pool (mode, nlink, size, nblocks, 12 direct +
+// single indirect + double indirect block pointers) with zero VFS reverse
+// callbacks.
+
 #include "types.h"
 #include "riscv.h"
 #include "defs.h"
@@ -8,7 +14,6 @@
 #include "sleeplock.h"
 #include "fs.h"
 #include "buf.h"
-#include "file.h"
 #include "vfs.h"
 
 #define EXT2_SUPER_OFFSET 1024
@@ -100,16 +105,61 @@ struct ext2_fs {
   struct ext2_super sb;
   struct ext2_group_desc gd;
   // Serializes allocator and free paths (bitmap + in-memory free
-  // counters) across CPUs.  Only ever taken after inode locks and
+  // counters) across CPUs. Only ever taken after vnode locks and
   // before buffer locks.
   struct sleeplock lock;
 };
 
-static struct ext2_fs ext2fs;
+// ext2-private in-memory inode state attached via vp->fs_private.
+struct ext2_inode {
+  int used;
+  ushort mode;
+  short nlink;
+  uint size;
+  uint nblocks;              // allocated fs-block count for O(1) i_blocks
+  uint addrs[NDIRECT + 2];   // 12 direct + single indirect + double indirect
+};
 
-static struct inode_ops ext2_inode_ops;
+static struct ext2_fs ext2fs;
+static struct {
+  struct spinlock lock;
+  struct ext2_inode inodes[NINODE];
+} ext2_itable;
+
+static struct vnode_ops ext2_vnode_ops;
 static struct fs_ops ext2_fs_ops;
-static void ext2_itrunc(struct inode *ip);
+
+static inline struct ext2_inode *
+ext2_priv(struct vnode *vp)
+{
+  return (struct ext2_inode *)vp->fs_private;
+}
+
+static struct ext2_inode *
+ext2_inode_alloc(void)
+{
+  acquire(&ext2_itable.lock);
+  for(int i = 0; i < NINODE; i++){
+    if(!ext2_itable.inodes[i].used){
+      memset(&ext2_itable.inodes[i], 0, sizeof(ext2_itable.inodes[i]));
+      ext2_itable.inodes[i].used = 1;
+      release(&ext2_itable.lock);
+      return &ext2_itable.inodes[i];
+    }
+  }
+  release(&ext2_itable.lock);
+  return 0;
+}
+
+static void
+ext2_inode_free(struct ext2_inode *ei)
+{
+  if(ei == 0)
+    return;
+  acquire(&ext2_itable.lock);
+  memset(ei, 0, sizeof(*ei));
+  release(&ext2_itable.lock);
+}
 
 static int
 ext2_dirent_valid(const struct ext2_dirent *de, uint pos, uint block_size)
@@ -128,7 +178,7 @@ ext2_read_u32(struct ext2_fs *fs, uint bno, uint idx)
   uint val;
 
   bp = bread(fs->dev, bno);
-  val = ((uint*)bp->data)[idx];
+  val = ((uint *)bp->data)[idx];
   brelse(bp);
   return val;
 }
@@ -139,7 +189,7 @@ ext2_write_u32(struct ext2_fs *fs, uint bno, uint idx, uint val)
   struct buf *bp;
 
   bp = bread(fs->dev, bno);
-  ((uint*)bp->data)[idx] = val;
+  ((uint *)bp->data)[idx] = val;
   bwrite(bp);
   brelse(bp);
 }
@@ -192,7 +242,7 @@ ext2_read_dinode(struct ext2_fs *fs, uint inum, struct ext2_dinode *di)
 
   index = inum - 1;
   off = ext2_block_offset(fs, fs->gd.bg_inode_table) + index * fs->inode_size;
-  return block_read_bytes(fs->dev, off, (uchar*)di, sizeof(*di)) ==
+  return block_read_bytes(fs->dev, off, (uchar *)di, sizeof(*di)) ==
          sizeof(*di) ? 0 : -1;
 }
 
@@ -206,7 +256,7 @@ ext2_write_dinode(struct ext2_fs *fs, uint inum, struct ext2_dinode *di)
 
   index = inum - 1;
   off = ext2_block_offset(fs, fs->gd.bg_inode_table) + index * fs->inode_size;
-  return block_write_bytes(fs->dev, off, (uchar*)di, sizeof(*di)) ==
+  return block_write_bytes(fs->dev, off, (uchar *)di, sizeof(*di)) ==
          sizeof(*di) ? 0 : -1;
 }
 
@@ -234,92 +284,99 @@ ext2_type_to_mode(short type)
 }
 
 static void
-ext2_fill_inode(struct inode *ip, struct mount *mnt, struct ext2_dinode *di)
+ext2_fill_vnode(struct vnode *vp, struct ext2_inode *ei,
+                struct mount *mnt, struct ext2_dinode *di)
 {
-  struct ext2_fs *fs = (struct ext2_fs*)mnt->fs_private;
+  struct ext2_fs *fs = (struct ext2_fs *)mnt->fs_private;
   int i;
 
-  ip->fstype = FS_EXT2;
-  ip->mnt = mnt;
-  ip->ops = &ext2_inode_ops;
-  ip->type = ext2_mode_to_type(di->i_mode);
-  ip->major = 0;
-  ip->minor = 0;
-  ip->nlink = di->i_links_count;
-  ip->size = di->i_size;
-  ip->nblocks = di->i_blocks / (fs->block_size / 512);
+  vp->type = ext2_mode_to_type(di->i_mode);
+  vp->major = 0;
+  vp->minor = 0;
+  ei->mode = di->i_mode;
+  ei->nlink = di->i_links_count;
+  ei->size = di->i_size;
+  ei->nblocks = di->i_blocks / (fs->block_size / 512);
   for(i = 0; i < NDIRECT; i++)
-    ip->addrs[i] = di->i_block[i];
-  ip->addrs[NDIRECT] = di->i_block[12];
-  ip->addrs[NDIRECT+1] = di->i_block[13];
-  __atomic_store_n(&ip->valid, 1, __ATOMIC_RELEASE);
+    ei->addrs[i] = di->i_block[i];
+  ei->addrs[NDIRECT] = di->i_block[12];
+  ei->addrs[NDIRECT + 1] = di->i_block[13];
+  vp->fs_private = ei;
+  __atomic_store_n(&vp->valid, 1, __ATOMIC_RELEASE);
 }
 
-static struct inode*
-ext2_iget(struct mount *mnt, uint inum)
+static struct vnode *
+ext2_vget(struct mount *mnt, uint inum)
 {
-  struct ext2_fs *fs = (struct ext2_fs*)mnt->fs_private;
+  struct ext2_fs *fs = (struct ext2_fs *)mnt->fs_private;
   struct ext2_dinode di;
-  struct inode *ip;
+  struct ext2_inode *ei;
+  struct vnode *vp;
 
-  ip = iget(mnt->dev, inum);
-  // This reference prevents iput() from clearing valid. The acquire
-  // fast path also avoids nesting inode locks during pathname lookup.
-  if(__atomic_load_n(&ip->valid, __ATOMIC_ACQUIRE))
-    return ip;
+  vp = vget(mnt, inum);
+  if(vp == 0)
+    return 0;
 
-  acquiresleep(&ip->lock);
-  if(ip->valid){
-    releasesleep(&ip->lock);
-    return ip;
+  if(__atomic_load_n(&vp->valid, __ATOMIC_ACQUIRE))
+    return vp;
+
+  vlock(vp);
+  if(vp->valid){
+    vunlock(vp);
+    return vp;
   }
 
-  // Only a cache miss touches the disk; refilling a live inode
-  // would clobber in-memory state that is newer than the dinode.
+  ei = ext2_inode_alloc();
+  if(ei == 0)
+    goto bad;
+
   if(ext2_read_dinode(fs, inum, &di) < 0)
-    goto bad;
+    goto bad_free;
   if(di.i_mode == 0)
-    goto bad;
+    goto bad_free;
   if(!ext2_supported_mode(di.i_mode))
-    goto bad;
+    goto bad_free;
   // Triple-indirect files are out of scope and refused.
   if(di.i_block[14])
-    goto bad;
+    goto bad_free;
 
-  ext2_fill_inode(ip, mnt, &di);
-  releasesleep(&ip->lock);
-  return ip;
+  ext2_fill_vnode(vp, ei, mnt, &di);
+  vunlock(vp);
+  return vp;
 
+bad_free:
+  ext2_inode_free(ei);
 bad:
-  releasesleep(&ip->lock);
-  iput(ip);
+  vunlock(vp);
+  vput(vp);
   return 0;
 }
 
 static int
-ext2_sync_inode(struct inode *ip)
+ext2_sync_inode_locked(struct vnode *vp)
 {
-  struct ext2_fs *fs = (struct ext2_fs*)ip->mnt->fs_private;
+  struct ext2_fs *fs = (struct ext2_fs *)vp->mnt->fs_private;
+  struct ext2_inode *ei = ext2_priv(vp);
   struct ext2_dinode di;
   ushort perm;
   int i;
 
-  if(ext2_read_dinode(fs, ip->inum, &di) < 0)
+  if(ext2_read_dinode(fs, vp->inum, &di) < 0)
     return -1;
 
-  perm = di.i_mode & 0x0FFF;
+  perm = ei->mode & 0x0FFF;
   if(perm == 0)
-    perm = (ip->type == T_DIR) ? 0755 : 0644;
-  di.i_mode = ((ip->type == T_DIR) ? EXT2_S_IFDIR : EXT2_S_IFREG) | perm;
-  di.i_size = ip->size;
-  di.i_links_count = ip->nlink;
+    perm = (vp->type == T_DIR) ? 0755 : 0644;
+  di.i_mode = ((vp->type == T_DIR) ? EXT2_S_IFDIR : EXT2_S_IFREG) | perm;
+  di.i_size = ei->size;
+  di.i_links_count = ei->nlink;
   for(i = 0; i < NDIRECT; i++)
-    di.i_block[i] = ip->addrs[i];
-  di.i_block[12] = ip->addrs[NDIRECT];
-  di.i_block[13] = ip->addrs[NDIRECT+1];
-  di.i_blocks = ip->nblocks * (fs->block_size / 512);
+    di.i_block[i] = ei->addrs[i];
+  di.i_block[12] = ei->addrs[NDIRECT];
+  di.i_block[13] = ei->addrs[NDIRECT + 1];
+  di.i_blocks = ei->nblocks * (fs->block_size / 512);
 
-  if(ext2_write_dinode(fs, ip->inum, &di) < 0)
+  if(ext2_write_dinode(fs, vp->inum, &di) < 0)
     return -1;
   return 0;
 }
@@ -327,7 +384,7 @@ ext2_sync_inode(struct inode *ip)
 static int
 ext2_write_super(struct ext2_fs *fs)
 {
-  return block_write_bytes(fs->dev, EXT2_SUPER_OFFSET, (uchar*)&fs->sb,
+  return block_write_bytes(fs->dev, EXT2_SUPER_OFFSET, (uchar *)&fs->sb,
                            sizeof(fs->sb)) == sizeof(fs->sb) ? 0 : -1;
 }
 
@@ -337,7 +394,7 @@ ext2_write_group(struct ext2_fs *fs)
   uint gd_block = fs->sb.s_first_data_block + 1;
 
   return block_write_bytes(fs->dev, ext2_block_offset(fs, gd_block),
-                           (uchar*)&fs->gd, sizeof(fs->gd)) ==
+                           (uchar *)&fs->gd, sizeof(fs->gd)) ==
          sizeof(fs->gd) ? 0 : -1;
 }
 
@@ -368,10 +425,8 @@ ext2_alloc_block(struct ext2_fs *fs)
 
   acquiresleep(&fs->lock);
   bp = bread(fs->dev, fs->gd.bg_block_bitmap);
-  bitmap = (uchar*)bp->data;
+  bitmap = (uchar *)bp->data;
 
-  // Never allocate beyond the last block that exists in the image
-  // or beyond the single-block bitmap capacity.
   start = fs->sb.s_first_data_block;
   nblocks = ext2_min(fs->sb.s_blocks_per_group,
                      fs->sb.s_blocks_count - start);
@@ -417,7 +472,7 @@ ext2_free_block(struct ext2_fs *fs, uint blockno)
     return;
   acquiresleep(&fs->lock);
   bp = bread(fs->dev, fs->gd.bg_block_bitmap);
-  bitmap = (uchar*)bp->data;
+  bitmap = (uchar *)bp->data;
   if(ext2_test_bit(bitmap, bit)){
     ext2_clear_bit(bitmap, bit);
     bwrite(bp);
@@ -442,14 +497,12 @@ ext2_alloc_inode(struct ext2_fs *fs)
 
   acquiresleep(&fs->lock);
   bp = bread(fs->dev, fs->gd.bg_inode_bitmap);
-  bitmap = (uchar*)bp->data;
+  bitmap = (uchar *)bp->data;
 
   first = fs->sb.s_first_ino;
   if(first == 0)
     first = 11;
 
-  // Never allocate beyond the last inode that exists in the image
-  // or beyond the single-block bitmap capacity.
   ninodes = ext2_min(fs->sb.s_inodes_per_group, fs->sb.s_inodes_count);
   ninodes = ext2_min(ninodes, fs->block_size * 8);
   for(i = first - 1; i < ninodes; i++){
@@ -490,7 +543,7 @@ ext2_free_inode(struct ext2_fs *fs, uint inum)
     return;
   acquiresleep(&fs->lock);
   bp = bread(fs->dev, fs->gd.bg_inode_bitmap);
-  bitmap = (uchar*)bp->data;
+  bitmap = (uchar *)bp->data;
   if(ext2_test_bit(bitmap, bit)){
     ext2_clear_bit(bitmap, bit);
     bwrite(bp);
@@ -509,12 +562,11 @@ ext2_free_inode(struct ext2_fs *fs, uint inum)
   releasesleep(&fs->lock);
 }
 
-// Double-indirect branch of ext2_bmap: outer table in
-// addrs[NDIRECT+1], up to (block_size/4) inner single-indirect tables.
 static uint
-ext2_bmap_double(struct inode *ip, uint bn, int alloc)
+ext2_bmap_double_locked(struct vnode *vp, uint bn, int alloc)
 {
-  struct ext2_fs *fs = (struct ext2_fs*)ip->mnt->fs_private;
+  struct ext2_fs *fs = (struct ext2_fs *)vp->mnt->fs_private;
+  struct ext2_inode *ei = ext2_priv(vp);
   uint nind, outer_idx, inner_idx, inner, blockno;
   int new_outer = 0, new_inner = 0;
 
@@ -524,32 +576,32 @@ ext2_bmap_double(struct inode *ip, uint bn, int alloc)
   outer_idx = bn / nind;
   inner_idx = bn % nind;
 
-  if(ip->addrs[NDIRECT+1] == 0){
+  if(ei->addrs[NDIRECT + 1] == 0){
     if(!alloc)
       return 0;
-    ip->addrs[NDIRECT+1] = ext2_alloc_block(fs);
-    if(ip->addrs[NDIRECT+1] == 0)
+    ei->addrs[NDIRECT + 1] = ext2_alloc_block(fs);
+    if(ei->addrs[NDIRECT + 1] == 0)
       return 0;
-    ip->nblocks++;
+    ei->nblocks++;
     new_outer = 1;
   }
 
-  inner = ext2_read_u32(fs, ip->addrs[NDIRECT+1], outer_idx);
+  inner = ext2_read_u32(fs, ei->addrs[NDIRECT + 1], outer_idx);
   if(inner == 0){
     if(!alloc)
       return 0;
     inner = ext2_alloc_block(fs);
     if(inner == 0){
       if(new_outer){
-        ext2_free_block(fs, ip->addrs[NDIRECT+1]);
-        ip->addrs[NDIRECT+1] = 0;
-        ip->nblocks--;
+        ext2_free_block(fs, ei->addrs[NDIRECT + 1]);
+        ei->addrs[NDIRECT + 1] = 0;
+        ei->nblocks--;
       }
       return 0;
     }
-    ip->nblocks++;
+    ei->nblocks++;
     new_inner = 1;
-    ext2_write_u32(fs, ip->addrs[NDIRECT+1], outer_idx, inner);
+    ext2_write_u32(fs, ei->addrs[NDIRECT + 1], outer_idx, inner);
   }
 
   blockno = ext2_read_u32(fs, inner, inner_idx);
@@ -557,76 +609,78 @@ ext2_bmap_double(struct inode *ip, uint bn, int alloc)
     blockno = ext2_alloc_block(fs);
     if(blockno == 0){
       if(new_inner){
-        ext2_write_u32(fs, ip->addrs[NDIRECT+1], outer_idx, 0);
+        ext2_write_u32(fs, ei->addrs[NDIRECT + 1], outer_idx, 0);
         ext2_free_block(fs, inner);
-        ip->nblocks--;
+        ei->nblocks--;
       }
       if(new_outer){
-        ext2_free_block(fs, ip->addrs[NDIRECT+1]);
-        ip->addrs[NDIRECT+1] = 0;
-        ip->nblocks--;
+        ext2_free_block(fs, ei->addrs[NDIRECT + 1]);
+        ei->addrs[NDIRECT + 1] = 0;
+        ei->nblocks--;
       }
       return 0;
     }
-    ip->nblocks++;
+    ei->nblocks++;
     ext2_write_u32(fs, inner, inner_idx, blockno);
   }
   return blockno;
 }
 
 static uint
-ext2_bmap(struct inode *ip, uint bn, int alloc)
+ext2_bmap_locked(struct vnode *vp, uint bn, int alloc)
 {
-  struct ext2_fs *fs = (struct ext2_fs*)ip->mnt->fs_private;
+  struct ext2_fs *fs = (struct ext2_fs *)vp->mnt->fs_private;
+  struct ext2_inode *ei = ext2_priv(vp);
   uint blockno;
   int new_ind = 0;
 
   if(bn < NDIRECT){
-    if(ip->addrs[bn] == 0 && alloc){
-      ip->addrs[bn] = ext2_alloc_block(fs);
-      if(ip->addrs[bn])
-        ip->nblocks++;
+    if(ei->addrs[bn] == 0 && alloc){
+      ei->addrs[bn] = ext2_alloc_block(fs);
+      if(ei->addrs[bn])
+        ei->nblocks++;
     }
-    return ip->addrs[bn];
+    return ei->addrs[bn];
   }
 
   bn -= NDIRECT;
   if(bn >= fs->block_size / sizeof(uint))
-    return ext2_bmap_double(ip, bn - fs->block_size / sizeof(uint), alloc);
+    return ext2_bmap_double_locked(vp, bn - fs->block_size / sizeof(uint), alloc);
 
-  if(ip->addrs[NDIRECT] == 0){
+  if(ei->addrs[NDIRECT] == 0){
     if(!alloc)
       return 0;
-    ip->addrs[NDIRECT] = ext2_alloc_block(fs);
-    if(ip->addrs[NDIRECT] == 0)
+    ei->addrs[NDIRECT] = ext2_alloc_block(fs);
+    if(ei->addrs[NDIRECT] == 0)
       return 0;
-    ip->nblocks++;
+    ei->nblocks++;
     new_ind = 1;
   }
 
-  blockno = ext2_read_u32(fs, ip->addrs[NDIRECT], bn);
+  blockno = ext2_read_u32(fs, ei->addrs[NDIRECT], bn);
   if(blockno == 0 && alloc){
     blockno = ext2_alloc_block(fs);
     if(blockno == 0){
       if(new_ind){
-        ext2_free_block(fs, ip->addrs[NDIRECT]);
-        ip->addrs[NDIRECT] = 0;
-        ip->nblocks--;
+        ext2_free_block(fs, ei->addrs[NDIRECT]);
+        ei->addrs[NDIRECT] = 0;
+        ei->nblocks--;
       }
       return 0;
     }
-    ip->nblocks++;
-    ext2_write_u32(fs, ip->addrs[NDIRECT], bn, blockno);
+    ei->nblocks++;
+    ext2_write_u32(fs, ei->addrs[NDIRECT], bn, blockno);
   }
 
   return blockno;
 }
 
 static int
-ext2_find_dirent(struct inode *dp, char *name, struct ext2_dirent *out,
-                 uint *entry_off)
+ext2_find_dirent_locked(struct vnode *dp, char *name, struct ext2_dirent *out,
+                        uint *entry_off)
 {
-  struct ext2_fs *fs = (struct ext2_fs*)dp->mnt->fs_private;
+  struct ext2_fs *fs = (struct ext2_fs *)dp->mnt->fs_private;
+  struct ext2_inode *dei = ext2_priv(dp);
   uchar buf[BSIZE];
   struct ext2_dirent *de;
   uint off, bno, pos;
@@ -637,19 +691,15 @@ ext2_find_dirent(struct inode *dp, char *name, struct ext2_dirent *out,
   if(dp->type != T_DIR)
     return -1;
 
-  // Path components are truncated to DIRSIZ characters by the namei
-  // layer, so a query of exactly DIRSIZ chars may match a longer
-  // on-disk name.  Remember the first alias candidate; an exact
-  // short-name match always wins.
-  for(off = 0; off < dp->size; off += fs->block_size){
-    bno = ext2_bmap(dp, off / fs->block_size, 0);
+  for(off = 0; off < dei->size; off += fs->block_size){
+    bno = ext2_bmap_locked(dp, off / fs->block_size, 0);
     if(bno == 0)
       continue;
     if(block_read_bytes(fs->dev, ext2_block_offset(fs, bno),
                         buf, fs->block_size) != fs->block_size)
       return -1;
     for(pos = 0; pos < fs->block_size; ){
-      de = (struct ext2_dirent*)(buf + pos);
+      de = (struct ext2_dirent *)(buf + pos);
       if(!ext2_dirent_valid(de, pos, fs->block_size))
         break;
       if(de->inode != 0){
@@ -685,44 +735,35 @@ ext2_find_dirent(struct inode *dp, char *name, struct ext2_dirent *out,
   return -1;
 }
 
-static struct inode*
-ext2_lookup(struct inode *dp, char *name)
-{
-  struct ext2_dirent de;
-
-  if(ext2_find_dirent(dp, name, &de, 0) < 0)
-    return 0;
-  return ext2_iget(dp->mnt, de.inode);
-}
-
 static int
 ext2_remove_dirent(struct ext2_fs *fs, uint entry_off)
 {
   struct ext2_dirent de;
 
-  if(block_read_bytes(fs->dev, entry_off, (uchar*)&de, 8) < 0)
+  if(block_read_bytes(fs->dev, entry_off, (uchar *)&de, 8) < 0)
     return -1;
   de.inode = 0;
-  return block_write_bytes(fs->dev, entry_off, (uchar*)&de, 8) == 8 ? 0 : -1;
+  return block_write_bytes(fs->dev, entry_off, (uchar *)&de, 8) == 8 ? 0 : -1;
 }
 
 static int
-ext2_is_dir_empty(struct inode *ip)
+ext2_is_dir_empty_locked(struct vnode *vp)
 {
-  struct ext2_fs *fs = (struct ext2_fs*)ip->mnt->fs_private;
+  struct ext2_fs *fs = (struct ext2_fs *)vp->mnt->fs_private;
+  struct ext2_inode *ei = ext2_priv(vp);
   uchar buf[BSIZE];
   struct ext2_dirent *de;
   uint off, bno, pos;
 
-  for(off = 0; off < ip->size; off += fs->block_size){
-    bno = ext2_bmap(ip, off / fs->block_size, 0);
+  for(off = 0; off < ei->size; off += fs->block_size){
+    bno = ext2_bmap_locked(vp, off / fs->block_size, 0);
     if(bno == 0)
       continue;
     if(block_read_bytes(fs->dev, ext2_block_offset(fs, bno),
                         buf, fs->block_size) < 0)
       return 0;
     for(pos = 0; pos < fs->block_size; ){
-      de = (struct ext2_dirent*)(buf + pos);
+      de = (struct ext2_dirent *)(buf + pos);
       if(!ext2_dirent_valid(de, pos, fs->block_size))
         break;
       if(de->inode != 0 &&
@@ -737,9 +778,10 @@ ext2_is_dir_empty(struct inode *ip)
 }
 
 static int
-ext2_dir_add(struct inode *dp, char *name, uint inum, uchar file_type)
+ext2_dir_add_locked(struct vnode *dp, char *name, uint inum, uchar file_type)
 {
-  struct ext2_fs *fs = (struct ext2_fs*)dp->mnt->fs_private;
+  struct ext2_fs *fs = (struct ext2_fs *)dp->mnt->fs_private;
+  struct ext2_inode *dei = ext2_priv(dp);
   struct buf *bp;
   struct ext2_dirent *de, *newde;
   uint off, bno, pos, namelen, need, actual;
@@ -750,14 +792,14 @@ ext2_dir_add(struct inode *dp, char *name, uint inum, uchar file_type)
     return -1;
   need = ext2_align4(8 + namelen);
 
-  for(off = 0; off < dp->size; off += fs->block_size){
-    bno = ext2_bmap(dp, off / fs->block_size, 0);
+  for(off = 0; off < dei->size; off += fs->block_size){
+    bno = ext2_bmap_locked(dp, off / fs->block_size, 0);
     if(bno == 0)
       continue;
     bp = bread(fs->dev, bno);
     bad = 0;
     for(pos = 0; pos < fs->block_size; ){
-      de = (struct ext2_dirent*)(bp->data + pos);
+      de = (struct ext2_dirent *)(bp->data + pos);
       if(de->rec_len < 8 || pos + de->rec_len > fs->block_size){
         bad = 1;
         break;
@@ -777,7 +819,7 @@ ext2_dir_add(struct inode *dp, char *name, uint inum, uchar file_type)
         return 0;
       }
       if(de->rec_len >= actual + need){
-        newde = (struct ext2_dirent*)(bp->data + pos + actual);
+        newde = (struct ext2_dirent *)(bp->data + pos + actual);
         newde->inode = inum;
         newde->rec_len = de->rec_len - actual;
         newde->name_len = namelen;
@@ -795,12 +837,12 @@ ext2_dir_add(struct inode *dp, char *name, uint inum, uchar file_type)
       return -1;
   }
 
-  bno = ext2_bmap(dp, dp->size / fs->block_size, 1);
+  bno = ext2_bmap_locked(dp, dei->size / fs->block_size, 1);
   if(bno == 0)
     return -1;
   bp = bread(fs->dev, bno);
   memset(bp->data, 0, BSIZE);
-  de = (struct ext2_dirent*)bp->data;
+  de = (struct ext2_dirent *)bp->data;
   de->inode = inum;
   de->rec_len = fs->block_size;
   de->name_len = namelen;
@@ -808,8 +850,8 @@ ext2_dir_add(struct inode *dp, char *name, uint inum, uchar file_type)
   memmove(de->name, name, namelen);
   bwrite(bp);
   brelse(bp);
-  dp->size += fs->block_size;
-  if(ext2_sync_inode(dp) < 0)
+  dei->size += fs->block_size;
+  if(ext2_sync_inode_locked(dp) < 0)
     return -1;
   return 0;
 }
@@ -825,14 +867,14 @@ ext2_init_dir(struct ext2_fs *fs, uint inum, uint parent, uint bno)
   memset(bp->data, 0, BSIZE);
 
   dotlen = ext2_align4(8 + 1);
-  de = (struct ext2_dirent*)bp->data;
+  de = (struct ext2_dirent *)bp->data;
   de->inode = inum;
   de->rec_len = dotlen;
   de->name_len = 1;
   de->file_type = EXT2_FT_DIR;
   memmove(de->name, ".", 1);
 
-  de = (struct ext2_dirent*)(bp->data + dotlen);
+  de = (struct ext2_dirent *)(bp->data + dotlen);
   de->inode = parent;
   de->rec_len = fs->block_size - dotlen;
   de->name_len = 2;
@@ -842,312 +884,6 @@ ext2_init_dir(struct ext2_fs *fs, uint inum, uint parent, uint bno)
   bwrite(bp);
   brelse(bp);
   return 0;
-}
-
-static struct inode*
-ext2_create(struct inode *dp, char *name, short type, short major, short minor)
-{
-  struct ext2_fs *fs = (struct ext2_fs*)dp->mnt->fs_private;
-  struct ext2_dinode di;
-  uint inum, bno = 0;
-
-  (void)major;
-  (void)minor;
-
-  if(dp->type != T_DIR || dp->nlink < 1)
-    return 0;
-  if(type != T_FILE && type != T_DIR)
-    return 0;
-
-  inum = ext2_alloc_inode(fs);
-  if(inum == 0)
-    return 0;
-
-  memset(&di, 0, sizeof(di));
-  di.i_mode = ext2_type_to_mode(type);
-  di.i_links_count = type == T_DIR ? 2 : 1;
-
-  if(type == T_DIR){
-    bno = ext2_alloc_block(fs);
-    if(bno == 0){
-      ext2_free_inode(fs, inum);
-      return 0;
-    }
-    if(ext2_init_dir(fs, inum, dp->inum, bno) < 0){
-      ext2_free_block(fs, bno);
-      ext2_free_inode(fs, inum);
-      return 0;
-    }
-    di.i_size = fs->block_size;
-    di.i_blocks = fs->block_size / 512;
-    di.i_block[0] = bno;
-  }
-
-  if(ext2_write_dinode(fs, inum, &di) < 0){
-    if(type == T_DIR)
-      ext2_free_block(fs, bno);
-    ext2_free_inode(fs, inum);
-    return 0;
-  }
-
-  if(ext2_dir_add(dp, name, inum,
-                  type == T_DIR ? EXT2_FT_DIR : EXT2_FT_REG_FILE) < 0){
-    if(type == T_DIR)
-      ext2_free_block(fs, bno);
-    ext2_free_inode(fs, inum);
-    return 0;
-  }
-
-  if(type == T_DIR){
-    dp->nlink++;
-    if(ext2_sync_inode(dp) < 0){
-      dp->nlink--;
-      uint entry_off;
-      if(ext2_find_dirent(dp, name, 0, &entry_off) == 0)
-        ext2_remove_dirent(fs, entry_off);
-      ext2_free_block(fs, bno);
-      ext2_free_inode(fs, inum);
-      return 0;
-    }
-  }
-
-  struct inode *ip = ext2_iget(dp->mnt, inum);
-  if(ip == 0){
-    uint entry_off;
-    if(ext2_find_dirent(dp, name, 0, &entry_off) == 0)
-      ext2_remove_dirent(fs, entry_off);
-    if(type == T_DIR){
-      dp->nlink--;
-      ext2_sync_inode(dp);
-      ext2_free_block(fs, bno);
-    }
-    ext2_free_inode(fs, inum);
-    return 0;
-  }
-  return ip;
-}
-
-static int
-ext2_unlink(struct inode *dp, char *name)
-{
-  struct ext2_fs *fs = (struct ext2_fs*)dp->mnt->fs_private;
-  struct ext2_dirent de;
-  struct inode *ip;
-  uint entry_off;
-
-  if(ext2_find_dirent(dp, name, &de, &entry_off) < 0)
-    return -1;
-
-  ip = ext2_iget(dp->mnt, de.inode);
-  if(ip == 0)
-    return -1;
-
-  ilock(ip);
-  if(ip->type == T_DIR && !ext2_is_dir_empty(ip)){
-    iunlockput(ip);
-    return -1;
-  }
-
-  if(vfs_mountpoint(ip) != 0){
-    // Cannot unlink a directory that is used as a mount point.
-    iunlockput(ip);
-    return -1;
-  }
-
-  if(ext2_remove_dirent(fs, entry_off) < 0){
-    iunlockput(ip);
-    return -1;
-  }
-
-  if(ip->type == T_DIR){
-    dp->nlink--;
-    if(ext2_sync_inode(dp) < 0){
-      dp->nlink++;
-      iunlockput(ip);
-      return -1;
-    }
-    ip->nlink = 0;
-  } else if(ip->nlink > 0){
-    ip->nlink--;
-  }
-
-  // Only drop the link count here. Blocks and the inode itself are
-  // released by iput() once the last open reference goes away.
-  if(ext2_sync_inode(ip) < 0){
-    iunlockput(ip);
-    return -1;
-  }
-  iunlockput(ip);
-  return 0;
-}
-
-static int
-ext2_link(struct inode *ip, struct inode *dp, char *name)
-{
-  ilock(ip);
-  if(ip->type != T_FILE || ip->nlink < 1){
-    iunlock(ip);
-    return -1;
-  }
-  ip->nlink++;
-  if(ext2_sync_inode(ip) < 0){
-    ip->nlink--;
-    iunlock(ip);
-    return -1;
-  }
-  iunlock(ip);
-
-  ilock(dp);
-  if(dp->dev != ip->dev || dp->type != T_DIR || dp->nlink < 1 ||
-     ext2_find_dirent(dp, name, 0, 0) == 0 ||
-     ext2_dir_add(dp, name, ip->inum, EXT2_FT_REG_FILE) < 0){
-    iunlock(dp);
-    ilock(ip);
-    ip->nlink--;
-    ext2_sync_inode(ip);
-    iunlock(ip);
-    return -1;
-  }
-  iunlock(dp);
-
-  return 0;
-}
-
-static int
-ext2_readdir(struct inode *ip, int user_dst, uint64 dst, uint *off, uint n)
-{
-  struct ext2_fs *fs = (struct ext2_fs*)ip->mnt->fs_private;
-  struct dirent xde;
-  uchar buf[BSIZE];
-  struct ext2_dirent *de;
-  uint cur, tot = 0, blk, bno, pos;
-
-  if(n < sizeof(xde))
-    return 0;
-
-  cur = *off;
-  while(cur < ip->size && tot + sizeof(xde) <= n){
-    blk = cur / fs->block_size;
-    pos = cur % fs->block_size;
-    bno = ext2_bmap(ip, blk, 0);
-    if(bno == 0){
-      cur = (blk + 1) * fs->block_size;
-      *off = cur;
-      continue;
-    }
-    if(block_read_bytes(fs->dev, ext2_block_offset(fs, bno),
-                        buf, fs->block_size) < 0)
-      return tot ? (int)tot : -1;
-    while(pos < fs->block_size && tot + sizeof(xde) <= n){
-      de = (struct ext2_dirent*)(buf + pos);
-      if(!ext2_dirent_valid(de, pos, fs->block_size)){
-        cur = (blk + 1) * fs->block_size;
-        *off = cur;
-        break;
-      }
-      pos += de->rec_len;
-      cur = blk * fs->block_size + pos;
-      if(de->inode == 0){
-        *off = cur;
-        continue;
-      }
-      memset(&xde, 0, sizeof(xde));
-      xde.inum = (ushort)de->inode;
-      if(xde.inum == 0)
-        xde.inum = 1;
-      // Names longer than DIRSIZ are shown truncated; they can
-      // still be looked up through the alias rule in ext2_lookup.
-      memmove(xde.name, de->name, ext2_min(de->name_len, DIRSIZ));
-      if(either_copyout(user_dst, dst + tot, (char*)&xde, sizeof(xde)) < 0)
-        return tot ? (int)tot : -1;
-      tot += sizeof(xde);
-      *off = cur;
-    }
-  }
-  return tot;
-}
-
-static int
-ext2_readi(struct inode *ip, int user_dst, uint64 dst, uint off, uint n)
-{
-  struct ext2_fs *fs = (struct ext2_fs*)ip->mnt->fs_private;
-  uchar buf[BSIZE];
-  uint tot, m, bno;
-
-  if(ip->type == T_DIR){
-    uint cur = off;
-    return ext2_readdir(ip, user_dst, dst, &cur, n);
-  }
-
-  if(off > ip->size || off + n < off)
-    return 0;
-  if(off + n > ip->size)
-    n = ip->size - off;
-
-  for(tot = 0; tot < n; tot += m, off += m, dst += m){
-    bno = ext2_bmap(ip, off / fs->block_size, 0);
-    m = ext2_min(n - tot, fs->block_size - off % fs->block_size);
-    if(bno == 0){
-      memset(buf, 0, fs->block_size);
-    } else if(block_read_bytes(fs->dev, ext2_block_offset(fs, bno),
-                               buf, fs->block_size) < 0){
-      return -1;
-    }
-    if(either_copyout(user_dst, dst, buf + off % fs->block_size, m) < 0)
-      return -1;
-  }
-
-  return tot;
-}
-
-static int
-ext2_writei(struct inode *ip, int user_src, uint64 src, uint off, uint n)
-{
-  struct ext2_fs *fs = (struct ext2_fs*)ip->mnt->fs_private;
-  uchar buf[BSIZE];
-  struct buf *bp;
-  uint tot, m, bno;
-  int err = 0;
-
-  if(ip->type != T_FILE || off > ip->size || off + n < off)
-    return -1;
-
-  for(tot = 0; tot < n; tot += m, off += m, src += m){
-    m = ext2_min(n - tot, fs->block_size - off % fs->block_size);
-    // Copy from user space before allocating a disk block so an
-    // invalid user pointer never leaks blocks or performs wasted I/O.
-    if(either_copyin(buf, user_src, src, m) < 0){
-      err = 1;
-      break;
-    }
-    bno = ext2_bmap(ip, off / fs->block_size, 1);
-    if(bno == 0)
-      break;
-    bp = bread(fs->dev, bno);
-    memmove(bp->data + off % fs->block_size, buf, m);
-    bwrite(bp);
-    brelse(bp);
-  }
-
-  if(off > ip->size)
-    ip->size = off;
-  if(tot > 0 || !err){
-    if(ext2_sync_inode(ip) < 0)
-      return -1;
-  }
-  if(err)
-    return -1;
-  return tot;
-}
-
-static void
-ext2_stati(struct inode *ip, struct stat *st)
-{
-  st->dev = ip->dev;
-  st->ino = ip->inum;
-  st->type = ip->type;
-  st->nlink = ip->nlink;
-  st->size = ip->size;
 }
 
 static void
@@ -1162,7 +898,7 @@ ext2_free_indirect(struct ext2_fs *fs, uint ind_bno)
     bp = bread(fs->dev, ind_bno);
     cnt = 0;
     while(i < nind && cnt < NELEM(batch)){
-      uint b = ((uint*)bp->data)[i++];
+      uint b = ((uint *)bp->data)[i++];
       if(b)
         batch[cnt++] = b;
     }
@@ -1185,7 +921,7 @@ ext2_free_double_indirect(struct ext2_fs *fs, uint outer_bno)
     bp = bread(fs->dev, outer_bno);
     cnt = 0;
     while(i < nind && cnt < NELEM(batch)){
-      uint b = ((uint*)bp->data)[i++];
+      uint b = ((uint *)bp->data)[i++];
       if(b)
         batch[cnt++] = b;
     }
@@ -1197,37 +933,454 @@ ext2_free_double_indirect(struct ext2_fs *fs, uint outer_bno)
 }
 
 static void
-ext2_itrunc(struct inode *ip)
+ext2_itrunc_blocks_locked(struct vnode *vp)
 {
-  struct ext2_fs *fs = (struct ext2_fs*)ip->mnt->fs_private;
+  struct ext2_fs *fs = (struct ext2_fs *)vp->mnt->fs_private;
+  struct ext2_inode *ei = ext2_priv(vp);
   int i;
 
   for(i = 0; i < NDIRECT; i++){
-    if(ip->addrs[i]){
-      ext2_free_block(fs, ip->addrs[i]);
-      ip->addrs[i] = 0;
+    if(ei->addrs[i]){
+      ext2_free_block(fs, ei->addrs[i]);
+      ei->addrs[i] = 0;
     }
   }
 
-  if(ip->addrs[NDIRECT]){
-    ext2_free_indirect(fs, ip->addrs[NDIRECT]);
-    ip->addrs[NDIRECT] = 0;
+  if(ei->addrs[NDIRECT]){
+    ext2_free_indirect(fs, ei->addrs[NDIRECT]);
+    ei->addrs[NDIRECT] = 0;
   }
 
-  if(ip->addrs[NDIRECT+1]){
-    ext2_free_double_indirect(fs, ip->addrs[NDIRECT+1]);
-    ip->addrs[NDIRECT+1] = 0;
+  if(ei->addrs[NDIRECT + 1]){
+    ext2_free_double_indirect(fs, ei->addrs[NDIRECT + 1]);
+    ei->addrs[NDIRECT + 1] = 0;
   }
 
-  ip->nblocks = 0;
-  ip->size = 0;
-  ext2_sync_inode(ip);
+  ei->nblocks = 0;
+  ei->size = 0;
+  ext2_sync_inode_locked(vp);
+}
 
-  // Truncating an inode whose link count reached zero (called from
-  // iput() after the last close of an unlinked file) also releases
-  // the inode itself; O_TRUNC on a linked file keeps it.
-  if(ip->nlink == 0)
-    ext2_free_inode(fs, ip->inum);
+static int
+ext2_readdir_locked(struct vnode *vp, int user_dst, uint64 dst, uint *off, uint n)
+{
+  struct ext2_fs *fs = (struct ext2_fs *)vp->mnt->fs_private;
+  struct ext2_inode *ei = ext2_priv(vp);
+  struct dirent xde;
+  uchar buf[BSIZE];
+  struct ext2_dirent *de;
+  uint cur, tot = 0, blk, bno, pos;
+
+  if(n < sizeof(xde))
+    return 0;
+
+  cur = *off;
+  while(cur < ei->size && tot + sizeof(xde) <= n){
+    blk = cur / fs->block_size;
+    pos = cur % fs->block_size;
+    bno = ext2_bmap_locked(vp, blk, 0);
+    if(bno == 0){
+      cur = (blk + 1) * fs->block_size;
+      *off = cur;
+      continue;
+    }
+    if(block_read_bytes(fs->dev, ext2_block_offset(fs, bno),
+                        buf, fs->block_size) < 0)
+      return tot ? (int)tot : -1;
+    while(pos < fs->block_size && tot + sizeof(xde) <= n){
+      de = (struct ext2_dirent *)(buf + pos);
+      if(!ext2_dirent_valid(de, pos, fs->block_size)){
+        cur = (blk + 1) * fs->block_size;
+        *off = cur;
+        break;
+      }
+      pos += de->rec_len;
+      cur = blk * fs->block_size + pos;
+      if(de->inode == 0){
+        *off = cur;
+        continue;
+      }
+      memset(&xde, 0, sizeof(xde));
+      xde.inum = (ushort)de->inode;
+      if(xde.inum == 0)
+        xde.inum = 1;
+      memmove(xde.name, de->name, ext2_min(de->name_len, DIRSIZ));
+      if(either_copyout(user_dst, dst + tot, (char *)&xde, sizeof(xde)) < 0)
+        return tot ? (int)tot : -1;
+      tot += sizeof(xde);
+      *off = cur;
+    }
+  }
+  return tot;
+}
+
+// ---- vnode_ops implementations (all called UNLOCKED) ----
+
+static struct vnode *
+ext2_lookup(struct vnode *dp, char *name)
+{
+  struct ext2_dirent de;
+  int found;
+
+  vlock(dp);
+  found = ext2_find_dirent_locked(dp, name, &de, 0);
+  vunlock(dp);
+  if(found < 0)
+    return 0;
+  return ext2_vget(dp->mnt, de.inode);
+}
+
+static struct vnode *
+ext2_create(struct vnode *dp, char *name, short type, short major, short minor,
+            int open_existing)
+{
+  struct ext2_fs *fs = (struct ext2_fs *)dp->mnt->fs_private;
+  struct ext2_dirent de;
+  struct ext2_dinode di;
+  struct vnode *vp;
+  uint inum, bno = 0;
+
+  (void)major;
+  (void)minor;
+
+  vlock(dp);
+  if(dp->type != T_DIR || ext2_priv(dp)->nlink < 1){
+    vunlock(dp);
+    return 0;
+  }
+
+  if(ext2_find_dirent_locked(dp, name, &de, 0) == 0){
+    vunlock(dp);
+    vp = ext2_vget(dp->mnt, de.inode);
+    if(vp == 0)
+      return 0;
+    if(open_existing && type == T_FILE && vp->type == T_FILE)
+      return vp;
+    vput(vp);
+    return 0;
+  }
+
+  if(type != T_FILE && type != T_DIR){
+    vunlock(dp);
+    return 0;
+  }
+
+  inum = ext2_alloc_inode(fs);
+  if(inum == 0){
+    vunlock(dp);
+    return 0;
+  }
+
+  memset(&di, 0, sizeof(di));
+  di.i_mode = ext2_type_to_mode(type);
+  di.i_links_count = type == T_DIR ? 2 : 1;
+
+  if(type == T_DIR){
+    bno = ext2_alloc_block(fs);
+    if(bno == 0){
+      ext2_free_inode(fs, inum);
+      vunlock(dp);
+      return 0;
+    }
+    if(ext2_init_dir(fs, inum, dp->inum, bno) < 0){
+      ext2_free_block(fs, bno);
+      ext2_free_inode(fs, inum);
+      vunlock(dp);
+      return 0;
+    }
+    di.i_size = fs->block_size;
+    di.i_blocks = fs->block_size / 512;
+    di.i_block[0] = bno;
+  }
+
+  if(ext2_write_dinode(fs, inum, &di) < 0){
+    if(type == T_DIR)
+      ext2_free_block(fs, bno);
+    ext2_free_inode(fs, inum);
+    vunlock(dp);
+    return 0;
+  }
+
+  if(ext2_dir_add_locked(dp, name, inum,
+                         type == T_DIR ? EXT2_FT_DIR : EXT2_FT_REG_FILE) < 0){
+    if(type == T_DIR)
+      ext2_free_block(fs, bno);
+    ext2_free_inode(fs, inum);
+    vunlock(dp);
+    return 0;
+  }
+
+  if(type == T_DIR){
+    ext2_priv(dp)->nlink++;
+    if(ext2_sync_inode_locked(dp) < 0){
+      ext2_priv(dp)->nlink--;
+      uint entry_off;
+      if(ext2_find_dirent_locked(dp, name, 0, &entry_off) == 0)
+        ext2_remove_dirent(fs, entry_off);
+      ext2_free_block(fs, bno);
+      ext2_free_inode(fs, inum);
+      vunlock(dp);
+      return 0;
+    }
+  }
+
+  vp = ext2_vget(dp->mnt, inum);
+  if(vp == 0){
+    uint entry_off;
+    if(ext2_find_dirent_locked(dp, name, 0, &entry_off) == 0)
+      ext2_remove_dirent(fs, entry_off);
+    if(type == T_DIR){
+      ext2_priv(dp)->nlink--;
+      ext2_sync_inode_locked(dp);
+      ext2_free_block(fs, bno);
+    }
+    ext2_free_inode(fs, inum);
+    vunlock(dp);
+    return 0;
+  }
+  vunlock(dp);
+  return vp;
+}
+
+static int
+ext2_unlink(struct vnode *dp, char *name)
+{
+  struct ext2_fs *fs = (struct ext2_fs *)dp->mnt->fs_private;
+  struct ext2_dirent de;
+  struct vnode *vp;
+  uint entry_off;
+
+  vlock(dp);
+  if(ext2_find_dirent_locked(dp, name, &de, &entry_off) < 0){
+    vunlock(dp);
+    return -1;
+  }
+  if(de.inode == dp->inum){
+    vunlock(dp);
+    return -1;
+  }
+
+  vp = ext2_vget(dp->mnt, de.inode);
+  if(vp == 0){
+    vunlock(dp);
+    return -1;
+  }
+
+  vlock(vp);
+  if(vp->type == T_DIR && !ext2_is_dir_empty_locked(vp)){
+    vunlock(vp);
+    vunlock(dp);
+    vput(vp);
+    return -1;
+  }
+
+  if(ext2_remove_dirent(fs, entry_off) < 0){
+    vunlock(vp);
+    vunlock(dp);
+    vput(vp);
+    return -1;
+  }
+
+  if(vp->type == T_DIR){
+    ext2_priv(dp)->nlink--;
+    if(ext2_sync_inode_locked(dp) < 0){
+      ext2_priv(dp)->nlink++;
+      vunlock(vp);
+      vunlock(dp);
+      vput(vp);
+      return -1;
+    }
+    ext2_priv(vp)->nlink = 0;
+  } else if(ext2_priv(vp)->nlink > 0){
+    ext2_priv(vp)->nlink--;
+  }
+
+  if(ext2_sync_inode_locked(vp) < 0){
+    vunlock(vp);
+    vunlock(dp);
+    vput(vp);
+    return -1;
+  }
+  vunlock(vp);
+  vunlock(dp);
+  vput(vp);
+  return 0;
+}
+
+static int
+ext2_link(struct vnode *ip, struct vnode *dp, char *name)
+{
+  vlock(ip);
+  if(ip->type != T_FILE || ext2_priv(ip)->nlink < 1){
+    vunlock(ip);
+    return -1;
+  }
+  ext2_priv(ip)->nlink++;
+  if(ext2_sync_inode_locked(ip) < 0){
+    ext2_priv(ip)->nlink--;
+    vunlock(ip);
+    return -1;
+  }
+  vunlock(ip);
+
+  vlock(dp);
+  if(dp->dev != ip->dev || dp->type != T_DIR || ext2_priv(dp)->nlink < 1 ||
+     ext2_find_dirent_locked(dp, name, 0, 0) == 0 ||
+     ext2_dir_add_locked(dp, name, ip->inum, EXT2_FT_REG_FILE) < 0){
+    vunlock(dp);
+    vlock(ip);
+    ext2_priv(ip)->nlink--;
+    ext2_sync_inode_locked(ip);
+    vunlock(ip);
+    return -1;
+  }
+  vunlock(dp);
+  return 0;
+}
+
+static int
+ext2_readdir(struct vnode *vp, int user_dst, uint64 dst, uint *off, uint n)
+{
+  int r;
+
+  vlock(vp);
+  r = ext2_readdir_locked(vp, user_dst, dst, off, n);
+  vunlock(vp);
+  return r;
+}
+
+static int
+ext2_read(struct vnode *vp, int user_dst, uint64 dst, uint off, uint n)
+{
+  struct ext2_fs *fs = (struct ext2_fs *)vp->mnt->fs_private;
+  struct ext2_inode *ei;
+  uchar buf[BSIZE];
+  uint tot, m, bno;
+
+  vlock(vp);
+  if(vp->type == T_DIR){
+    uint cur = off;
+    int r = ext2_readdir_locked(vp, user_dst, dst, &cur, n);
+    vunlock(vp);
+    return r;
+  }
+
+  ei = ext2_priv(vp);
+  if(off > ei->size || off + n < off){
+    vunlock(vp);
+    return 0;
+  }
+  if(off + n > ei->size)
+    n = ei->size - off;
+
+  for(tot = 0; tot < n; tot += m, off += m, dst += m){
+    bno = ext2_bmap_locked(vp, off / fs->block_size, 0);
+    m = ext2_min(n - tot, fs->block_size - off % fs->block_size);
+    if(bno == 0){
+      memset(buf, 0, fs->block_size);
+    } else if(block_read_bytes(fs->dev, ext2_block_offset(fs, bno),
+                               buf, fs->block_size) < 0){
+      vunlock(vp);
+      return -1;
+    }
+    if(either_copyout(user_dst, dst, buf + off % fs->block_size, m) < 0){
+      vunlock(vp);
+      return -1;
+    }
+  }
+
+  vunlock(vp);
+  return tot;
+}
+
+static int
+ext2_write(struct vnode *vp, int user_src, uint64 src, uint off, uint n)
+{
+  struct ext2_fs *fs = (struct ext2_fs *)vp->mnt->fs_private;
+  struct ext2_inode *ei;
+  uchar buf[BSIZE];
+  struct buf *bp;
+  uint tot, m, bno;
+  int err = 0;
+
+  vlock(vp);
+  ei = ext2_priv(vp);
+  if(vp->type != T_FILE || off > ei->size || off + n < off){
+    vunlock(vp);
+    return -1;
+  }
+
+  for(tot = 0; tot < n; tot += m, off += m, src += m){
+    m = ext2_min(n - tot, fs->block_size - off % fs->block_size);
+    if(either_copyin(buf, user_src, src, m) < 0){
+      err = 1;
+      break;
+    }
+    bno = ext2_bmap_locked(vp, off / fs->block_size, 1);
+    if(bno == 0)
+      break;
+    bp = bread(fs->dev, bno);
+    memmove(bp->data + off % fs->block_size, buf, m);
+    bwrite(bp);
+    brelse(bp);
+  }
+
+  if(off > ei->size)
+    ei->size = off;
+  if(tot > 0 || !err){
+    if(ext2_sync_inode_locked(vp) < 0){
+      vunlock(vp);
+      return -1;
+    }
+  }
+  vunlock(vp);
+  if(err)
+    return -1;
+  return tot;
+}
+
+static void
+ext2_stat(struct vnode *vp, struct stat *st)
+{
+  struct ext2_inode *ei;
+
+  vlock(vp);
+  ei = ext2_priv(vp);
+  st->dev = vp->dev;
+  st->ino = vp->inum;
+  st->type = vp->type;
+  st->nlink = ei->nlink;
+  st->size = ei->size;
+  vunlock(vp);
+}
+
+// Pure content truncation (O_TRUNC). Never frees the on-disk inode itself.
+static void
+ext2_trunc(struct vnode *vp)
+{
+  vlock(vp);
+  ext2_itrunc_blocks_locked(vp);
+  vunlock(vp);
+}
+
+// Called by vput() when vp->ref drops to 0 on an unhashed vnode.
+static void
+ext2_evict(struct vnode *vp)
+{
+  struct ext2_inode *ei = ext2_priv(vp);
+  if(ei == 0)
+    return;
+
+  if(ei->nlink == 0){
+    struct ext2_fs *fs = (struct ext2_fs *)vp->mnt->fs_private;
+    vlock(vp);
+    ext2_itrunc_blocks_locked(vp);
+    ext2_free_inode(fs, vp->inum);
+    vunlock(vp);
+  }
+
+  vp->fs_private = 0;
+  ext2_inode_free(ei);
 }
 
 static int
@@ -1301,7 +1454,7 @@ ext2_mount(struct mount *mnt)
   if(ext2fs.used)
     return -1;
 
-  if(block_read_bytes(mnt->dev, EXT2_SUPER_OFFSET, (uchar*)&sb,
+  if(block_read_bytes(mnt->dev, EXT2_SUPER_OFFSET, (uchar *)&sb,
                       sizeof(sb)) != sizeof(sb))
     return -1;
   if(ext2_validate_super(&sb, &block_size, &inode_size) < 0)
@@ -1310,11 +1463,14 @@ ext2_mount(struct mount *mnt)
   gd_block = sb.s_first_data_block + 1;
   if(gd_block >= sb.s_blocks_count)
     return -1;
-  if(block_read_bytes(mnt->dev, gd_block * block_size, (uchar*)&gd,
+  if(block_read_bytes(mnt->dev, gd_block * block_size, (uchar *)&gd,
                       sizeof(gd)) != sizeof(gd))
     return -1;
   if(ext2_validate_group(&sb, &gd, block_size, inode_size) < 0)
     return -1;
+
+  initlock(&ext2_itable.lock, "ext2_itable");
+  memset(ext2_itable.inodes, 0, sizeof(ext2_itable.inodes));
 
   memset(&ext2fs, 0, sizeof(ext2fs));
   ext2fs.used = 1;
@@ -1325,11 +1481,13 @@ ext2_mount(struct mount *mnt)
   ext2fs.gd = gd;
   initsleeplock(&ext2fs.lock, "ext2fs");
 
+  mnt->vops = &ext2_vnode_ops;
   mnt->fs_private = &ext2fs;
-  mnt->root = ext2_iget(mnt, EXT2_ROOT_INO);
+  mnt->root = ext2_vget(mnt, EXT2_ROOT_INO);
   if(mnt->root == 0){
     memset(&ext2fs, 0, sizeof(ext2fs));
     mnt->fs_private = 0;
+    mnt->vops = 0;
     return -1;
   }
 
@@ -1340,27 +1498,30 @@ static void
 ext2_unmount(struct mount *mnt)
 {
   memset(&ext2fs, 0, sizeof(ext2fs));
+  memset(ext2_itable.inodes, 0, sizeof(ext2_itable.inodes));
   mnt->fs_private = 0;
+  mnt->vops = 0;
 }
 
-static struct inode_ops ext2_inode_ops = {
-  .read = ext2_readi,
+static struct vnode_ops ext2_vnode_ops = {
+  .read    = ext2_read,
   .readdir = ext2_readdir,
-  .write = ext2_writei,
-  .stat = ext2_stati,
-  .trunc = ext2_itrunc,
-  .lookup = ext2_lookup,
-  .create = ext2_create,
-  .unlink = ext2_unlink,
-  .link = ext2_link,
+  .write   = ext2_write,
+  .stat    = ext2_stat,
+  .trunc   = ext2_trunc,
+  .lookup  = ext2_lookup,
+  .create  = ext2_create,
+  .unlink  = ext2_unlink,
+  .link    = ext2_link,
+  .evict   = ext2_evict,
 };
 
 static struct fs_ops ext2_fs_ops = {
-  .mount = ext2_mount,
+  .mount   = ext2_mount,
   .unmount = ext2_unmount,
 };
 
-struct fs_ops*
+struct fs_ops *
 ext2_get_fs_ops(void)
 {
   return &ext2_fs_ops;

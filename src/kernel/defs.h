@@ -1,6 +1,6 @@
 struct buf;
 struct context;
-struct inode;
+struct vnode;
 struct mount;
 struct proc;
 struct spinlock;
@@ -61,51 +61,44 @@ void            early_uart_puts(const char*);
 // exec.c
 int             kexec(char*, char**);
 
-// kfs_tmp.c / sysfile.c
+// kfs_tmp.c
 void            kfs_tmp_init(void);
 void            kfs_blk_rw(struct buf *, int);
-struct inode*   fs_create(char*, short, short, short);
 
-// fs.c
-void            fsinit(int);
-int             dirlink(struct inode*, char*, uint);
-struct inode*   dirlookup(struct inode*, char*, uint*);
-struct inode*   ialloc(uint, short);
-struct inode*   iget(uint, uint);
-struct inode*   idup(struct inode*);
-void            iinit();
-void            ilock(struct inode*);
-void            iput(struct inode*);
-void            iunhash(struct inode*);
-void            iunlock(struct inode*);
-void            iunlockput(struct inode*);
-void            iupdate(struct inode*);
-int             namecmp(const char*, const char*);
-struct inode*   namei(char*);
-struct inode*   nameiparent(char*, char*);
-int             readi(struct inode*, int, uint64, uint, uint);
-void            stati(struct inode*, struct stat*);
-int             writei(struct inode*, int, uint64, uint, uint);
-void            itrunc(struct inode*);
-void            ireclaim(int);
+// vnode.c
+void            vinit(void);
+struct vnode*   vget(struct mount*, uint);
+struct vnode*   vdup(struct vnode*);
+void            vlock(struct vnode*);
+void            vunlock(struct vnode*);
+void            vunhash(struct vnode*);
+void            vput(struct vnode*);
+void            vunlockput(struct vnode*);
 int             vfs_mount_busy(struct mount*);
 
 // vfs.c
 void            vfsinit(void);
-void            vfs_init_inode(struct inode*);
+int             vfs_mount_root(void);
+struct vnode*   vfs_root(void);
+int             namecmp(const char*, const char*);
+struct vnode*   vfs_namei(char*);
+struct vnode*   vfs_nameiparent(char*, char*);
 int             vfs_mount(char*, char*, int);
 int             vfs_umount(char*);
-struct mount*   vfs_mountpoint(struct inode*);
-struct inode*   vfs_mounted_root(struct inode*);
-struct inode*   vfs_lookup(struct inode*, char*);
-struct inode*   vfs_create(struct inode*, char*, short, short, short);
-int             vfs_unlink(struct inode*, char*);
-int             vfs_link(struct inode*, struct inode*, char*);
-int             vfs_readi(struct inode*, int, uint64, uint, uint);
-int             vfs_readdir(struct inode*, int, uint64, uint*, uint);
-int             vfs_writei(struct inode*, int, uint64, uint, uint);
-void            vfs_stati(struct inode*, struct stat*);
-void            vfs_itrunc(struct inode*);
+struct mount*   vfs_mountpoint(struct vnode*);
+struct vnode*   vfs_mounted_root(struct vnode*);
+struct vnode*   vfs_lookup(struct vnode*, char*);
+struct vnode*   vfs_create_path(char*, short, short, short, int);
+int             vfs_unlink_path(char*);
+int             vfs_link_path(char*, char*);
+int             vfs_read(struct vnode*, int, uint64, uint, uint);
+int             vfs_readdir(struct vnode*, int, uint64, uint*, uint);
+int             vfs_write(struct vnode*, int, uint64, uint, uint);
+void            vfs_stat(struct vnode*, struct stat*);
+void            vfs_trunc(struct vnode*);
+
+// fs.c
+struct fs_ops*  xv6fs_get_fs_ops(void);
 
 // ext2.c
 struct fs_ops*  ext2_get_fs_ops(void);
@@ -138,7 +131,7 @@ int             kfork(void);
 int             kfork_svc(void);
 int             proc_hook_register(int);
 int             proc_hook_unregister(void);
-struct inode*   proc_dup_cwd(int);
+struct vnode*   proc_dup_cwd(int);
 int             growproc(int);
 void            proc_mapstacks(pagetable_t);
 pagetable_t     proc_pagetable(struct proc *);

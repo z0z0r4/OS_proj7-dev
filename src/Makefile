@@ -18,6 +18,7 @@ COMMON_OBJS = \
   $K/fs.o \
   $K/ext2.o \
   $K/fat32.o \
+  $K/vnode.o \
   $K/vfs.o \
   $K/log.o \
   $K/sleeplock.o \

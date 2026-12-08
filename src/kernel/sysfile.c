@@ -1,7 +1,8 @@
+// SPDX-License-Identifier: BSD-2-Clause
 //
 // Path and namespace system calls (non-FD).
-// All FD/ofile operations have moved to user-space vfsd + ulib.
-//
+// All FD/ofile operations live in user-space vfsd + ulib.
+// All FS-specific logic and WAL transactions live inside each FS backend.
 
 #include "types.h"
 #include "riscv.h"
@@ -10,10 +11,8 @@
 #include "stat.h"
 #include "spinlock.h"
 #include "proc.h"
-#include "fs.h"
 #include "sleeplock.h"
-#include "file.h"
-#include "fcntl.h"
+#include "vfs.h"
 
 uint64
 sys_mount(void)
@@ -39,231 +38,53 @@ sys_umount(void)
   return vfs_umount(path);
 }
 
-// Create the path new as a link to the same inode as old.
 uint64
 sys_link(void)
 {
-  char name[DIRSIZ], new[MAXPATH], old[MAXPATH];
-  struct inode *dp, *ip;
-  int r;
+  char new[MAXPATH], old[MAXPATH];
 
   if(argstr(0, old, MAXPATH) < 0 || argstr(1, new, MAXPATH) < 0)
     return -1;
-
-  begin_op();
-  if((ip = namei(old)) == 0){
-    end_op();
-    return -1;
-  }
-
-  if((dp = nameiparent(new, name)) == 0){
-    iput(ip);
-    end_op();
-    return -1;
-  }
-  r = vfs_link(ip, dp, name);
-  iput(dp);
-  iput(ip);
-
-  end_op();
-  return r;
-}
-
-// Is the directory dp empty except for "." and ".." ?
-static int
-isdirempty(struct inode *dp)
-{
-  int off;
-  struct dirent de;
-
-  for(off=2*sizeof(de); off<dp->size; off+=sizeof(de)){
-    if(readi(dp, 0, (uint64)&de, off, sizeof(de)) != sizeof(de))
-      panic("isdirempty: readi");
-    if(de.inum != 0)
-      return 0;
-  }
-  return 1;
+  return vfs_link_path(old, new);
 }
 
 uint64
 sys_unlink(void)
 {
-  struct inode *ip, *dp;
-  struct dirent de;
-  char name[DIRSIZ], path[MAXPATH];
-  uint off;
+  char path[MAXPATH];
 
   if(argstr(0, path, MAXPATH) < 0)
     return -1;
-
-  begin_op();
-  if((dp = nameiparent(path, name)) == 0){
-    end_op();
-    return -1;
-  }
-
-  ilock(dp);
-
-  // Cannot unlink "." or "..".
-  if(namecmp(name, ".") == 0 || namecmp(name, "..") == 0)
-    goto bad;
-
-  if(dp->fstype != FS_XV6){
-    if(vfs_unlink(dp, name) < 0)
-      goto bad;
-    iunlockput(dp);
-    end_op();
-    return 0;
-  }
-
-  if((ip = dirlookup(dp, name, &off)) == 0)
-    goto bad;
-  ilock(ip);
-
-  if(vfs_mountpoint(ip) != 0){
-    // Cannot unlink a directory that is used as a mount point.
-    iunlockput(ip);
-    goto bad;
-  }
-
-  if(ip->nlink < 1)
-    panic("unlink: nlink < 1");
-  if(ip->type == T_DIR && !isdirempty(ip)){
-    iunlockput(ip);
-    goto bad;
-  }
-
-  memset(&de, 0, sizeof(de));
-  if(writei(dp, 0, (uint64)&de, off, sizeof(de)) != sizeof(de))
-    panic("unlink: writei");
-  if(ip->type == T_DIR){
-    dp->nlink--;
-    iupdate(dp);
-  }
-  iunlockput(dp);
-
-  ip->nlink--;
-  iupdate(ip);
-  iunlockput(ip);
-
-  end_op();
-
-  return 0;
-
-bad:
-  iunlockput(dp);
-  end_op();
-  return -1;
-}
-
-struct inode*
-fs_create(char *path, short type, short major, short minor)
-{
-  struct inode *ip, *dp;
-  char name[DIRSIZ];
-
-  if((dp = nameiparent(path, name)) == 0)
-    return 0;
-
-  ilock(dp);
-  if(dp->type != T_DIR || dp->nlink < 1){
-    iunlockput(dp);
-    return 0;
-  }
-
-  if((ip = vfs_lookup(dp, name)) != 0){
-    iunlockput(dp);
-    ilock(ip);
-    if(type == T_FILE && (ip->type == T_FILE || ip->type == T_DEVICE))
-      return ip;
-    iunlockput(ip);
-    return 0;
-  }
-
-  if(dp->fstype != FS_XV6){
-    ip = vfs_create(dp, name, type, major, minor);
-    iunlockput(dp);
-    if(ip)
-      ilock(ip);
-    return ip;
-  }
-
-  if((ip = ialloc(dp->dev, type)) == 0){
-    iunlockput(dp);
-    return 0;
-  }
-
-  ilock(ip);
-  ip->major = major;
-  ip->minor = minor;
-  ip->nlink = 1;
-  iupdate(ip);
-
-  if(type == T_DIR){  // Create . and .. entries.
-    // No ip->nlink++ for ".": avoid cyclic ref count.
-    if(dirlink(ip, ".", ip->inum) < 0 || dirlink(ip, "..", dp->inum) < 0)
-      goto fail;
-  }
-
-  if(dirlink(dp, name, ip->inum) < 0)
-    goto fail;
-
-  if(type == T_DIR){
-    // now that success is guaranteed:
-    dp->nlink++;  // for ".."
-    iupdate(dp);
-  }
-
-  iunlockput(dp);
-
-  return ip;
-
- fail:
-  // something went wrong. de-allocate ip.
-  ip->nlink = 0;
-  iupdate(ip);
-  iunlockput(ip);
-  iunlockput(dp);
-  return 0;
+  return vfs_unlink_path(path);
 }
 
 uint64
 sys_mkdir(void)
 {
   char path[MAXPATH];
-  struct inode *ip;
+  struct vnode *vp;
 
-  begin_op();
-  if(argstr(0, path, MAXPATH) < 0){
-    end_op();
+  if(argstr(0, path, MAXPATH) < 0)
     return -1;
-  }
-  if((ip = fs_create(path, T_DIR, 0, 0)) == 0){
-    end_op();
+  if((vp = vfs_create_path(path, T_DIR, 0, 0, 0)) == 0)
     return -1;
-  }
-  iunlockput(ip);
-  end_op();
+  vput(vp);
   return 0;
 }
 
 uint64
 sys_mknod(void)
 {
-  struct inode *ip;
+  struct vnode *vp;
   char path[MAXPATH];
   int major, minor;
 
-  begin_op();
   argint(1, &major);
   argint(2, &minor);
-  if((argstr(0, path, MAXPATH)) < 0 ||
-     (ip = fs_create(path, T_DEVICE, major, minor)) == 0){
-    end_op();
+  if(argstr(0, path, MAXPATH) < 0 ||
+     (vp = vfs_create_path(path, T_DEVICE, major, minor, 0)) == 0)
     return -1;
-  }
-  iunlockput(ip);
-  end_op();
+  vput(vp);
   return 0;
 }
 
@@ -271,24 +92,18 @@ uint64
 sys_chdir(void)
 {
   char path[MAXPATH];
-  struct inode *ip;
+  struct vnode *vp;
   struct proc *p = myproc();
-  
-  begin_op();
-  if(argstr(0, path, MAXPATH) < 0 || (ip = namei(path)) == 0){
-    end_op();
+
+  if(argstr(0, path, MAXPATH) < 0 || (vp = vfs_namei(path)) == 0)
+    return -1;
+  if(vp->type != T_DIR){
+    vput(vp);
     return -1;
   }
-  ilock(ip);
-  if(ip->type != T_DIR){
-    iunlockput(ip);
-    end_op();
-    return -1;
-  }
-  iunlock(ip);
-  iput(p->cwd);
-  end_op();
-  p->cwd = ip;
+  if(p->cwd)
+    vput(p->cwd);
+  p->cwd = vp;
   return 0;
 }
 
@@ -300,17 +115,14 @@ sys_exec(void)
   uint64 uargv, uarg;
 
   argaddr(1, &uargv);
-  if(argstr(0, path, MAXPATH) < 0) {
+  if(argstr(0, path, MAXPATH) < 0)
     return -1;
-  }
   memset(argv, 0, sizeof(argv));
-  for(i=0;; i++){
-    if(i >= NELEM(argv)){
+  for(i = 0; ; i++){
+    if(i >= NELEM(argv))
       goto bad;
-    }
-    if(fetchaddr(uargv+sizeof(uint64)*i, (uint64*)&uarg) < 0){
+    if(fetchaddr(uargv + sizeof(uint64) * i, (uint64 *)&uarg) < 0)
       goto bad;
-    }
     if(uarg == 0){
       argv[i] = 0;
       break;
@@ -329,7 +141,7 @@ sys_exec(void)
 
   return ret;
 
- bad:
+bad:
   for(i = 0; i < NELEM(argv) && argv[i] != 0; i++)
     kfree(argv[i]);
   return -1;
