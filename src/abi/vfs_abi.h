@@ -4,6 +4,9 @@
 // Well-known capability slot inherited by user processes for central vfsd
 #define CAP_VFSD              15
 
+// Max filesystem type name buffer size (including NUL) for VFS_OP_MOUNT
+#define VFS_MAX_FSTYPE        16U
+
 // POSIX FD & namespace opcodes (client -> vfsd via CAP_VFSD)
 #define VFS_OP_OPEN           1
 #define VFS_OP_READ           2

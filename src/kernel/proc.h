@@ -1,3 +1,5 @@
+#include "param.h"
+
 // Saved registers for kernel context switches.
 struct context {
   uint64 ra;
@@ -141,8 +143,6 @@ enum procstate {
 
 #define PFLAG_SERVICE (1 << 0)  // resident microkernel service slot
 
-#define NDEVMAP 8  // max concurrent user-space MMIO mappings per process
-
 struct devmap {
   uint64 va;      // page-aligned base user VA in [DEV_MMIO_BASE, DEV_MMIO_TOP)
   uint64 pa;      // page-aligned base device PA
@@ -151,9 +151,6 @@ struct devmap {
   uint64 size;    // original requested byte size
   int    valid;   // 1 if slot is active
 };
-
-#define NPMEM          8   // max concurrent pinned physical memory mappings per process
-#define PMEM_MAX_PAGES 64  // max total pinned physical pages per process (256 KiB)
 
 // Tracks one user-space pinned physical memory mapping in [DEV_DMA_BASE, DEV_DMA_TOP).
 // Mapped pages are virtually contiguous and individually page-aligned,
@@ -185,7 +182,7 @@ struct proc {
   pagetable_t pagetable;       // User page table
   struct trapframe *trapframe; // data page for trampoline.S
   struct context context;      // swtch() here to run process
-  char name[16];               // Process name (debugging)
+  char name[NPROCNAME];        // Process name (debugging)
 
   // Microkernel IPC state
   struct ipc_cap ipc_caps[NOIPC];     // Endpoint capability table

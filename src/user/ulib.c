@@ -263,7 +263,7 @@ mount(const char *fstype, const char *path, int dev)
   req.data[0] = (uint64)dev;
 
   grants[0].va = (uint64)fstype;
-  grants[0].len = 16;
+  grants[0].len = VFS_MAX_FSTYPE;
   grants[0].flags = IPC_GRANT_R;
   grants[1].va = (uint64)path;
   grants[1].len = MAXPATH;

@@ -24,9 +24,6 @@
 #include "user/user.h"
 #include "user/bcache.h"
 
-#define EXT2_NBUF         64
-#define EXT2_NINODE       64
-
 #define EXT2_SUPER_OFFSET 1024U
 #define EXT2_SUPER_MAGIC  0xEF53U
 #define EXT2_ROOT_INO     2U
@@ -132,10 +129,10 @@ struct ext2_inode {
 static int recv_cap = -1;
 static int blk_cap = -1;
 
-static struct bbuf bbufs[EXT2_NBUF];
+static struct bbuf bbufs[NBUF];
 static struct bcache bc;
 static struct ext2_fs ext2fs;
-static struct ext2_inode itable[EXT2_NINODE];
+static struct ext2_inode itable[NINODE];
 
 // ---- Small utilities ----
 
@@ -261,7 +258,7 @@ read_name_grant(const struct ipc_request_msg *req, char out[FS_MAXNAME + 1], uin
 static struct ext2_inode *
 ei_find(uint inum)
 {
-  for(int i = 0; i < EXT2_NINODE; i++){
+  for(int i = 0; i < NINODE; i++){
     if(itable[i].used && itable[i].inum == inum)
       return &itable[i];
   }
@@ -280,7 +277,7 @@ ei_find_pinned(uint inum)
 static struct ext2_inode *
 ei_alloc_slot(void)
 {
-  for(int i = 0; i < EXT2_NINODE; i++){
+  for(int i = 0; i < NINODE; i++){
     if(!itable[i].used){
       memset(&itable[i], 0, sizeof(itable[i]));
       itable[i].used = 1;
@@ -1060,7 +1057,7 @@ handle_mount(const struct ipc_request_msg *req)
   }
   uint64 vol_blocks = brep.data[0];
 
-  if(bcache_init(&bc, bbufs, EXT2_NBUF, blk_cap) < 0){
+  if(bcache_init(&bc, bbufs, NBUF, blk_cap) < 0){
     reply_status(req->rcvid, -1);
     return;
   }
@@ -1116,7 +1113,7 @@ handle_unmount(const struct ipc_request_msg *req)
     reply_status(req->rcvid, -1);
     return;
   }
-  for(int i = 0; i < EXT2_NINODE; i++){
+  for(int i = 0; i < NINODE; i++){
     if(itable[i].used && itable[i].vfs_refs > 0){
       reply_status(req->rcvid, -1);
       return;

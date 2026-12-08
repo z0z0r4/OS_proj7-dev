@@ -24,9 +24,6 @@
 #include "user/user.h"
 #include "user/bcache.h"
 
-#define FAT32_NBUF           64
-#define FAT32_NNODE          64
-
 #define FAT32_SIG0           0x55U
 #define FAT32_SIG1           0xAAU
 #define FAT32_ROOT_INO       2U
@@ -129,10 +126,10 @@ struct fat32_entry_loc {
 static int recv_cap = -1;
 static int blk_cap = -1;
 
-static struct bbuf bbufs[FAT32_NBUF];
+static struct bbuf bbufs[NBUF];
 static struct bcache bc;
 static struct fat32_fs fat32fs;
-static struct fat32_node ntable[FAT32_NNODE];
+static struct fat32_node ntable[NINODE];
 
 // ---- Little-endian & basic helpers ----
 
@@ -282,7 +279,7 @@ read_name_grant(const struct ipc_request_msg *req, char out[FS_MAXNAME + 1], uin
 static struct fat32_node *
 fn_find(uint inum)
 {
-  for(int i = 0; i < FAT32_NNODE; i++){
+  for(int i = 0; i < NINODE; i++){
     if(ntable[i].used && ntable[i].inum == inum)
       return &ntable[i];
   }
@@ -301,7 +298,7 @@ fn_find_pinned(uint inum)
 static struct fat32_node *
 fn_alloc_slot(void)
 {
-  for(int i = 0; i < FAT32_NNODE; i++){
+  for(int i = 0; i < NINODE; i++){
     if(!ntable[i].used){
       memset(&ntable[i], 0, sizeof(ntable[i]));
       ntable[i].used = 1;
@@ -314,7 +311,7 @@ fn_alloc_slot(void)
 static int
 fn_has_free_slot(void)
 {
-  for(int i = 0; i < FAT32_NNODE; i++){
+  for(int i = 0; i < NINODE; i++){
     if(!ntable[i].used)
       return 1;
   }
@@ -356,7 +353,7 @@ fn_get_entry(const struct fat32_dirent *de, uint entry_off, int pin)
   if(de->attr & FAT32_ATTR_DIR){
     if(clus < 2 || clus > fat32fs.nclus + 1)
       return 0;
-    for(int i = 0; i < FAT32_NNODE; i++){
+    for(int i = 0; i < NINODE; i++){
       if(ntable[i].used && !ntable[i].unlinked &&
          ntable[i].type == T_DIR && ntable[i].inum == clus){
         if(pin)
@@ -380,7 +377,7 @@ fn_get_entry(const struct fat32_dirent *de, uint entry_off, int pin)
   if(entry_off == 0 || (clus != 0 && (clus < 2 || clus > fat32fs.nclus + 1)))
     return 0;
 
-  for(int i = 0; i < FAT32_NNODE; i++){
+  for(int i = 0; i < NINODE; i++){
     if(ntable[i].used && !ntable[i].unlinked &&
        ntable[i].type == T_FILE && ntable[i].dirent_off == entry_off){
       if(pin)
@@ -1095,7 +1092,7 @@ handle_mount(const struct ipc_request_msg *req)
   }
   uint64 vol_blocks = brep.data[0];
 
-  if(bcache_init(&bc, bbufs, FAT32_NBUF, blk_cap) < 0){
+  if(bcache_init(&bc, bbufs, NBUF, blk_cap) < 0){
     reply_status(req->rcvid, -1);
     return;
   }
@@ -1137,7 +1134,7 @@ handle_unmount(const struct ipc_request_msg *req)
     reply_status(req->rcvid, -1);
     return;
   }
-  for(int i = 0; i < FAT32_NNODE; i++){
+  for(int i = 0; i < NINODE; i++){
     if(ntable[i].used && ntable[i].vfs_refs > 0){
       reply_status(req->rcvid, -1);
       return;

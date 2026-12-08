@@ -15,7 +15,6 @@
 #define CPIO_HDR_LEN    110U
 #define CPIO_S_IFMT     0170000U
 #define CPIO_S_IFREG    0100000U
-#define NINITRAMFS_MAX  16
 
 #define CPIO_MAGIC_NEWC  "070701"
 #define CPIO_MAGIC_CRC   "070702"

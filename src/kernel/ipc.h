@@ -1,9 +1,9 @@
 #ifndef _KERNEL_IPC_H_
 #define _KERNEL_IPC_H_
 
-// Per-process and system-wide IPC limits
-#define NOIPC           16          // Max IPC capabilities per process
-#define NIPC_EP         64          // Max active IPC endpoints system-wide
+#include "param.h"
+
+// IPC message wire format limits
 #define IPC_MSG_WORDS   4           // Inline payload words (32 bytes)
 #define NIPC_GRANTS     4           // Max call-scoped memory grants per RPC
 
