@@ -1036,6 +1036,7 @@ main(int argc, char *argv[])
           rep.data[0] = vol_size;
           rep.data[1] = BLK_BSIZE;
           rep.data[2] = BLK_MAX_IO_BLOCKS;
+          rep.data[3] = req.badge;
         }
       }
       if(req.rcvid != 0)

@@ -1053,7 +1053,7 @@ handle_mount(const struct ipc_request_msg *req)
   memset(&brep, 0, sizeof(brep));
   breq.tag = BLK_OP_INFO;
   if(ipc_call(blk_cap, &breq, &brep) != EIPC_OK || brep.status < 0 ||
-     brep.data[1] != BSIZE){
+     brep.data[1] != BSIZE || brep.data[3] != req->data[0]){
     reply_status(req->rcvid, -1);
     return;
   }
