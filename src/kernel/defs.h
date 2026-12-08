@@ -97,8 +97,10 @@ int             vfs_write(struct vnode*, int, uint64, uint, uint);
 void            vfs_stat(struct vnode*, struct stat*);
 void            vfs_trunc(struct vnode*);
 
-// fs.c
-struct fs_ops*  xv6fs_get_fs_ops(void);
+// fs_ipc.c
+void            fs_ipc_init(void);
+int             fs_ipc_bind(int, struct ipc_endpoint *, uint64, uint64);
+struct fs_ops*  fs_ipc_get_fs_ops(void);
 
 // ext2.c
 struct fs_ops*  ext2_get_fs_ops(void);
@@ -112,12 +114,6 @@ void            kfree(void *);
 void            kinit(void);
 int             kref_inc(void *);
 int             kref_get(void *);
-
-// log.c
-void            initlog(int, struct superblock*);
-void            log_write(struct buf*);
-void            begin_op(void);
-void            end_op(void);
 
 // printf.c
 int             printf(char*, ...) __attribute__ ((format (printf, 1, 2)));

@@ -1,5 +1,5 @@
-// init: Bootstraps microkernel services (uartd, consoled, virtio_diskd, vfsd)
-// and launches the interactive shell.
+// init: Bootstraps microkernel services (uartd, consoled, virtio_diskd, xv6fsd,
+// vfsd) and launches the interactive shell.
 
 #include "kernel/types.h"
 #include "kernel/stat.h"
@@ -13,6 +13,7 @@
 #include "kernel/console_abi.h"
 #include "kernel/vfs_abi.h"
 #include "kernel/blk_abi.h"
+#include "kernel/fs_abi.h"
 #include "kernel/kfs_tmp.h"
 #include "user/user.h"
 #include "kernel/fcntl.h"
@@ -141,15 +142,17 @@ start_uartd(int uart_ep, int console_ep)
 }
 
 // Start consoled (/boot/consoled <recv_cap> <uart_cli> <vfs_notify>).
-// Consumes console_ep and uart_cli; returns console_cli or -1 on error.
+// Consumes console_ep and uart_cli; writes client send caps for vfsd and xv6fsd.
 static int
-start_consoled(int console_ep, int uart_cli, int vfs_ep)
+start_consoled(int console_ep, int uart_cli, int vfs_ep,
+               int *console_vfs_out, int *console_xv6_out)
 {
   int console_srv = ipc_cap_mint(console_ep, CAP_R, 0);
   int vfs_notify = ipc_cap_mint(vfs_ep, CAP_W, 0);
-  int console_cli = ipc_cap_mint(console_ep, CAP_W, 0);
+  int console_vfs = ipc_cap_mint(console_ep, CAP_W, 0);
+  int console_xv6 = ipc_cap_mint(console_ep, CAP_W, 0);
   ipc_close(console_ep);
-  if(console_srv < 0 || vfs_notify < 0 || console_cli < 0)
+  if(console_srv < 0 || vfs_notify < 0 || console_vfs < 0 || console_xv6 < 0)
     return -1;
 
   int args[3] = { console_srv, uart_cli, vfs_notify };
@@ -158,15 +161,17 @@ start_consoled(int console_ep, int uart_cli, int vfs_ep)
   ipc_close(console_srv);
   ipc_close(uart_cli);
   ipc_close(vfs_notify);
-  if(pid < 0 || wait_service_ping(console_cli, CONSOLE_OP_PING) < 0)
+  if(pid < 0 || wait_service_ping(console_vfs, CONSOLE_OP_PING) < 0)
     return -1;
 
-  return console_cli;
+  *console_vfs_out = console_vfs;
+  *console_xv6_out = console_xv6;
+  return 0;
 }
 
 // Start virtio_diskd (/boot/virtio_diskd <recv_cap> <dev_id>) on DEV_ID_BLK0,
-// bind the transitional bio.c bridge (running root fsinit + WAL recovery),
-// and drop the raw block send cap so normal user processes never inherit it.
+// bind the transitional bio.c raw block bridge (for remaining in-kernel ext2 /
+// fat32), and return the partition-isolated BLK_VOL_XV6 send cap for xv6fsd.
 static int
 start_virtio_diskd(int blk_ep)
 {
@@ -175,9 +180,10 @@ start_virtio_diskd(int blk_ep)
     return -1;
 
   int blk_srv = ipc_cap_mint(blk_ep, CAP_R, 0);
-  int blk_cli = ipc_cap_mint(blk_ep, CAP_W, BLK_VOL_RAW);
+  int blk_raw = ipc_cap_mint(blk_ep, CAP_W, BLK_VOL_RAW);
+  int blk_xv6 = ipc_cap_mint(blk_ep, CAP_W, BLK_VOL_XV6);
   ipc_close(blk_ep);
-  if(blk_srv < 0 || blk_cli < 0)
+  if(blk_srv < 0 || blk_raw < 0 || blk_xv6 < 0)
     return -1;
 
   int args[2] = { blk_srv, DEV_ID_BLK0 };
@@ -185,11 +191,37 @@ start_virtio_diskd(int blk_ep)
                           blk_srv, -1, -1, args, 2);
   ipc_close(blk_srv);
   if(pid < 0 || irq_grant(pid, blk_info.irq) < 0 ||
-     wait_service_ping(blk_cli, BLK_OP_PING) < 0 ||
-     kfs_cmd(KFS_BIND_BLK, blk_cli, 0, 0, 0) < 0)
+     wait_service_ping(blk_raw, BLK_OP_PING) < 0 ||
+     kfs_cmd(KFS_BIND_BLK, blk_raw, 0, 0, 0) < 0)
     return -1;
 
-  ipc_close(blk_cli);
+  ipc_close(blk_raw);
+  return blk_xv6;
+}
+
+// Start xv6fsd (/boot/xv6fsd <recv_cap> <blk_xv6_cli> <console_cli>),
+// bind the kernel fs_ipc bridge for FS_XV6 (mounting root + WAL recovery +
+// orphan reclaim), and drop the direct send cap so user apps never inherit it.
+static int
+start_xv6fsd(int xv6fs_ep, int blk_xv6, int console_xv6)
+{
+  int xv6fs_srv = ipc_cap_mint(xv6fs_ep, CAP_R, 0);
+  int xv6fs_cli = ipc_cap_mint(xv6fs_ep, CAP_W, 0);
+  ipc_close(xv6fs_ep);
+  if(xv6fs_srv < 0 || xv6fs_cli < 0)
+    return -1;
+
+  int args[3] = { xv6fs_srv, blk_xv6, console_xv6 };
+  int pid = spawn_service("/boot/xv6fsd", "xv6fsd",
+                          xv6fs_srv, blk_xv6, console_xv6, args, 3);
+  ipc_close(xv6fs_srv);
+  ipc_close(blk_xv6);
+  ipc_close(console_xv6);
+  if(pid < 0 || wait_service_ping(xv6fs_cli, FS_OP_PING) < 0 ||
+     kfs_cmd(KFS_BIND_FS, KFS_FS_XV6, xv6fs_cli, 0, 0) < 0)
+    return -1;
+
+  ipc_close(xv6fs_cli);
   return 0;
 }
 
@@ -226,22 +258,27 @@ bootstrap_core_services(void)
   int uart_ep = ipc_ep_create();
   int console_ep = ipc_ep_create();
   int blk_ep = ipc_ep_create();
+  int xv6fs_ep = ipc_ep_create();
   int vfs_ep = ipc_ep_create();
-  if(uart_ep < 0 || console_ep < 0 || blk_ep < 0 || vfs_ep < 0)
+  if(uart_ep < 0 || console_ep < 0 || blk_ep < 0 || xv6fs_ep < 0 || vfs_ep < 0)
     return -1;
 
   int uart_cli = start_uartd(uart_ep, console_ep);
   if(uart_cli < 0)
     return -1;
 
-  int console_cli = start_consoled(console_ep, uart_cli, vfs_ep);
-  if(console_cli < 0)
+  int console_vfs = -1, console_xv6 = -1;
+  if(start_consoled(console_ep, uart_cli, vfs_ep, &console_vfs, &console_xv6) < 0)
     return -1;
 
-  if(start_virtio_diskd(blk_ep) < 0)
+  int blk_xv6 = start_virtio_diskd(blk_ep);
+  if(blk_xv6 < 0)
     return -1;
 
-  if(start_vfsd(vfs_ep, console_cli) < 0)
+  if(start_xv6fsd(xv6fs_ep, blk_xv6, console_xv6) < 0)
+    return -1;
+
+  if(start_vfsd(vfs_ep, console_vfs) < 0)
     return -1;
 
   close_all_except(CAP_VFSD, -1, -1);

@@ -15,12 +15,11 @@ COMMON_OBJS = \
   $K/sysproc.o \
   $K/bio.o \
   $K/block.o \
-  $K/fs.o \
+  $K/fs_ipc.o \
   $K/ext2.o \
   $K/fat32.o \
   $K/vnode.o \
   $K/vfs.o \
-  $K/log.o \
   $K/sleeplock.o \
   $K/kfs_tmp.o \
   $K/exec.o \

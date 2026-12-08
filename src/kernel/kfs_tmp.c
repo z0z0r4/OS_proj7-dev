@@ -77,14 +77,38 @@ do_kfs_bind_blk(int cap)
   kblk_bridge.badge = badge;
   kblk_bridge.ready = 1;
   release(&kblk_bridge.lock);
+  return 0;
+}
 
-  // Mount the root xv6fs volume (superblock, WAL recovery, orphan reclaim)
-  // now that user-space virtio_diskd owns DEV_ID_BLK0, and bind init's cwd.
-  if(vfs_mount_root() < 0)
-    panic("do_kfs_bind_blk: vfs_mount_root");
-  self->cwd = vfs_root();
-  if(self->cwd == 0)
-    panic("do_kfs_bind_blk: vfs_root");
+static int
+do_kfs_bind_fs(int fstype, int cap)
+{
+  _Static_assert(KFS_FS_XV6 == FS_XV6, "KFS_FS_XV6 mismatch");
+  _Static_assert(KFS_FS_EXT2 == FS_EXT2, "KFS_FS_EXT2 mismatch");
+  _Static_assert(KFS_FS_FAT32 == FS_FAT32, "KFS_FS_FAT32 mismatch");
+
+  struct proc *self = myproc();
+  if(self != initproc)
+    return -1;
+
+  struct ipc_endpoint *ep = 0;
+  uint64 ep_gen = 0;
+  uint64 badge = 0;
+  if(ipc_cap_resolve(self, cap, CAP_W, &ep, &ep_gen, &badge) != EIPC_OK)
+    return -1;
+
+  if(fs_ipc_bind(fstype, ep, ep_gen, badge) < 0)
+    return -1;
+
+  if(fstype == KFS_FS_XV6){
+    // Mount the root xv6fs volume (superblock, WAL recovery, orphan reclaim)
+    // via user-space xv6fsd, and bind init's cwd.
+    if(vfs_mount_root() < 0)
+      panic("do_kfs_bind_fs: vfs_mount_root");
+    self->cwd = vfs_root();
+    if(self->cwd == 0)
+      panic("do_kfs_bind_fs: vfs_root");
+  }
   return 0;
 }
 
@@ -320,6 +344,9 @@ sys_kfs_cmd(void)
 
   if(op == KFS_BIND_BLK)
     return (uint64)do_kfs_bind_blk((int)a1);
+
+  if(op == KFS_BIND_FS)
+    return (uint64)do_kfs_bind_fs((int)a1, (int)a2);
 
   if(op == KFS_BIND){
     if(!(self->flags & PFLAG_SERVICE))

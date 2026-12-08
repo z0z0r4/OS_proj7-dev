@@ -39,7 +39,7 @@ vfs_fsops(enum fs_type fstype)
 {
   switch(fstype){
   case FS_XV6:
-    return xv6fs_get_fs_ops();
+    return fs_ipc_get_fs_ops();
   case FS_EXT2:
     return ext2_get_fs_ops();
   case FS_FAT32:
@@ -52,17 +52,18 @@ vfs_fsops(enum fs_type fstype)
 void
 vfsinit(void)
 {
+  fs_ipc_init();
   initlock(&mtable.lock, "mtable");
   initsleeplock(&mtable.oplock, "mountop");
   memset(mtable.mount, 0, sizeof(mtable.mount));
 }
 
-// Mount the root xv6fs volume once the user-space block driver is bound.
+// Mount the root xv6fs volume once user-space xv6fsd is bound.
 int
 vfs_mount_root(void)
 {
   struct mount *root = &mtable.mount[0];
-  struct fs_ops *ops = xv6fs_get_fs_ops();
+  struct fs_ops *ops = fs_ipc_get_fs_ops();
 
   acquiresleep(&mtable.oplock);
   acquire(&mtable.lock);
