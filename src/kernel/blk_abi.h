@@ -13,7 +13,8 @@
 //   BLK_OP_PING  : initialize hardware & verify driver ready; resp.status = 0
 //   BLK_OP_INFO  : resp.data[0] = volume capacity in BLK_BSIZE blocks,
 //                  resp.data[1] = BLK_BSIZE,
-//                  resp.data[2] = BLK_MAX_IO_BLOCKS
+//                  resp.data[2] = BLK_MAX_IO_BLOCKS,
+//                  resp.data[3] = volume badge / logical dev id
 //   BLK_OP_READ  : req.data[0] = start blockno, req.data[1] = nblocks
 //                  grant[0] (W): caller buffer (>= nblocks * BLK_BSIZE bytes)
 //                  resp.status = bytes read (>= 0) or < 0 on error
