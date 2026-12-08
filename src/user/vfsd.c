@@ -32,9 +32,10 @@
 #define NPIPE       64
 #define PIPESIZE    512
 #define STAGE_SZ    4096
-#define NMOUNT      8
-#define NVNODE      (NINODE * 3)
-#define NEXEC_SLOT  16
+#define NMOUNT               8
+#define NVNODE               (NINODE * 3)
+#define NEXEC_SLOT           16
+#define UMOUNT_DRAIN_BUDGET  12
 
 enum fs_type {
   FS_NONE  = 0,
@@ -73,6 +74,10 @@ struct mount {
   struct vnode    *mountpoint;
   struct vnode    *parent;
   struct vnode    *root;
+  uint64           close_gen;
+  uint64           last_drain_gen;
+  int              drain_armed;
+  int              drain_budget;
 };
 
 enum vf_type {
@@ -786,8 +791,11 @@ vfile_close(int vf_idx)
   if(copy.type == VF_PIPE){
     pipe_close_end(copy.pipe_id, copy.writable);
   } else if(copy.type == VF_INODE || copy.type == VF_CONSOLE){
-    if(copy.vp != 0)
+    if(copy.vp != 0){
+      if(copy.vp->mnt != 0)
+        copy.vp->mnt->close_gen++;
       vput(copy.vp);
+    }
   }
 }
 
@@ -907,8 +915,39 @@ skipelem(char *path, char *name)
   return path;
 }
 
+static int
+pid_holds_fd_on_mount(int pid, const struct mount *mnt)
+{
+  struct vfs_proc *pr = find_proc(pid);
+  if(pr == 0 || mnt == 0)
+    return 0;
+  for(int fd = 0; fd < NOFILE; fd++){
+    int vf_idx = pr->ofile[fd];
+    if(vf_idx >= 0 && vfiles[vf_idx].vp != 0 && vfiles[vf_idx].vp->mnt == mnt)
+      return 1;
+  }
+  return 0;
+}
+
+static int
+mount_only_other_fds_busy(const struct mount *mnt, int caller_pid)
+{
+  if(mnt == 0 || pid_holds_fd_on_mount(caller_pid, mnt))
+    return 0;
+  for(int i = 0; i < NPROC; i++){
+    if(procs[i].used && procs[i].cwd != 0 && procs[i].cwd->mnt == mnt)
+      return 0;
+  }
+  for(int i = 0; i < NEXEC_SLOT; i++){
+    if(exec_slots[i].used && exec_slots[i].vp != 0 && exec_slots[i].vp->mnt == mnt)
+      return 0;
+  }
+  return 1;
+}
+
 static struct vnode *
-namex(int pid, char *path, int nameiparent, char *name)
+namex_ext(int pid, char *path, int nameiparent, char *name,
+          int open_gate, int *eagain_out)
 {
   struct vnode *vp;
 
@@ -936,6 +975,15 @@ namex(int pid, char *path, int nameiparent, char *name)
     vput(vp);
     struct vnode *mroot = vfs_mounted_root(next);
     if(mroot != 0){
+      if(open_gate && mroot->mnt != 0 && mroot->mnt->drain_budget > 0 &&
+         !pid_holds_fd_on_mount(pid, mroot->mnt)){
+        mroot->mnt->drain_budget--;
+        if(eagain_out)
+          *eagain_out = 1;
+        vput(mroot);
+        vput(next);
+        return 0;
+      }
       vput(next);
       next = mroot;
     }
@@ -947,6 +995,12 @@ namex(int pid, char *path, int nameiparent, char *name)
     return 0;
   }
   return vp;
+}
+
+static struct vnode *
+namex(int pid, char *path, int nameiparent, char *name)
+{
+  return namex_ext(pid, path, nameiparent, name, 0, 0);
 }
 
 static struct vnode *
@@ -963,11 +1017,12 @@ vfs_nameiparent(int pid, char *path, char *name)
 }
 
 static struct vnode *
-vfs_create_path(int pid, char *path, short type,
-                short major, short minor, int open_existing)
+vfs_create_path_ext(int pid, char *path, short type,
+                    short major, short minor, int open_existing,
+                    int open_gate, int *eagain_out)
 {
   char name[DIRSIZ];
-  struct vnode *dp = vfs_nameiparent(pid, path, name);
+  struct vnode *dp = namex_ext(pid, path, 1, name, open_gate, eagain_out);
   if(dp == 0)
     return 0;
   if(namecmp(name, ".") == 0 || namecmp(name, "..") == 0 || dp->type != T_DIR){
@@ -977,6 +1032,13 @@ vfs_create_path(int pid, char *path, short type,
   struct vnode *vp = fs_create(dp, name, type, major, minor, open_existing);
   vput(dp);
   return vp;
+}
+
+static struct vnode *
+vfs_create_path(int pid, char *path, short type,
+                short major, short minor, int open_existing)
+{
+  return vfs_create_path_ext(pid, path, type, major, minor, open_existing, 0, 0);
 }
 
 static int
@@ -1174,6 +1236,13 @@ vfs_do_umount(int pid, char *path)
   mnt->state = MOUNT_UNMOUNTING;
   if(vfs_mount_busy(mnt)){
     mnt->state = MOUNTED;
+    if(mnt->drain_budget == 0 &&
+       (!mnt->drain_armed || mnt->close_gen != mnt->last_drain_gen) &&
+       mount_only_other_fds_busy(mnt, pid)){
+      mnt->drain_budget = UMOUNT_DRAIN_BUDGET;
+      mnt->last_drain_gen = mnt->close_gen;
+      mnt->drain_armed = 1;
+    }
     vput(mp);
     vput(parent);
     return -1;
@@ -1456,10 +1525,12 @@ handle_open(const struct ipc_request_msg *req)
   }
 
   struct vnode *vn = 0;
+  int eagain = 0;
   if(omode & O_CREATE){
-    vn = vfs_create_path(pid, path, T_FILE, 0, 0, 1);
+    vn = vfs_create_path_ext(pid, path, T_FILE, 0, 0, 1, 1, &eagain);
   } else {
-    vn = vfs_namei(pid, path);
+    char lname[DIRSIZ];
+    vn = namex_ext(pid, path, 0, lname, 1, &eagain);
     if(vn != 0 && vn->type == T_DIR && omode != O_RDONLY){
       vput(vn);
       vn = 0;
@@ -1469,7 +1540,7 @@ handle_open(const struct ipc_request_msg *req)
   if(vn == 0){
     vp->ofile[fd] = -1;
     vfiles[vf_idx].refcnt = 0;
-    reply_status(req->rcvid, -1, 0);
+    reply_status(req->rcvid, eagain ? VFS_EAGAIN : -1, 0);
     return;
   }
 

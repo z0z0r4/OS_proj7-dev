@@ -25,9 +25,12 @@ open(const char *path, int omode)
   grant.len = MAXPATH;
   grant.flags = IPC_GRANT_R;
 
-  if(ipc_call_grant(CAP_VFSD, &req, &resp, &grant, 1) != EIPC_OK)
-    return -1;
-  return resp.status;
+  for(;;){
+    if(ipc_call_grant(CAP_VFSD, &req, &resp, &grant, 1) != EIPC_OK)
+      return -1;
+    if(resp.status != VFS_EAGAIN)
+      return resp.status;
+  }
 }
 
 int

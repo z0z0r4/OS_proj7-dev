@@ -21,6 +21,9 @@
 #define VFS_OP_MOUNT          14
 #define VFS_OP_UMOUNT         15
 
+// Transient open backoff status when a mount is draining active readers for umount
+#define VFS_EAGAIN            (-2)
+
 // Async notification bit sent by consoled -> vfsd when console input arrives
 #define VFS_NOTIFY_CONSOLE_RX (1ULL << 0)
 
