@@ -40,9 +40,8 @@ vfs_fsops(enum fs_type fstype)
   switch(fstype){
   case FS_XV6:
   case FS_EXT2:
-    return fs_ipc_get_fs_ops();
   case FS_FAT32:
-    return fat32_get_fs_ops();
+    return fs_ipc_get_fs_ops();
   default:
     return 0;
   }

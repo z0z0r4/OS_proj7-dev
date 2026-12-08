@@ -1,5 +1,5 @@
 // init: Bootstraps microkernel services (uartd, consoled, virtio_diskd, xv6fsd,
-// ext2d, vfsd) and launches the interactive shell.
+// ext2d, fat32d, vfsd) and launches the interactive shell.
 
 #include "kernel/types.h"
 #include "kernel/stat.h"
@@ -170,10 +170,9 @@ start_consoled(int console_ep, int uart_cli, int vfs_ep,
 }
 
 // Start virtio_diskd (/boot/virtio_diskd <recv_cap> <dev_id>) on DEV_ID_BLK0,
-// bind the transitional bio.c raw block bridge (for remaining in-kernel fat32),
-// and mint partition-isolated volume send caps for xv6fsd and ext2d.
+// and mint partition-isolated volume send caps for xv6fsd, ext2d, and fat32d.
 static int
-start_virtio_diskd(int blk_ep, int *blk_xv6_out, int *blk_ext2_out)
+start_virtio_diskd(int blk_ep, int *blk_xv6_out, int *blk_ext2_out, int *blk_fat32_out)
 {
   struct dev_info blk_info;
   if(devinfo(DEV_ID_BLK0, &blk_info) < 0)
@@ -183,8 +182,9 @@ start_virtio_diskd(int blk_ep, int *blk_xv6_out, int *blk_ext2_out)
   int blk_raw = ipc_cap_mint(blk_ep, CAP_W, BLK_VOL_RAW);
   int blk_xv6 = ipc_cap_mint(blk_ep, CAP_W, BLK_VOL_XV6);
   int blk_ext2 = ipc_cap_mint(blk_ep, CAP_W, BLK_VOL_EXT2);
+  int blk_fat32 = ipc_cap_mint(blk_ep, CAP_W, BLK_VOL_FAT32);
   ipc_close(blk_ep);
-  if(blk_srv < 0 || blk_raw < 0 || blk_xv6 < 0 || blk_ext2 < 0)
+  if(blk_srv < 0 || blk_raw < 0 || blk_xv6 < 0 || blk_ext2 < 0 || blk_fat32 < 0)
     return -1;
 
   int args[2] = { blk_srv, DEV_ID_BLK0 };
@@ -199,6 +199,7 @@ start_virtio_diskd(int blk_ep, int *blk_xv6_out, int *blk_ext2_out)
   ipc_close(blk_raw);
   *blk_xv6_out = blk_xv6;
   *blk_ext2_out = blk_ext2;
+  *blk_fat32_out = blk_fat32;
   return 0;
 }
 
@@ -279,14 +280,17 @@ bootstrap_core_services(void)
   if(start_consoled(console_ep, uart_cli, vfs_ep, &console_vfs, &console_xv6) < 0)
     return -1;
 
-  int blk_xv6 = -1, blk_ext2 = -1;
-  if(start_virtio_diskd(blk_ep, &blk_xv6, &blk_ext2) < 0)
+  int blk_xv6 = -1, blk_ext2 = -1, blk_fat32 = -1;
+  if(start_virtio_diskd(blk_ep, &blk_xv6, &blk_ext2, &blk_fat32) < 0)
     return -1;
 
   if(start_fsd("/boot/xv6fsd", "xv6fsd", blk_xv6, console_xv6, KFS_FS_XV6) < 0)
     return -1;
 
   if(start_fsd("/boot/ext2d", "ext2d", blk_ext2, -1, KFS_FS_EXT2) < 0)
+    return -1;
+
+  if(start_fsd("/boot/fat32d", "fat32d", blk_fat32, -1, KFS_FS_FAT32) < 0)
     return -1;
 
   if(start_vfsd(vfs_ep, console_vfs) < 0)

@@ -102,9 +102,6 @@ void            fs_ipc_init(void);
 int             fs_ipc_bind(int, struct ipc_endpoint *, uint64, uint64);
 struct fs_ops*  fs_ipc_get_fs_ops(void);
 
-// fat32.c
-struct fs_ops*  fat32_get_fs_ops(void);
-
 // kalloc.c
 void*           kalloc(void);
 void            kfree(void *);

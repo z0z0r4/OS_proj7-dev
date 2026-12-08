@@ -16,7 +16,6 @@ COMMON_OBJS = \
   $K/bio.o \
   $K/block.o \
   $K/fs_ipc.o \
-  $K/fat32.o \
   $K/vnode.o \
   $K/vfs.o \
   $K/sleeplock.o \
