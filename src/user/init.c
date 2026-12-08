@@ -1,5 +1,5 @@
 // init: Bootstraps microkernel services (uartd, consoled, virtio_diskd, xv6fsd,
-// vfsd) and launches the interactive shell.
+// ext2d, vfsd) and launches the interactive shell.
 
 #include "kernel/types.h"
 #include "kernel/stat.h"
@@ -170,10 +170,10 @@ start_consoled(int console_ep, int uart_cli, int vfs_ep,
 }
 
 // Start virtio_diskd (/boot/virtio_diskd <recv_cap> <dev_id>) on DEV_ID_BLK0,
-// bind the transitional bio.c raw block bridge (for remaining in-kernel ext2 /
-// fat32), and return the partition-isolated BLK_VOL_XV6 send cap for xv6fsd.
+// bind the transitional bio.c raw block bridge (for remaining in-kernel fat32),
+// and mint partition-isolated volume send caps for xv6fsd and ext2d.
 static int
-start_virtio_diskd(int blk_ep)
+start_virtio_diskd(int blk_ep, int *blk_xv6_out, int *blk_ext2_out)
 {
   struct dev_info blk_info;
   if(devinfo(DEV_ID_BLK0, &blk_info) < 0)
@@ -182,8 +182,9 @@ start_virtio_diskd(int blk_ep)
   int blk_srv = ipc_cap_mint(blk_ep, CAP_R, 0);
   int blk_raw = ipc_cap_mint(blk_ep, CAP_W, BLK_VOL_RAW);
   int blk_xv6 = ipc_cap_mint(blk_ep, CAP_W, BLK_VOL_XV6);
+  int blk_ext2 = ipc_cap_mint(blk_ep, CAP_W, BLK_VOL_EXT2);
   ipc_close(blk_ep);
-  if(blk_srv < 0 || blk_raw < 0 || blk_xv6 < 0)
+  if(blk_srv < 0 || blk_raw < 0 || blk_xv6 < 0 || blk_ext2 < 0)
     return -1;
 
   int args[2] = { blk_srv, DEV_ID_BLK0 };
@@ -196,32 +197,40 @@ start_virtio_diskd(int blk_ep)
     return -1;
 
   ipc_close(blk_raw);
-  return blk_xv6;
+  *blk_xv6_out = blk_xv6;
+  *blk_ext2_out = blk_ext2;
+  return 0;
 }
 
-// Start xv6fsd (/boot/xv6fsd <recv_cap> <blk_xv6_cli> <console_cli>),
-// bind the kernel fs_ipc bridge for FS_XV6 (mounting root + WAL recovery +
-// orphan reclaim), and drop the direct send cap so user apps never inherit it.
+// Spawn a user-space filesystem daemon (xv6fsd / ext2d / fat32d), verify
+// readiness via FS_OP_PING, bind its endpoint to the kernel fs_ipc router for
+// kfs_fstype, and drop the client send cap so user processes never inherit it.
 static int
-start_xv6fsd(int xv6fs_ep, int blk_xv6, int console_xv6)
+start_fsd(const char *path, const char *name,
+          int blk_cap, int console_cap, int kfs_fstype)
 {
-  int xv6fs_srv = ipc_cap_mint(xv6fs_ep, CAP_R, 0);
-  int xv6fs_cli = ipc_cap_mint(xv6fs_ep, CAP_W, 0);
-  ipc_close(xv6fs_ep);
-  if(xv6fs_srv < 0 || xv6fs_cli < 0)
+  int fs_ep = ipc_ep_create();
+  if(fs_ep < 0)
     return -1;
 
-  int args[3] = { xv6fs_srv, blk_xv6, console_xv6 };
-  int pid = spawn_service("/boot/xv6fsd", "xv6fsd",
-                          xv6fs_srv, blk_xv6, console_xv6, args, 3);
-  ipc_close(xv6fs_srv);
-  ipc_close(blk_xv6);
-  ipc_close(console_xv6);
-  if(pid < 0 || wait_service_ping(xv6fs_cli, FS_OP_PING) < 0 ||
-     kfs_cmd(KFS_BIND_FS, KFS_FS_XV6, xv6fs_cli, 0, 0) < 0)
+  int fs_srv = ipc_cap_mint(fs_ep, CAP_R, 0);
+  int fs_cli = ipc_cap_mint(fs_ep, CAP_W, 0);
+  ipc_close(fs_ep);
+  if(fs_srv < 0 || fs_cli < 0)
     return -1;
 
-  ipc_close(xv6fs_cli);
+  int args[3] = { fs_srv, blk_cap, console_cap };
+  int nargs = (console_cap >= 0) ? 3 : 2;
+  int pid = spawn_service(path, name, fs_srv, blk_cap, console_cap, args, nargs);
+  ipc_close(fs_srv);
+  ipc_close(blk_cap);
+  if(console_cap >= 0)
+    ipc_close(console_cap);
+  if(pid < 0 || wait_service_ping(fs_cli, FS_OP_PING) < 0 ||
+     kfs_cmd(KFS_BIND_FS, kfs_fstype, fs_cli, 0, 0) < 0)
+    return -1;
+
+  ipc_close(fs_cli);
   return 0;
 }
 
@@ -258,9 +267,8 @@ bootstrap_core_services(void)
   int uart_ep = ipc_ep_create();
   int console_ep = ipc_ep_create();
   int blk_ep = ipc_ep_create();
-  int xv6fs_ep = ipc_ep_create();
   int vfs_ep = ipc_ep_create();
-  if(uart_ep < 0 || console_ep < 0 || blk_ep < 0 || xv6fs_ep < 0 || vfs_ep < 0)
+  if(uart_ep < 0 || console_ep < 0 || blk_ep < 0 || vfs_ep < 0)
     return -1;
 
   int uart_cli = start_uartd(uart_ep, console_ep);
@@ -271,11 +279,14 @@ bootstrap_core_services(void)
   if(start_consoled(console_ep, uart_cli, vfs_ep, &console_vfs, &console_xv6) < 0)
     return -1;
 
-  int blk_xv6 = start_virtio_diskd(blk_ep);
-  if(blk_xv6 < 0)
+  int blk_xv6 = -1, blk_ext2 = -1;
+  if(start_virtio_diskd(blk_ep, &blk_xv6, &blk_ext2) < 0)
     return -1;
 
-  if(start_xv6fsd(xv6fs_ep, blk_xv6, console_xv6) < 0)
+  if(start_fsd("/boot/xv6fsd", "xv6fsd", blk_xv6, console_xv6, KFS_FS_XV6) < 0)
+    return -1;
+
+  if(start_fsd("/boot/ext2d", "ext2d", blk_ext2, -1, KFS_FS_EXT2) < 0)
     return -1;
 
   if(start_vfsd(vfs_ep, console_vfs) < 0)
