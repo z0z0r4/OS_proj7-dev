@@ -1,7 +1,23 @@
-#define NPROC_SVC     8  // reserved process slots for microkernel services
-#define NPROC_USER   64  // maximum number of ordinary user processes
-#define NPROC        (NPROC_SVC + NPROC_USER)  // total process table slots
-#define NCPU          8  // maximum number of CPUs
-#define MAXARG       32  // max exec arguments
-#define MAXPATH      128 // maximum program/argument path length
-#define USERSTACK    1   // user stack pages
+#ifndef _KERNEL_PARAM_H_
+#define _KERNEL_PARAM_H_
+
+// Process, CPU, and user execution limits
+#define NPROC_SVC       8                  // reserved process slots for microkernel services
+#define NPROC_USER     64                  // maximum number of ordinary user processes
+#define NPROC          (NPROC_SVC + NPROC_USER) // total process table slots
+#define NPROCNAME      16                  // max process name length (including NUL)
+#define NCPU            8                  // maximum number of CPUs
+#define MAXARG         32                  // max exec arguments
+#define MAXPATH       128                  // maximum program/argument path length
+#define USERSTACK       1                  // user stack pages
+
+// Microkernel IPC, IRQ, device-mapping, and boot-archive limits
+#define NOIPC          16                  // max IPC capabilities per process
+#define NIPC_EP        64                  // max active IPC endpoints system-wide
+#define NIRQ           64                  // system-wide IRQ routing table slots
+#define NDEVMAP         8                  // max concurrent user-space MMIO mappings per process
+#define NPMEM           8                  // max concurrent pinned physical memory mappings per process
+#define PMEM_MAX_PAGES 64                  // max total pinned physical pages per process (256 KiB)
+#define NINITRAMFS_MAX 16                  // max /boot/* entries in embedded initramfs archive
+
+#endif // _KERNEL_PARAM_H_
