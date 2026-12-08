@@ -1,7 +1,7 @@
 #include "kernel/types.h"
-#include "kernel/stat.h"
+#include "include/stat.h"
 #include "user/user.h"
-#include "kernel/fcntl.h"
+#include "include/fcntl.h"
 
 #define BUFSIZE 512
 #define TOTAL (1024 * 1024)

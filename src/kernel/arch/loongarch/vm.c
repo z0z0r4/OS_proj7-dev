@@ -5,7 +5,6 @@
 #include "loongarch.h"
 #include "defs.h"
 #include "spinlock.h"
-#include "fs.h"
 #include "proc.h"
 
 pagetable_t kernel_pagetable;

@@ -1,10 +1,10 @@
-#ifndef _KERNEL_VFS_ABI_H_
-#define _KERNEL_VFS_ABI_H_
+#ifndef _ABI_VFS_ABI_H_
+#define _ABI_VFS_ABI_H_
 
 // Well-known capability slot inherited by user processes for central vfsd
 #define CAP_VFSD              15
 
-// POSIX FD opcodes (client -> vfsd via CAP_VFSD)
+// POSIX FD & namespace opcodes (client -> vfsd via CAP_VFSD)
 #define VFS_OP_OPEN           1
 #define VFS_OP_READ           2
 #define VFS_OP_WRITE          3
@@ -13,8 +13,18 @@
 #define VFS_OP_FSTAT          6
 #define VFS_OP_PIPE           7
 #define VFS_OP_PING           8
+#define VFS_OP_CHDIR          9
+#define VFS_OP_MKDIR          10
+#define VFS_OP_MKNOD          11
+#define VFS_OP_UNLINK         12
+#define VFS_OP_LINK           13
+#define VFS_OP_MOUNT          14
+#define VFS_OP_UMOUNT         15
+
+// Transient open backoff status when a mount is draining active readers for umount
+#define VFS_EAGAIN            (-2)
 
 // Async notification bit sent by consoled -> vfsd when console input arrives
 #define VFS_NOTIFY_CONSOLE_RX (1ULL << 0)
 
-#endif // _KERNEL_VFS_ABI_H_
+#endif // _ABI_VFS_ABI_H_

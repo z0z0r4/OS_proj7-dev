@@ -4,7 +4,6 @@
 #include "memlayout.h"
 #include "riscv.h"
 #include "spinlock.h"
-#include "sleeplock.h"
 #include "defs.h"
 #include "devdrv.h"
 

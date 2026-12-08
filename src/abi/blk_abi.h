@@ -1,5 +1,5 @@
-#ifndef _KERNEL_BLK_ABI_H_
-#define _KERNEL_BLK_ABI_H_
+#ifndef _ABI_BLK_ABI_H_
+#define _ABI_BLK_ABI_H_
 
 // Logical block and hardware sector sizes (bytes)
 #define BLK_BSIZE           1024U
@@ -9,7 +9,7 @@
 // exercising scatter-gather DMA across non-contiguous pmem_alloc() pages).
 #define BLK_MAX_IO_BLOCKS   8U
 
-// Block driver IPC opcodes (FS service or kernel bio bridge -> virtio_diskd)
+// Block driver IPC opcodes (FS service -> virtio_diskd)
 //   BLK_OP_PING  : initialize hardware & verify driver ready; resp.status = 0
 //   BLK_OP_INFO  : resp.data[0] = volume capacity in BLK_BSIZE blocks,
 //                  resp.data[1] = BLK_BSIZE,
@@ -32,4 +32,4 @@
 #define BLK_VOL_EXT2        2UL
 #define BLK_VOL_FAT32       3UL
 
-#endif // _KERNEL_BLK_ABI_H_
+#endif // _ABI_BLK_ABI_H_

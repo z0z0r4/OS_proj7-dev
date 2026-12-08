@@ -1,18 +1,18 @@
-#ifndef _KERNEL_FS_ABI_H_
-#define _KERNEL_FS_ABI_H_
+#ifndef _ABI_FS_ABI_H_
+#define _ABI_FS_ABI_H_
 
 // Maximum single path-component name length accepted over FS IPC (bytes).
 // Covers xv6fs (DIRSIZ=14), ext2 (255), and FAT32 backends uniformly.
 #define FS_MAXNAME        255U
 
-// Filesystem backend IPC opcodes (VFS -> xv6fsd / ext2d / fat32d).
+// Filesystem backend IPC opcodes (vfsd -> xv6fsd / ext2d / fat32d).
 //
 // Reference-counting contract (exact nlookup model):
 //   - FS_OP_MOUNT (for root_inum), FS_OP_LOOKUP, FS_OP_CREATE, and
 //     FS_OP_MKNOD increment the backend's in-memory pin count (vfs_refs++)
 //     by 1 whenever they return status == 0.
-//   - VFS sends FS_OP_FORGET(inum, nlookup) when the corresponding vnode is
-//     evicted (or if VFS fails to attach the returned inum).
+//   - vfsd sends FS_OP_FORGET(inum, nlookup) when the corresponding vnode is
+//     evicted (or if vfsd fails to attach the returned inum).
 //   - While vfs_refs > 0, an unlinked node (nlink == 0) remains readable and
 //     writable until vfs_refs drops to 0, at which point the backend reclaims
 //     its on-disk storage.
@@ -67,4 +67,4 @@
 #define FS_OP_TRUNC       13
 #define FS_OP_FORGET      14
 
-#endif // _KERNEL_FS_ABI_H_
+#endif // _ABI_FS_ABI_H_

@@ -1,6 +1,6 @@
 #include "kernel/types.h"
-#include "kernel/stat.h"
-#include "kernel/fcntl.h"
+#include "include/stat.h"
+#include "include/fcntl.h"
 #include "user/user.h"
 
 char buf[512];

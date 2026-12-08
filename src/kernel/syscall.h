@@ -4,17 +4,10 @@
 #define SYS_wait               3
 #define SYS_kill               6
 #define SYS_exec               7
-#define SYS_chdir              9
 #define SYS_getpid            11
 #define SYS_sbrk              12
 #define SYS_pause             13
 #define SYS_uptime            14
-#define SYS_mknod             17
-#define SYS_unlink            18
-#define SYS_link              19
-#define SYS_mkdir             20
-#define SYS_mount             22
-#define SYS_umount            23
 #define SYS_ipc_ep_create     24
 #define SYS_ipc_cap_mint      25
 #define SYS_ipc_close         26
@@ -39,6 +32,6 @@
 #define SYS_irq_grant         45
 #define SYS_proc_hook_register   46
 #define SYS_proc_hook_unregister 47
-#define SYS_kfs_cmd              48
 #define SYS_pmem_alloc           49
 #define SYS_pmem_free            50
+#define SYS_exec_bind            51

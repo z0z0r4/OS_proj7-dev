@@ -1,22 +1,21 @@
 // init: Bootstraps microkernel services (uartd, consoled, virtio_diskd, xv6fsd,
-// ext2d, fat32d, vfsd) and launches the interactive shell.
+// ext2d, fat32d, vfsd) with least-privilege capabilities and launches sh.
 
 #include "kernel/types.h"
-#include "kernel/stat.h"
-#include "kernel/spinlock.h"
-#include "kernel/sleeplock.h"
-#include "kernel/fs.h"
-#include "kernel/file.h"
+#include "include/stat.h"
+#include "kernel/param.h"
+#include "include/fs_param.h"
+#include "include/fs.h"
+#include "include/file.h"
 #include "kernel/ipc.h"
 #include "kernel/devdrv.h"
-#include "kernel/uart_abi.h"
-#include "kernel/console_abi.h"
-#include "kernel/vfs_abi.h"
-#include "kernel/blk_abi.h"
-#include "kernel/fs_abi.h"
-#include "kernel/kfs_tmp.h"
+#include "abi/uart_abi.h"
+#include "abi/console_abi.h"
+#include "abi/vfs_abi.h"
+#include "abi/blk_abi.h"
+#include "abi/fs_abi.h"
 #include "user/user.h"
-#include "kernel/fcntl.h"
+#include "include/fcntl.h"
 
 char *argv[] = { "sh", 0 };
 
@@ -39,11 +38,21 @@ fmt_int(int val, char *buf)
   buf[n] = '\0';
 }
 
+static int
+should_keep_cap(int slot, const int *keep, int nkeep)
+{
+  for(int i = 0; i < nkeep; i++){
+    if(keep[i] == slot)
+      return 1;
+  }
+  return 0;
+}
+
 static void
-close_all_except(int k0, int k1, int k2)
+close_all_except_list(const int *keep, int nkeep)
 {
   for(int i = 0; i < NOIPC; i++){
-    if(i != k0 && i != k1 && i != k2)
+    if(!should_keep_cap(i, keep, nkeep))
       ipc_close(i);
   }
 }
@@ -86,21 +95,21 @@ place_cap_at_slot(int grant_cap, uint32 rights, uint64 badge, int target_slot)
 }
 
 // Spawn a PFLAG_SERVICE process running path with integer argv[1..nargs],
-// retaining only capability slots k0..k2 (-1 for unused) in the child.
+// retaining only capability slots in keep[0..nkeep-1] in the child.
 static int
 spawn_service(const char *path, const char *name,
-              int k0, int k1, int k2,
+              const int *keep, int nkeep,
               const int *args, int nargs)
 {
-  if(nargs < 0 || nargs > 4)
+  if(nargs < 0 || nargs > 8 || nkeep < 0 || nkeep > 8)
     return -1;
   int pid = fork_svc();
   if(pid < 0)
     return -1;
   if(pid == 0){
-    close_all_except(k0, k1, k2);
-    char bufs[4][12];
-    char *sargv[6];
+    close_all_except_list(keep, nkeep);
+    char bufs[8][12];
+    char *sargv[10];
     sargv[0] = (char *)name;
     for(int i = 0; i < nargs; i++){
       fmt_int(args[i], bufs[i]);
@@ -130,8 +139,7 @@ start_uartd(int uart_ep, int console_ep)
     return -1;
 
   int args[2] = { uart_srv, console_notify };
-  int pid = spawn_service("/boot/uartd", "uartd",
-                          uart_srv, console_notify, -1, args, 2);
+  int pid = spawn_service("/boot/uartd", "uartd", args, 2, args, 2);
   ipc_close(uart_srv);
   ipc_close(console_notify);
   if(pid < 0 || irq_grant(pid, uart_info.irq) < 0 ||
@@ -156,8 +164,7 @@ start_consoled(int console_ep, int uart_cli, int vfs_ep,
     return -1;
 
   int args[3] = { console_srv, uart_cli, vfs_notify };
-  int pid = spawn_service("/boot/consoled", "consoled",
-                          console_srv, uart_cli, vfs_notify, args, 3);
+  int pid = spawn_service("/boot/consoled", "consoled", args, 3, args, 3);
   ipc_close(console_srv);
   ipc_close(uart_cli);
   ipc_close(vfs_notify);
@@ -186,9 +193,10 @@ start_virtio_diskd(int blk_ep, int *blk_xv6_out, int *blk_ext2_out, int *blk_fat
   if(blk_srv < 0 || blk_xv6 < 0 || blk_ext2 < 0 || blk_fat32 < 0)
     return -1;
 
+  int keep[1] = { blk_srv };
   int args[2] = { blk_srv, DEV_ID_BLK0 };
   int pid = spawn_service("/boot/virtio_diskd", "virtio_diskd",
-                          blk_srv, -1, -1, args, 2);
+                          keep, 1, args, 2);
   ipc_close(blk_srv);
   if(pid < 0 || irq_grant(pid, blk_info.irq) < 0 ||
      wait_service_ping(blk_xv6, BLK_OP_PING) < 0)
@@ -201,11 +209,9 @@ start_virtio_diskd(int blk_ep, int *blk_xv6_out, int *blk_ext2_out, int *blk_fat
 }
 
 // Spawn a user-space filesystem daemon (xv6fsd / ext2d / fat32d), verify
-// readiness via FS_OP_PING, bind its endpoint to the kernel fs_ipc router for
-// kfs_fstype, and drop the client send cap so user processes never inherit it.
+// readiness via FS_OP_PING, and return its client send cap for vfsd.
 static int
-start_fsd(const char *path, const char *name,
-          int blk_cap, int console_cap, int kfs_fstype)
+start_fsd(const char *path, const char *name, int blk_cap, int console_cap)
 {
   int fs_ep = ipc_ep_create();
   if(fs_ep < 0)
@@ -219,35 +225,39 @@ start_fsd(const char *path, const char *name,
 
   int args[3] = { fs_srv, blk_cap, console_cap };
   int nargs = (console_cap >= 0) ? 3 : 2;
-  int pid = spawn_service(path, name, fs_srv, blk_cap, console_cap, args, nargs);
+  int pid = spawn_service(path, name, args, nargs, args, nargs);
   ipc_close(fs_srv);
   ipc_close(blk_cap);
   if(console_cap >= 0)
     ipc_close(console_cap);
-  if(pid < 0 || wait_service_ping(fs_cli, FS_OP_PING) < 0 ||
-     kfs_cmd(KFS_BIND_FS, kfs_fstype, fs_cli, 0, 0) < 0)
+  if(pid < 0 || wait_service_ping(fs_cli, FS_OP_PING) < 0){
+    ipc_close(fs_cli);
     return -1;
+  }
 
-  ipc_close(fs_cli);
-  return 0;
+  return fs_cli;
 }
 
-// Start vfsd (/boot/vfsd <recv_cap> <hook_cap> <console_cli>) and place the
-// inherited send-only capability at well-known slot CAP_VFSD (15).
+// Start vfsd (/boot/vfsd <recv_cap> <hook_cap> <console_cli> <xv6_cli>
+// <ext2_cli> <fat32_cli>), close all backend send caps in init so ordinary
+// processes never inherit them, and place CAP_VFSD at slot 15.
 static int
-start_vfsd(int vfs_ep, int console_cli)
+start_vfsd(int vfs_ep, int console_cli,
+           int xv6_cli, int ext2_cli, int fat32_cli)
 {
   int vfs_srv = ipc_cap_mint(vfs_ep, CAP_R, 0);
   int vfs_hook = ipc_cap_mint(vfs_ep, CAP_W, 0);
   if(vfs_srv < 0 || vfs_hook < 0)
     return -1;
 
-  int args[3] = { vfs_srv, vfs_hook, console_cli };
-  int pid = spawn_service("/boot/vfsd", "vfsd",
-                          vfs_srv, vfs_hook, console_cli, args, 3);
+  int args[6] = { vfs_srv, vfs_hook, console_cli, xv6_cli, ext2_cli, fat32_cli };
+  int pid = spawn_service("/boot/vfsd", "vfsd", args, 6, args, 6);
   ipc_close(vfs_srv);
   ipc_close(vfs_hook);
   ipc_close(console_cli);
+  ipc_close(xv6_cli);
+  ipc_close(ext2_cli);
+  ipc_close(fat32_cli);
   if(pid < 0)
     return -1;
 
@@ -281,19 +291,23 @@ bootstrap_core_services(void)
   if(start_virtio_diskd(blk_ep, &blk_xv6, &blk_ext2, &blk_fat32) < 0)
     return -1;
 
-  if(start_fsd("/boot/xv6fsd", "xv6fsd", blk_xv6, console_xv6, KFS_FS_XV6) < 0)
+  int xv6_cli = start_fsd("/boot/xv6fsd", "xv6fsd", blk_xv6, console_xv6);
+  if(xv6_cli < 0)
     return -1;
 
-  if(start_fsd("/boot/ext2d", "ext2d", blk_ext2, -1, KFS_FS_EXT2) < 0)
+  int ext2_cli = start_fsd("/boot/ext2d", "ext2d", blk_ext2, -1);
+  if(ext2_cli < 0)
     return -1;
 
-  if(start_fsd("/boot/fat32d", "fat32d", blk_fat32, -1, KFS_FS_FAT32) < 0)
+  int fat32_cli = start_fsd("/boot/fat32d", "fat32d", blk_fat32, -1);
+  if(fat32_cli < 0)
     return -1;
 
-  if(start_vfsd(vfs_ep, console_vfs) < 0)
+  if(start_vfsd(vfs_ep, console_vfs, xv6_cli, ext2_cli, fat32_cli) < 0)
     return -1;
 
-  close_all_except(CAP_VFSD, -1, -1);
+  int keep_vfs[1] = { CAP_VFSD };
+  close_all_except_list(keep_vfs, 1);
   return 0;
 }
 

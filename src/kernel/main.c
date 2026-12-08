@@ -21,14 +21,12 @@ main()
     kvminithart();   // turn on paging
     procinit();      // process table
     ipcinit();       // microkernel IPC endpoints
+    execinit();      // user-space ELF stream loader binding
     irqinit();       // user-space IRQ routing table
     trapinit();      // trap vectors
     trapinithart();  // install kernel trap vector
     hal_intr_init(); // set up interrupt controller
     hal_intr_inithart();
-    vinit();         // vnode table
-    kfs_tmp_init();  // temporary raw-vnode bridge for vfsd
-    vfsinit();       // virtual file system
     initramfsinit(); // read-only in-memory cpio boot archive
     userinit();      // first user process
     __sync_synchronize();

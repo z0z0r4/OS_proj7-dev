@@ -8,9 +8,9 @@
 
 #include "kernel/types.h"
 #include "kernel/ipc.h"
-#include "kernel/uart_abi.h"
-#include "kernel/console_abi.h"
-#include "kernel/vfs_abi.h"
+#include "abi/uart_abi.h"
+#include "abi/console_abi.h"
+#include "abi/vfs_abi.h"
 #include "user/user.h"
 
 #define C(x)           ((x) - '@')

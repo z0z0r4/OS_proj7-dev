@@ -5,7 +5,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "irq.h"
-#include "proc_hook_abi.h"
+#include "abi/proc_hook_abi.h"
 #include "defs.h"
 
 struct cpu cpus[NCPU];
@@ -300,10 +300,6 @@ userinit(void)
 
   p = allocproc(0);
   initproc = p;
-
-  // Root filesystem is mounted after user-space virtio_diskd binds DEV_ID_BLK0.
-  p->cwd = 0;
-
   p->state = RUNNABLE;
 
   release(&p->lock);
@@ -331,23 +327,6 @@ growproc(int n)
       sz = uvmdealloc(p->pagetable, sz, sz - dec);
   }
   p->sz = sz;
-  return 0;
-}
-
-struct vnode *
-proc_dup_cwd(int pid)
-{
-  if(pid <= 0)
-    return 0;
-  for(struct proc *p = proc; p < &proc[NPROC]; p++){
-    acquire(&p->lock);
-    if(p->state != UNUSED && p->pid == pid && p->cwd != 0){
-      struct vnode *vp = vdup(p->cwd);
-      release(&p->lock);
-      return vp;
-    }
-    release(&p->lock);
-  }
   return 0;
 }
 
@@ -533,21 +512,16 @@ do_fork(int svc_flags)
   // Cause fork to return 0 in the child.
   np->trapframe->a0 = 0;
 
-  np->cwd = p->cwd ? vdup(p->cwd) : 0;
   ipc_proc_fork(p, np);
 
   safestrcpy(np->name, p->name, sizeof(p->name));
 
   pid = np->pid;
 
-  // Release np->lock while np is still USED (unschedulable) before synchronous VFS hook.
+  // Release np->lock while np is still USED (unschedulable) before synchronous hook.
   release(&np->lock);
 
   if(proc_notify_fork(p->pid, pid) < 0){
-    if(np->cwd){
-      vput(np->cwd);
-      np->cwd = 0;
-    }
     ipc_proc_exit(np);
     acquire(&np->lock);
     freeproc(np);
@@ -609,16 +583,12 @@ kexit(int status)
   if(p == initproc)
     panic("init exiting");
 
-  // Reclaim any leaked proc_hook if the hook owner exits without unregistering.
+  // Reclaim any leaked proc_hook or exec loader binding if owner exits.
   do_proc_hook_unregister(p->pid);
+  exec_unbind_pid(p->pid);
 
-  // Notify user-space vfsd to close all open FDs before waking waiting parent.
+  // Notify subscribed user-space services before waking waiting parent.
   proc_notify_exit(p->pid);
-
-  if(p->cwd){
-    vput(p->cwd);
-    p->cwd = 0;
-  }
 
   ipc_proc_exit(p);
 
@@ -831,8 +801,6 @@ forkret(void)
     __sync_synchronize();
 
     // Bootstrap PID 1 directly from the in-memory initramfs archive.
-    // Root filesystem mount runs after /boot/init brings up virtio_diskd and
-    // xv6fsd and binds FS_XV6 via KFS_BIND_FS.
     p->trapframe->a0 = kexec("/boot/init", (char *[]){ "/init", 0 });
     if (p->trapframe->a0 == -1) {
       panic("exec");

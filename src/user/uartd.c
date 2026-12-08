@@ -8,8 +8,8 @@
 #include "kernel/types.h"
 #include "kernel/ipc.h"
 #include "kernel/devdrv.h"
-#include "kernel/uart_abi.h"
-#include "kernel/console_abi.h"
+#include "abi/uart_abi.h"
+#include "abi/console_abi.h"
 #include "user/user.h"
 
 #define RHR             0
