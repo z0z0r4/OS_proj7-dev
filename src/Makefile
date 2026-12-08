@@ -197,7 +197,7 @@ $(BUILD)/$U/usys.o: $(BUILD)/$U/usys.S
 
 INITRAMFS_CPIO = $(BUILD)/initramfs.cpio
 INITRAMFS_STAGE = $(BUILD)/initramfs_stage
-INITRAMFS_BINS = init uartd consoled vfsd virtio_diskd
+INITRAMFS_BINS = init uartd consoled vfsd virtio_diskd xv6fsd
 INITRAMFS_STAGED = $(addprefix $(INITRAMFS_STAGE)/, $(INITRAMFS_BINS))
 
 initramfs.cpio initramfs: $(INITRAMFS_CPIO)
@@ -233,6 +233,12 @@ $(BUILD)/$U/_bcachetest: $(BUILD)/$U/bcachetest.o $(BCACHE_LIB) $(ULIB) $(USER_L
 	$(LD) $(LDFLAGS) -T $(USER_LD) -o $@ $(BUILD)/$U/bcachetest.o $(BCACHE_LIB) $(ULIB)
 	$(OBJDUMP) -S $@ > $(BUILD)/$U/bcachetest.asm
 	$(OBJDUMP) -t $@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $(BUILD)/$U/bcachetest.sym
+
+$(BUILD)/$U/_xv6fsd: $(BUILD)/$U/xv6fsd.o $(BUILD)/$U/xv6fs_log.o $(BCACHE_LIB) $(ULIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(LD) $(LDFLAGS) -T $(USER_LD) -o $@ $(BUILD)/$U/xv6fsd.o $(BUILD)/$U/xv6fs_log.o $(BCACHE_LIB) $(ULIB)
+	$(OBJDUMP) -S $@ > $(BUILD)/$U/xv6fsd.asm
+	$(OBJDUMP) -t $@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $(BUILD)/$U/xv6fsd.sym
 
 $(MKFS): mkfs/mkfs.c $K/fs.h $K/param.h
 	@mkdir -p $(dir $@)
