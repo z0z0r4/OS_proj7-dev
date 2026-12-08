@@ -245,6 +245,7 @@ int             ipc_ep_retain_send(struct ipc_endpoint *, uint64);
 void            ipc_ep_release_send(struct ipc_endpoint *);
 int             ipc_kcall(struct ipc_endpoint *, uint64, uint64, const struct ipc_request_msg *, struct ipc_reply_msg *);
 int             ipc_kcall_grant(struct ipc_endpoint *, uint64, uint64, const struct ipc_request_msg *, struct ipc_reply_msg *, void *, uint32, uint16);
+int             ipc_kcall_ugrant(struct ipc_endpoint *, uint64, uint64, const struct ipc_request_msg *, struct ipc_reply_msg *, uint64, uint32, uint16);
 
 // irq.c
 void            irqinit(void);

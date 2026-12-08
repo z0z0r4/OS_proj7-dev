@@ -438,17 +438,27 @@ ipc_ep_release_send(struct ipc_endpoint *ep)
 // Non-interruptible synchronous kernel-originated RPC (sender_pid = 0).
 static void drain_and_clear_grants_locked(struct proc *self);
 
-// Synchronous kernel-originated RPC with an optional single kernel-buffer
-// memory grant (kbuf != 0 && klen > 0). Non-interruptible by user kill().
-int
-ipc_kcall_grant(struct ipc_endpoint *ep, uint64 ep_gen, uint64 badge,
-                const struct ipc_request_msg *req, struct ipc_reply_msg *resp,
-                void *kbuf, uint32 klen, uint16 kflags)
+// Synchronous kernel-originated RPC with an optional single memory grant.
+// When is_kgrant != 0, buf_va is a kernel buffer copied via uvm_copy_kbuf();
+// when is_kgrant == 0, buf_va is a user virtual address in myproc() copied via
+// uvm_copy_between(). Non-interruptible by user kill().
+static int
+ipc_kcall_grant_common(struct ipc_endpoint *ep, uint64 ep_gen, uint64 badge,
+                       const struct ipc_request_msg *req, struct ipc_reply_msg *resp,
+                       uint64 buf_va, uint32 len, uint16 flags, int is_kgrant)
 {
   if(ep == 0 || req == 0 || resp == 0)
     return EIPC_INVAL;
-  if(klen > 0 && (kbuf == 0 || (kflags & ~IPC_GRANT_ALL) != 0 || kflags == 0))
-    return EIPC_INVAL;
+  if(len > 0){
+    if((flags & ~IPC_GRANT_ALL) != 0 || flags == 0)
+      return EIPC_INVAL;
+    if(is_kgrant){
+      if(buf_va == 0)
+        return EIPC_INVAL;
+    } else if(buf_va >= MAXVA || (uint64)len > MAXVA - buf_va){
+      return EIPC_INVAL;
+    }
+  }
 
   struct proc *self = myproc();
   struct ipc_request_msg kmsg;
@@ -458,9 +468,9 @@ ipc_kcall_grant(struct ipc_endpoint *ep, uint64 ep_gen, uint64 badge,
   if(kmsg.tag == IPC_TAG_NOTIFY)
     return EIPC_INVAL;
   kmsg.badge = badge;
-  if(klen > 0){
-    kmsg.grant_len[0] = klen;
-    kmsg.grant_flags[0] = kflags;
+  if(len > 0){
+    kmsg.grant_len[0] = len;
+    kmsg.grant_flags[0] = flags;
   }
 
   acquire(&ep->lock);
@@ -474,12 +484,12 @@ ipc_kcall_grant(struct ipc_endpoint *ep, uint64 ep_gen, uint64 badge,
     lock_two_procs(self, srv);
     uint64 rcvid = bind_reply_caller_locked(srv, self);
 
-    if(klen > 0){
-      self->ipc_grants[0].va = (uint64)kbuf;
-      self->ipc_grants[0].len = klen;
-      self->ipc_grants[0].flags = kflags;
+    if(len > 0){
+      self->ipc_grants[0].va = buf_va;
+      self->ipc_grants[0].len = len;
+      self->ipc_grants[0].flags = flags;
       self->ipc_ngrants = 1;
-      self->ipc_kgrant = 1;
+      self->ipc_kgrant = is_kgrant ? 1 : 0;
     } else {
       self->ipc_ngrants = 0;
       self->ipc_kgrant = 0;
@@ -511,12 +521,12 @@ ipc_kcall_grant(struct ipc_endpoint *ep, uint64 ep_gen, uint64 badge,
   }
 
   acquire(&self->lock);
-  if(klen > 0){
-    self->ipc_grants[0].va = (uint64)kbuf;
-    self->ipc_grants[0].len = klen;
-    self->ipc_grants[0].flags = kflags;
+  if(len > 0){
+    self->ipc_grants[0].va = buf_va;
+    self->ipc_grants[0].len = len;
+    self->ipc_grants[0].flags = flags;
     self->ipc_ngrants = 1;
-    self->ipc_kgrant = 1;
+    self->ipc_kgrant = is_kgrant ? 1 : 0;
   } else {
     self->ipc_ngrants = 0;
     self->ipc_kgrant = 0;
@@ -541,10 +551,28 @@ ipc_kcall_grant(struct ipc_endpoint *ep, uint64 ep_gen, uint64 badge,
 }
 
 int
+ipc_kcall_grant(struct ipc_endpoint *ep, uint64 ep_gen, uint64 badge,
+                const struct ipc_request_msg *req, struct ipc_reply_msg *resp,
+                void *kbuf, uint32 klen, uint16 kflags)
+{
+  return ipc_kcall_grant_common(ep, ep_gen, badge, req, resp,
+                                (uint64)kbuf, klen, kflags, 1);
+}
+
+int
+ipc_kcall_ugrant(struct ipc_endpoint *ep, uint64 ep_gen, uint64 badge,
+                 const struct ipc_request_msg *req, struct ipc_reply_msg *resp,
+                 uint64 uva, uint32 ulen, uint16 uflags)
+{
+  return ipc_kcall_grant_common(ep, ep_gen, badge, req, resp,
+                                uva, ulen, uflags, 0);
+}
+
+int
 ipc_kcall(struct ipc_endpoint *ep, uint64 ep_gen, uint64 badge,
           const struct ipc_request_msg *req, struct ipc_reply_msg *resp)
 {
-  return ipc_kcall_grant(ep, ep_gen, badge, req, resp, 0, 0, 0);
+  return ipc_kcall_grant_common(ep, ep_gen, badge, req, resp, 0, 0, 0, 1);
 }
 
 // Close one capability slot of process p.
