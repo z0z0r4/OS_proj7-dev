@@ -178,6 +178,7 @@ tags: $(OBJS)
 	etags kernel/*.S kernel/*.c
 
 ULIB = $(BUILD)/$U/ulib.o $(BUILD)/$U/usys.o $(BUILD)/$U/printf.o $(BUILD)/$U/umalloc.o
+BCACHE_LIB = $(BUILD)/$U/bcache.o
 
 $(BUILD)/$U/_%: $(BUILD)/$U/%.o $(ULIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -225,6 +226,12 @@ $(BUILD)/$U/_forktest: $(BUILD)/$U/forktest.o $(ULIB)
 	@mkdir -p $(dir $@)
 	$(LD) $(LDFLAGS) -N -e main -Ttext 0 -o $@ $(BUILD)/$U/forktest.o $(BUILD)/$U/ulib.o $(BUILD)/$U/usys.o
 	$(OBJDUMP) -S $@ > $(BUILD)/$U/forktest.asm
+
+$(BUILD)/$U/_bcachetest: $(BUILD)/$U/bcachetest.o $(BCACHE_LIB) $(ULIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(LD) $(LDFLAGS) -T $(USER_LD) -o $@ $(BUILD)/$U/bcachetest.o $(BCACHE_LIB) $(ULIB)
+	$(OBJDUMP) -S $@ > $(BUILD)/$U/bcachetest.asm
+	$(OBJDUMP) -t $@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $(BUILD)/$U/bcachetest.sym
 
 $(MKFS): mkfs/mkfs.c $K/fs.h $K/param.h
 	@mkdir -p $(dir $@)
@@ -275,6 +282,7 @@ UPROGS=\
 	$(BUILD)/$U/_pmemtest\
 	$(BUILD)/$U/_constest\
 	$(BUILD)/$U/_fdtest\
+	$(BUILD)/$U/_bcachetest\
 
 EXT2_BLOCKS := $(shell awk '/^#define[[:space:]]+EXT2SIZE/{print $$3}' $K/param.h)
 
