@@ -27,8 +27,8 @@ main()
     hal_intr_init(); // set up interrupt controller
     hal_intr_inithart();
     binit();         // buffer cache
-    iinit();         // inode table
-    kfs_tmp_init();  // temporary raw-inode bridge for vfsd
+    vinit();         // vnode table
+    kfs_tmp_init();  // temporary raw-vnode bridge for vfsd
     vfsinit();       // virtual file system
     initramfsinit(); // read-only in-memory cpio boot archive
     userinit();      // first user process

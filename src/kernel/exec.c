@@ -43,10 +43,10 @@ mem_elf_read(void *ctx, uchar *dst, uint64 off, uint64 n)
 static int
 vfs_elf_read(void *ctx, uchar *dst, uint64 off, uint64 n)
 {
-  struct inode *ip = (struct inode *)ctx;
+  struct vnode *vp = (struct vnode *)ctx;
   if(off > 0xffffffffULL || n > 0xffffffffULL || off + n < off)
     return -1;
-  if(vfs_readi(ip, 0, (uint64)dst, (uint)off, (uint)n) != (int)n)
+  if(vfs_read(vp, 0, (uint64)dst, (uint)off, (uint)n) != (int)n)
     return -1;
   return 0;
 }
@@ -117,14 +117,12 @@ static int
 exec_load_from_vfs(struct proc *p, char *path,
                    pagetable_t *pt_out, uint64 *sz_out, uint64 *entry_out)
 {
-  struct inode *ip;
+  struct vnode *vp;
   struct elf_source src;
   int rc;
 
-  begin_op();
-
-  ip = namei(path);
-  if(ip == 0 && path[0] != '/'){
+  vp = vfs_namei(path);
+  if(vp == 0 && path[0] != '/'){
     // Bare command names (no '/') fall back to the root directory,
     // so programs installed in "/" work from any working directory.
     int i, slash = 0;
@@ -136,20 +134,16 @@ exec_load_from_vfs(struct proc *p, char *path,
     if(!slash && strlen(path) + 2 <= sizeof(rootpath)){
       rootpath[0] = '/';
       safestrcpy(rootpath + 1, path, sizeof(rootpath) - 1);
-      ip = namei(rootpath);
+      vp = vfs_namei(rootpath);
     }
   }
-  if(ip == 0){
-    end_op();
+  if(vp == 0)
     return -1;
-  }
 
-  ilock(ip);
   src.read_at = vfs_elf_read;
-  src.ctx = ip;
+  src.ctx = vp;
   rc = load_elf_image(p, &src, pt_out, sz_out, entry_out);
-  iunlockput(ip);
-  end_op();
+  vput(vp);
   return rc;
 }
 

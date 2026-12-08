@@ -300,8 +300,9 @@ userinit(void)
 
   p = allocproc(0);
   initproc = p;
-  
-  p->cwd = namei("/");
+
+  // Root filesystem is mounted after user-space virtio_diskd binds DEV_ID_BLK0.
+  p->cwd = 0;
 
   p->state = RUNNABLE;
 
@@ -333,7 +334,7 @@ growproc(int n)
   return 0;
 }
 
-struct inode *
+struct vnode *
 proc_dup_cwd(int pid)
 {
   if(pid <= 0)
@@ -341,9 +342,9 @@ proc_dup_cwd(int pid)
   for(struct proc *p = proc; p < &proc[NPROC]; p++){
     acquire(&p->lock);
     if(p->state != UNUSED && p->pid == pid && p->cwd != 0){
-      struct inode *ip = idup(p->cwd);
+      struct vnode *vp = vdup(p->cwd);
       release(&p->lock);
-      return ip;
+      return vp;
     }
     release(&p->lock);
   }
@@ -532,7 +533,7 @@ do_fork(int svc_flags)
   // Cause fork to return 0 in the child.
   np->trapframe->a0 = 0;
 
-  np->cwd = idup(p->cwd);
+  np->cwd = p->cwd ? vdup(p->cwd) : 0;
   ipc_proc_fork(p, np);
 
   safestrcpy(np->name, p->name, sizeof(p->name));
@@ -543,10 +544,10 @@ do_fork(int svc_flags)
   release(&np->lock);
 
   if(proc_notify_fork(p->pid, pid) < 0){
-    begin_op();
-    iput(np->cwd);
-    end_op();
-    np->cwd = 0;
+    if(np->cwd){
+      vput(np->cwd);
+      np->cwd = 0;
+    }
     ipc_proc_exit(np);
     acquire(&np->lock);
     freeproc(np);
@@ -614,10 +615,10 @@ kexit(int status)
   // Notify user-space vfsd to close all open FDs before waking waiting parent.
   proc_notify_exit(p->pid);
 
-  begin_op();
-  iput(p->cwd);
-  end_op();
-  p->cwd = 0;
+  if(p->cwd){
+    vput(p->cwd);
+    p->cwd = 0;
+  }
 
   ipc_proc_exit(p);
 

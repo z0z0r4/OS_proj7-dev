@@ -185,7 +185,7 @@ struct proc {
   pagetable_t pagetable;       // User page table
   struct trapframe *trapframe; // data page for trampoline.S
   struct context context;      // swtch() here to run process
-  struct inode *cwd;           // Current directory
+  struct vnode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
 
   // Microkernel IPC state

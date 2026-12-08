@@ -1,13 +1,9 @@
-// File system implementation.  Five layers:
-//   + Blocks: allocator for raw disk blocks.
-//   + Log: crash recovery for multi-step updates.
-//   + Files: inode allocator, reading, writing, metadata.
-//   + Directories: inode with special contents (list of other inodes!)
-//   + Names: paths like /usr/rtm/xv6/fs.c for convenient naming.
+// SPDX-License-Identifier: BSD-2-Clause
 //
-// This file contains the low-level file system manipulation
-// routines.  The (higher-level) system call implementations
-// are in sysfile.c.
+// Pure xv6fs filesystem backend.
+// Owns its superblock, block allocator, WAL transactions (log.c), and
+// private xv6_inode pool (with exact NDIRECT+1 block pointers).
+// Zero knowledge of other filesystems, mount tables, or VFS path walks.
 
 #include "types.h"
 #include "riscv.h"
@@ -15,36 +11,70 @@
 #include "param.h"
 #include "stat.h"
 #include "spinlock.h"
-#include "proc.h"
 #include "sleeplock.h"
 #include "fs.h"
 #include "buf.h"
-#include "file.h"
+#include "vfs.h"
 
 #define min(a, b) ((a) < (b) ? (a) : (b))
-// there should be one superblock per disk device, but we run with
-// only one device
-struct superblock sb; 
 
-// Read the super block.
+// xv6fs-private in-memory inode state attached via vp->fs_private.
+struct xv6_inode {
+  int used;
+  short nlink;
+  uint size;
+  uint addrs[NDIRECT + 1];   // 12 direct + 1 single-indirect
+};
+
+static struct {
+  struct spinlock lock;
+  struct xv6_inode inodes[NINODE];
+} xv6_itable;
+
+static struct superblock sb;
+static struct vnode_ops xv6_vnode_ops;
+static struct fs_ops xv6_fs_ops;
+
+static inline struct xv6_inode *
+xv6_priv(struct vnode *vp)
+{
+  return (struct xv6_inode *)vp->fs_private;
+}
+
+static struct xv6_inode *
+xv6_inode_alloc(void)
+{
+  acquire(&xv6_itable.lock);
+  for(int i = 0; i < NINODE; i++){
+    if(!xv6_itable.inodes[i].used){
+      memset(&xv6_itable.inodes[i], 0, sizeof(xv6_itable.inodes[i]));
+      xv6_itable.inodes[i].used = 1;
+      release(&xv6_itable.lock);
+      return &xv6_itable.inodes[i];
+    }
+  }
+  release(&xv6_itable.lock);
+  return 0;
+}
+
 static void
-readsb(int dev, struct superblock *sb)
+xv6_inode_free(struct xv6_inode *xi)
+{
+  if(xi == 0)
+    return;
+  acquire(&xv6_itable.lock);
+  memset(xi, 0, sizeof(*xi));
+  release(&xv6_itable.lock);
+}
+
+static void
+readsb(int dev, struct superblock *sbp)
 {
   struct buf *bp;
 
   bp = bread(dev, 1);
-  memmove(sb, bp->data, sizeof(*sb));
+  memmove(sbp, bp->data, sizeof(*sbp));
   brelse(bp);
-}
-
-// Init fs
-void
-fsinit(int dev) {
-  readsb(dev, &sb);
-  if(sb.magic != FSMAGIC)
-    panic("invalid file system");
-  initlog(dev, &sb);
-  ireclaim(dev);
 }
 
 // Zero a block.
@@ -59,23 +89,19 @@ bzero(int dev, int bno)
   brelse(bp);
 }
 
-// Blocks.
-
-// Allocate a zeroed disk block.
-// returns 0 if out of disk space.
+// Allocate a zeroed disk block. Returns 0 if out of disk space.
 static uint
 balloc(uint dev)
 {
   int b, bi, m;
   struct buf *bp;
 
-  bp = 0;
   for(b = 0; b < sb.size; b += BPB){
     bp = bread(dev, BBLOCK(b, sb));
     for(bi = 0; bi < BPB && b + bi < sb.size; bi++){
       m = 1 << (bi % 8);
-      if((bp->data[bi/8] & m) == 0){  // Is block free?
-        bp->data[bi/8] |= m;  // Mark block in use.
+      if((bp->data[bi / 8] & m) == 0){
+        bp->data[bi / 8] |= m;
         log_write(bp);
         brelse(bp);
         bzero(dev, b + bi);
@@ -98,418 +124,178 @@ bfree(int dev, uint b)
   bp = bread(dev, BBLOCK(b, sb));
   bi = b % BPB;
   m = 1 << (bi % 8);
-  if((bp->data[bi/8] & m) == 0)
+  if((bp->data[bi / 8] & m) == 0)
     panic("freeing free block");
-  bp->data[bi/8] &= ~m;
+  bp->data[bi / 8] &= ~m;
   log_write(bp);
   brelse(bp);
 }
 
-// Inodes.
-//
-// An inode describes a single unnamed file.
-// The inode disk structure holds metadata: the file's type,
-// its size, the number of links referring to it, and the
-// list of blocks holding the file's content.
-//
-// The inodes are laid out sequentially on disk at block
-// sb.inodestart. Each inode has a number, indicating its
-// position on the disk.
-//
-// The kernel keeps a table of in-use inodes in memory
-// to provide a place for synchronizing access
-// to inodes used by multiple processes. The in-memory
-// inodes include book-keeping information that is
-// not stored on disk: ip->ref and ip->valid.
-//
-// An inode and its in-memory representation go through a
-// sequence of states before they can be used by the
-// rest of the file system code.
-//
-// * Allocation: an inode is allocated if its type (on disk)
-//   is non-zero. ialloc() allocates, and iput() frees if
-//   the reference and link counts have fallen to zero.
-//
-// * Referencing in table: an entry in the inode table
-//   is free if ip->ref is zero. Otherwise ip->ref tracks
-//   the number of in-memory pointers to the entry (open
-//   files and current directories). iget() finds or
-//   creates a table entry and increments its ref; iput()
-//   decrements ref.
-//
-// * Valid: the information (type, size, &c) in an inode
-//   table entry is only correct when ip->valid is 1.
-//   ilock() reads the inode from
-//   the disk and sets ip->valid, while iput() clears
-//   ip->valid if ip->ref has fallen to zero.
-//
-// * Locked: file system code may only examine and modify
-//   the information in an inode and its content if it
-//   has first locked the inode.
-//
-// Thus a typical sequence is:
-//   ip = iget(dev, inum)
-//   ilock(ip)
-//   ... examine and modify ip->xxx ...
-//   iunlock(ip)
-//   iput(ip)
-//
-// ilock() is separate from iget() so that system calls can
-// get a long-term reference to an inode (as for an open file)
-// and only lock it for short periods (e.g., in read()).
-// The separation also helps avoid deadlock and races during
-// pathname lookup. iget() increments ip->ref so that the inode
-// stays in the table and pointers to it remain valid.
-//
-// Many internal file system functions expect the caller to
-// have locked the inodes involved; this lets callers create
-// multi-step atomic operations.
-//
-// The itable.lock spin-lock protects the allocation of itable
-// entries. Since ip->ref indicates whether an entry is free,
-// and ip->dev and ip->inum indicate which i-node an entry
-// holds, one must hold itable.lock while using any of those fields.
-//
-// An ip->lock sleep-lock protects all ip-> fields other than ref,
-// dev, and inum. One must hold ip->lock to examine or modify inode
-// contents. Extended backends may first sample valid with an acquire
-// load; its release store is still performed while holding ip->lock.
-
-struct {
-  struct spinlock lock;
-  struct inode inode[NINODE];
-} itable;
-
-void
-iinit()
+// Write modified in-memory inode back to disk. Caller holds vlock(vp) & begin_op().
+static void
+xv6_iupdate_locked(struct vnode *vp)
 {
-  int i = 0;
-  
-  initlock(&itable.lock, "itable");
-  for(i = 0; i < NINODE; i++) {
-    initsleeplock(&itable.inode[i].lock, "inode");
-  }
-}
-
-// Allocate an inode on device dev.
-// Mark it as allocated by giving it type type.
-// Returns an unlocked but allocated and referenced inode,
-// or NULL if there is no free inode.
-struct inode*
-ialloc(uint dev, short type)
-{
-  int inum;
+  struct xv6_inode *xi = xv6_priv(vp);
   struct buf *bp;
   struct dinode *dip;
 
+  bp = bread(vp->dev, IBLOCK(vp->inum, sb));
+  dip = (struct dinode *)bp->data + vp->inum % IPB;
+  dip->type = vp->type;
+  dip->major = vp->major;
+  dip->minor = vp->minor;
+  dip->nlink = xi->nlink;
+  dip->size = xi->size;
+  memmove(dip->addrs, xi->addrs, sizeof(dip->addrs));
+  log_write(bp);
+  brelse(bp);
+}
+
+// Look up or load an xv6fs vnode for (mnt, inum).
+// Returns an unlocked referenced vnode with valid == 1, or 0 on error.
+static struct vnode *
+xv6_vget(struct mount *mnt, uint inum)
+{
+  struct vnode *vp;
+  struct xv6_inode *xi;
+  struct buf *bp;
+  struct dinode *dip;
+
+  if(inum == 0 || inum >= sb.ninodes)
+    return 0;
+
+  vp = vget(mnt, inum);
+  if(vp == 0)
+    return 0;
+
+  if(__atomic_load_n(&vp->valid, __ATOMIC_ACQUIRE))
+    return vp;
+
+  vlock(vp);
+  if(vp->valid){
+    vunlock(vp);
+    return vp;
+  }
+
+  xi = xv6_inode_alloc();
+  if(xi == 0){
+    vunlock(vp);
+    vput(vp);
+    return 0;
+  }
+
+  bp = bread(vp->dev, IBLOCK(vp->inum, sb));
+  dip = (struct dinode *)bp->data + vp->inum % IPB;
+  if(dip->type == 0){
+    brelse(bp);
+    xv6_inode_free(xi);
+    vunlock(vp);
+    vput(vp);
+    return 0;
+  }
+
+  vp->type = dip->type;
+  vp->major = dip->major;
+  vp->minor = dip->minor;
+  xi->nlink = dip->nlink;
+  xi->size = dip->size;
+  memmove(xi->addrs, dip->addrs, sizeof(xi->addrs));
+  brelse(bp);
+
+  vp->fs_private = xi;
+  __atomic_store_n(&vp->valid, 1, __ATOMIC_RELEASE);
+  vunlock(vp);
+  return vp;
+}
+
+// Allocate a new on-disk inode and its in-memory vnode + xv6_inode.
+// Reserves in-memory slots BEFORE mutating on-disk state so exhaustion
+// never leaks orphaned on-disk inodes.
+// Caller must be inside begin_op(). Returns a LOCKED referenced vnode or 0.
+static struct vnode *
+xv6_ialloc_locked(struct mount *mnt, short type, short major, short minor)
+{
+  struct xv6_inode *xi;
+  struct vnode *vp;
+  struct buf *bp;
+  struct dinode *dip;
+  uint inum;
+
+  xi = xv6_inode_alloc();
+  if(xi == 0)
+    return 0;
+
   for(inum = 1; inum < sb.ninodes; inum++){
-    bp = bread(dev, IBLOCK(inum, sb));
-    dip = (struct dinode*)bp->data + inum%IPB;
-    if(dip->type == 0){  // a free inode
+    bp = bread(mnt->dev, IBLOCK(inum, sb));
+    dip = (struct dinode *)bp->data + inum % IPB;
+    if(dip->type == 0){
+      vp = vget(mnt, inum);
+      if(vp == 0){
+        brelse(bp);
+        xv6_inode_free(xi);
+        return 0;
+      }
       memset(dip, 0, sizeof(*dip));
       dip->type = type;
-      log_write(bp);   // mark it allocated on the disk
+      dip->major = major;
+      dip->minor = minor;
+      dip->nlink = 1;
+      log_write(bp);
       brelse(bp);
-      return iget(dev, inum);
+
+      vlock(vp);
+      vp->type = type;
+      vp->major = major;
+      vp->minor = minor;
+      xi->nlink = 1;
+      xi->size = 0;
+      vp->fs_private = xi;
+      __atomic_store_n(&vp->valid, 1, __ATOMIC_RELEASE);
+      return vp;
     }
     brelse(bp);
   }
+
+  xv6_inode_free(xi);
   printf("ialloc: no inodes\n");
   return 0;
 }
 
-// Copy a modified in-memory inode to disk.
-// Must be called after every change to an ip->xxx field
-// that lives on disk.
-// Caller must hold ip->lock.
-void
-iupdate(struct inode *ip)
-{
-  struct buf *bp;
-  struct dinode *dip;
-
-  bp = bread(ip->dev, IBLOCK(ip->inum, sb));
-  dip = (struct dinode*)bp->data + ip->inum%IPB;
-  dip->type = ip->type;
-  dip->major = ip->major;
-  dip->minor = ip->minor;
-  dip->nlink = ip->nlink;
-  dip->size = ip->size;
-  // Copy only as many addresses as the on-disk dinode can hold:
-  // struct inode carries one extra slot for the ext2 backend's
-  // double-indirect pointer, which must not spill into the next
-  // dinode in the block.
-  memmove(dip->addrs, ip->addrs, sizeof(dip->addrs));
-  log_write(bp);
-  brelse(bp);
-}
-
-// Find the inode with number inum on device dev
-// and return the in-memory copy. Does not lock
-// the inode and does not read it from disk.
-struct inode*
-iget(uint dev, uint inum)
-{
-  struct inode *ip, *empty;
-
-  acquire(&itable.lock);
-
-  // Is the inode already in the table?
-  empty = 0;
-  for(ip = &itable.inode[0]; ip < &itable.inode[NINODE]; ip++){
-    if(ip->ref > 0 && !ip->unhashed && ip->dev == dev && ip->inum == inum){
-      ip->ref++;
-      release(&itable.lock);
-      return ip;
-    }
-    if(empty == 0 && ip->ref == 0)    // Remember empty slot.
-      empty = ip;
-  }
-
-  // Recycle an inode entry.
-  if(empty == 0)
-    panic("iget: no inodes");
-
-  ip = empty;
-  ip->dev = dev;
-  ip->inum = inum;
-  ip->ref = 1;
-  ip->unhashed = 0;
-  ip->valid = 0;
-  vfs_init_inode(ip);
-  release(&itable.lock);
-
-  return ip;
-}
-
-// Increment reference count for ip.
-// Returns ip to enable ip = idup(ip1) idiom.
-struct inode*
-idup(struct inode *ip)
-{
-  acquire(&itable.lock);
-  ip->ref++;
-  release(&itable.lock);
-  return ip;
-}
-
-// Return non-zero if mnt has references other than its mount-table root.
-int
-vfs_mount_busy(struct mount *mnt)
-{
-  struct inode *ip;
-  int refs;
-
-  acquire(&itable.lock);
-  for(ip = &itable.inode[0]; ip < &itable.inode[NINODE]; ip++){
-    if(ip->ref == 0 || ip->mnt != mnt)
-      continue;
-    refs = ip->ref - (ip == mnt->root);
-    if(refs > 0){
-      release(&itable.lock);
-      return 1;
-    }
-  }
-  release(&itable.lock);
-  return 0;
-}
-
-// Lock the given inode.
-// Reads the inode from disk if necessary.
-void
-ilock(struct inode *ip)
-{
-  struct buf *bp;
-  struct dinode *dip;
-
-  if(ip == 0 || ip->ref < 1)
-    panic("ilock");
-
-  acquiresleep(&ip->lock);
-
-  if(ip->fstype != FS_XV6)
-    return;
-
-  if(ip->valid == 0){
-    bp = bread(ip->dev, IBLOCK(ip->inum, sb));
-    dip = (struct dinode*)bp->data + ip->inum%IPB;
-    ip->type = dip->type;
-    ip->major = dip->major;
-    ip->minor = dip->minor;
-    ip->nlink = dip->nlink;
-    ip->size = dip->size;
-    // See iupdate(): copy only the on-disk address count.
-    memmove(ip->addrs, dip->addrs, sizeof(dip->addrs));
-    brelse(bp);
-    ip->valid = 1;
-    if(ip->type == 0)
-      panic("ilock: no type");
-  }
-}
-
-// Unlock the given inode.
-void
-iunlock(struct inode *ip)
-{
-  if(ip == 0 || !holdingsleep(&ip->lock) || ip->ref < 1)
-    panic("iunlock");
-
-  releasesleep(&ip->lock);
-}
-
-// Detach an inode from future iget() lookups while keeping existing
-// open references valid until they call iput().
-void
-iunhash(struct inode *ip)
-{
-  acquire(&itable.lock);
-  ip->unhashed = 1;
-  release(&itable.lock);
-}
-
-// Drop a reference to an in-memory inode.
-// If that was the last reference, the inode table entry can
-// be recycled.
-// If that was the last reference and the inode has no links
-// to it, free the inode (and its content) on disk.
-// All calls to iput() must be inside a transaction in
-// case it has to free the inode.
-void
-iput(struct inode *ip)
-{
-  acquire(&itable.lock);
-
-  if(ip->ref < 1)
-    panic("iput");
-
-  if(ip->fstype != FS_XV6){
-    if(ip->ref == 1 && ip->valid && ip->nlink == 0){
-      // Unlinked inode with no other references: release its
-      // on-disk resources through the filesystem's trunc hook.
-
-      // ip->ref == 1 means no other process can have ip locked,
-      // so this acquiresleep() won't block (or deadlock).
-      acquiresleep(&ip->lock);
-
-      // Hide this slot from iget() before freeing on-disk resources so a
-      // concurrent allocation reusing the same inum/cluster gets a fresh slot.
-      ip->unhashed = 1;
-
-      release(&itable.lock);
-
-      // Invalidate the lockless fast path before releasing on-disk
-      // resources so a concurrent reuse of the same inum/cluster
-      // blocks on ip->lock rather than observing stale state.
-      __atomic_store_n(&ip->valid, 0, __ATOMIC_RELEASE);
-      vfs_itrunc(ip);
-
-      releasesleep(&ip->lock);
-
-      acquire(&itable.lock);
-    }
-
-    ip->ref--;
-    if(ip->ref == 0){
-      ip->valid = 0;
-      ip->mnt = 0;
-      ip->ops = 0;
-    }
-    release(&itable.lock);
-    return;
-  }
-
-  if(ip->ref == 1 && ip->valid && ip->nlink == 0){
-    // inode has no links and no other references: truncate and free.
-
-    // ip->ref == 1 means no other process can have ip locked,
-    // so this acquiresleep() won't block (or deadlock).
-    acquiresleep(&ip->lock);
-
-    release(&itable.lock);
-
-    itrunc(ip);
-    ip->type = 0;
-    iupdate(ip);
-    ip->valid = 0;
-
-    releasesleep(&ip->lock);
-
-    acquire(&itable.lock);
-  }
-
-  ip->ref--;
-  release(&itable.lock);
-}
-
-// Common idiom: unlock, then put.
-void
-iunlockput(struct inode *ip)
-{
-  iunlock(ip);
-  iput(ip);
-}
-
-void
-ireclaim(int dev)
-{
-  for (int inum = 1; inum < sb.ninodes; inum++) {
-    struct inode *ip = 0;
-    struct buf *bp = bread(dev, IBLOCK(inum, sb));
-    struct dinode *dip = (struct dinode *)bp->data + inum % IPB;
-    if (dip->type != 0 && dip->nlink == 0) {  // is an orphaned inode
-      printf("ireclaim: orphaned inode %d\n", inum);
-      ip = iget(dev, inum);
-    }
-    brelse(bp);
-    if (ip) {
-      begin_op();
-      ilock(ip);
-      iunlock(ip);
-      iput(ip);
-      end_op();
-    }
-  }
-}
-
-// Inode content
-//
-// The content (data) associated with each inode is stored
-// in blocks on the disk. The first NDIRECT block numbers
-// are listed in ip->addrs[].  The next NINDIRECT blocks are
-// listed in block ip->addrs[NDIRECT].
-
-// Return the disk block address of the nth block in inode ip.
-// If there is no such block, bmap allocates one.
-// returns 0 if out of disk space.
+// Return the disk block address of the nth block in vp.
+// Allocates if alloc != 0. Caller holds vlock(vp).
 static uint
-bmap(struct inode *ip, uint bn)
+xv6_bmap_locked(struct vnode *vp, uint bn, int alloc)
 {
+  struct xv6_inode *xi = xv6_priv(vp);
   uint addr, *a;
   struct buf *bp;
 
   if(bn < NDIRECT){
-    if((addr = ip->addrs[bn]) == 0){
-      addr = balloc(ip->dev);
+    if((addr = xi->addrs[bn]) == 0){
+      if(!alloc)
+        return 0;
+      addr = balloc(vp->dev);
       if(addr == 0)
         return 0;
-      ip->addrs[bn] = addr;
+      xi->addrs[bn] = addr;
     }
     return addr;
   }
   bn -= NDIRECT;
 
   if(bn < NINDIRECT){
-    // Load indirect block, allocating if necessary.
-    if((addr = ip->addrs[NDIRECT]) == 0){
-      addr = balloc(ip->dev);
+    if((addr = xi->addrs[NDIRECT]) == 0){
+      if(!alloc)
+        return 0;
+      addr = balloc(vp->dev);
       if(addr == 0)
         return 0;
-      ip->addrs[NDIRECT] = addr;
+      xi->addrs[NDIRECT] = addr;
     }
-    bp = bread(ip->dev, addr);
-    a = (uint*)bp->data;
-    if((addr = a[bn]) == 0){
-      addr = balloc(ip->dev);
+    bp = bread(vp->dev, addr);
+    a = (uint *)bp->data;
+    if((addr = a[bn]) == 0 && alloc){
+      addr = balloc(vp->dev);
       if(addr){
         a[bn] = addr;
         log_write(bp);
@@ -522,72 +308,57 @@ bmap(struct inode *ip, uint bn)
   panic("bmap: out of range");
 }
 
-// Truncate inode (discard contents).
-// Caller must hold ip->lock.
-void
-itrunc(struct inode *ip)
+// Truncate file content (discard data blocks). Caller holds vlock(vp) & begin_op().
+static void
+xv6_itrunc_locked(struct vnode *vp)
 {
+  struct xv6_inode *xi = xv6_priv(vp);
   int i, j;
   struct buf *bp;
   uint *a;
 
   for(i = 0; i < NDIRECT; i++){
-    if(ip->addrs[i]){
-      bfree(ip->dev, ip->addrs[i]);
-      ip->addrs[i] = 0;
+    if(xi->addrs[i]){
+      bfree(vp->dev, xi->addrs[i]);
+      xi->addrs[i] = 0;
     }
   }
 
-  if(ip->addrs[NDIRECT]){
-    bp = bread(ip->dev, ip->addrs[NDIRECT]);
-    a = (uint*)bp->data;
+  if(xi->addrs[NDIRECT]){
+    bp = bread(vp->dev, xi->addrs[NDIRECT]);
+    a = (uint *)bp->data;
     for(j = 0; j < NINDIRECT; j++){
       if(a[j])
-        bfree(ip->dev, a[j]);
+        bfree(vp->dev, a[j]);
     }
     brelse(bp);
-    bfree(ip->dev, ip->addrs[NDIRECT]);
-    ip->addrs[NDIRECT] = 0;
+    bfree(vp->dev, xi->addrs[NDIRECT]);
+    xi->addrs[NDIRECT] = 0;
   }
 
-  ip->size = 0;
-  iupdate(ip);
+  xi->size = 0;
+  xv6_iupdate_locked(vp);
 }
 
-// Copy stat information from inode.
-// Caller must hold ip->lock.
-void
-stati(struct inode *ip, struct stat *st)
+static int
+xv6_readi_locked(struct vnode *vp, int user_dst, uint64 dst, uint off, uint n)
 {
-  st->dev = ip->dev;
-  st->ino = ip->inum;
-  st->type = ip->type;
-  st->nlink = ip->nlink;
-  st->size = ip->size;
-}
-
-// Read data from inode.
-// Caller must hold ip->lock.
-// If user_dst==1, then dst is a user virtual address;
-// otherwise, dst is a kernel address.
-int
-readi(struct inode *ip, int user_dst, uint64 dst, uint off, uint n)
-{
+  struct xv6_inode *xi = xv6_priv(vp);
   uint tot, m;
   struct buf *bp;
 
-  if(off > ip->size || off + n < off)
+  if(off > xi->size || off + n < off)
     return 0;
-  if(off + n > ip->size)
-    n = ip->size - off;
+  if(off + n > xi->size)
+    n = xi->size - off;
 
-  for(tot=0; tot<n; tot+=m, off+=m, dst+=m){
-    uint addr = bmap(ip, off/BSIZE);
+  for(tot = 0; tot < n; tot += m, off += m, dst += m){
+    uint addr = xv6_bmap_locked(vp, off / BSIZE, 0);
     if(addr == 0)
       break;
-    bp = bread(ip->dev, addr);
-    m = min(n - tot, BSIZE - off%BSIZE);
-    if(either_copyout(user_dst, dst, bp->data + (off % BSIZE), m) == -1) {
+    bp = bread(vp->dev, addr);
+    m = min(n - tot, BSIZE - off % BSIZE);
+    if(either_copyout(user_dst, dst, bp->data + (off % BSIZE), m) == -1){
       brelse(bp);
       tot = -1;
       break;
@@ -597,31 +368,25 @@ readi(struct inode *ip, int user_dst, uint64 dst, uint off, uint n)
   return tot;
 }
 
-// Write data to inode.
-// Caller must hold ip->lock.
-// If user_src==1, then src is a user virtual address;
-// otherwise, src is a kernel address.
-// Returns the number of bytes successfully written.
-// If the return value is less than the requested n,
-// there was an error of some kind.
-int
-writei(struct inode *ip, int user_src, uint64 src, uint off, uint n)
+static int
+xv6_writei_locked(struct vnode *vp, int user_src, uint64 src, uint off, uint n)
 {
+  struct xv6_inode *xi = xv6_priv(vp);
   uint tot, m;
   struct buf *bp;
 
-  if(off > ip->size || off + n < off)
+  if(off > xi->size || off + n < off)
     return -1;
-  if(off + n > MAXFILE*BSIZE)
+  if(off + n > MAXFILE * BSIZE)
     return -1;
 
-  for(tot=0; tot<n; tot+=m, off+=m, src+=m){
-    uint addr = bmap(ip, off/BSIZE);
+  for(tot = 0; tot < n; tot += m, off += m, src += m){
+    uint addr = xv6_bmap_locked(vp, off / BSIZE, 1);
     if(addr == 0)
       break;
-    bp = bread(ip->dev, addr);
-    m = min(n - tot, BSIZE - off%BSIZE);
-    if(either_copyin(bp->data + (off % BSIZE), user_src, src, m) == -1) {
+    bp = bread(vp->dev, addr);
+    m = min(n - tot, BSIZE - off % BSIZE);
+    if(either_copyin(bp->data + (off % BSIZE), user_src, src, m) == -1){
       brelse(bp);
       break;
     }
@@ -629,71 +394,51 @@ writei(struct inode *ip, int user_src, uint64 src, uint off, uint n)
     brelse(bp);
   }
 
-  if(off > ip->size)
-    ip->size = off;
+  if(off > xi->size)
+    xi->size = off;
 
-  // write the i-node back to disk even if the size didn't change
-  // because the loop above might have called bmap() and added a new
-  // block to ip->addrs[].
-  iupdate(ip);
-
+  xv6_iupdate_locked(vp);
   return tot;
 }
 
-// Directories
-
-int
-namecmp(const char *s, const char *t)
+// Look up name in locked directory dp. Returns matching inum or 0 if not found.
+static uint
+xv6_dirlookup_inum_locked(struct vnode *dp, char *name, uint *poff)
 {
-  return strncmp(s, t, DIRSIZ);
-}
-
-// Look for a directory entry in a directory.
-// If found, set *poff to byte offset of entry.
-struct inode*
-dirlookup(struct inode *dp, char *name, uint *poff)
-{
-  uint off, inum;
+  struct xv6_inode *dxi = xv6_priv(dp);
+  uint off;
   struct dirent de;
 
   if(dp->type != T_DIR)
     panic("dirlookup not DIR");
 
-  for(off = 0; off < dp->size; off += sizeof(de)){
-    if(readi(dp, 0, (uint64)&de, off, sizeof(de)) != sizeof(de))
+  for(off = 0; off < dxi->size; off += sizeof(de)){
+    if(xv6_readi_locked(dp, 0, (uint64)&de, off, sizeof(de)) != sizeof(de))
       panic("dirlookup read");
     if(de.inum == 0)
       continue;
     if(namecmp(name, de.name) == 0){
-      // entry matches path element
       if(poff)
         *poff = off;
-      inum = de.inum;
-      return iget(dp->dev, inum);
+      return de.inum;
     }
   }
-
   return 0;
 }
 
-// Write a new directory entry (name, inum) into the directory dp.
-// Returns 0 on success, -1 on failure (e.g. out of disk blocks).
-int
-dirlink(struct inode *dp, char *name, uint inum)
+// Write a new directory entry (name, inum) into locked directory dp.
+static int
+xv6_dirlink_locked(struct vnode *dp, char *name, uint inum)
 {
-  int off;
+  struct xv6_inode *dxi = xv6_priv(dp);
+  uint off;
   struct dirent de;
-  struct inode *ip;
 
-  // Check that name is not present.
-  if((ip = dirlookup(dp, name, 0)) != 0){
-    iput(ip);
+  if(xv6_dirlookup_inum_locked(dp, name, 0) != 0)
     return -1;
-  }
 
-  // Look for an empty dirent.
-  for(off = 0; off < dp->size; off += sizeof(de)){
-    if(readi(dp, 0, (uint64)&de, off, sizeof(de)) != sizeof(de))
+  for(off = 0; off < dxi->size; off += sizeof(de)){
+    if(xv6_readi_locked(dp, 0, (uint64)&de, off, sizeof(de)) != sizeof(de))
       panic("dirlink read");
     if(de.inum == 0)
       break;
@@ -701,103 +446,361 @@ dirlink(struct inode *dp, char *name, uint inum)
 
   strncpy(de.name, name, DIRSIZ);
   de.inum = inum;
-  if(writei(dp, 0, (uint64)&de, off, sizeof(de)) != sizeof(de))
+  if(xv6_writei_locked(dp, 0, (uint64)&de, off, sizeof(de)) != sizeof(de))
     return -1;
-
   return 0;
 }
 
-// Paths
-
-// Copy the next path element from path into name.
-// Return a pointer to the element following the copied one.
-// The returned path has no leading slashes,
-// so the caller can check *path=='\0' to see if the name is the last one.
-// If no name to remove, return 0.
-//
-// Examples:
-//   skipelem("a/bb/c", name) = "bb/c", setting name = "a"
-//   skipelem("///a//bb", name) = "bb", setting name = "a"
-//   skipelem("a", name) = "", setting name = "a"
-//   skipelem("", name) = skipelem("////", name) = 0
-//
-static char*
-skipelem(char *path, char *name)
+static int
+xv6_isdirempty_locked(struct vnode *dp)
 {
-  char *s;
-  int len;
+  struct xv6_inode *dxi = xv6_priv(dp);
+  uint off;
+  struct dirent de;
 
-  while(*path == '/')
-    path++;
-  if(*path == 0)
-    return 0;
-  s = path;
-  while(*path != '/' && *path != 0)
-    path++;
-  len = path - s;
-  if(len >= DIRSIZ)
-    memmove(name, s, DIRSIZ);
-  else {
-    memmove(name, s, len);
-    name[len] = 0;
-  }
-  while(*path == '/')
-    path++;
-  return path;
-}
-
-// Look up and return the inode for a path name.
-// If parent != 0, return the inode for the parent and copy the final
-// path element into name, which must have room for DIRSIZ bytes.
-// Must be called inside a transaction since it calls iput().
-static struct inode*
-namex(char *path, int nameiparent, char *name)
-{
-  struct inode *ip, *next, *root;
-
-  if(*path == '/')
-    ip = iget(ROOTDEV, ROOTINO);
-  else
-    ip = idup(myproc()->cwd);
-
-  while((path = skipelem(path, name)) != 0){
-    ilock(ip);
-    if(ip->type != T_DIR){
-      iunlockput(ip);
+  for(off = 2 * sizeof(de); off < dxi->size; off += sizeof(de)){
+    if(xv6_readi_locked(dp, 0, (uint64)&de, off, sizeof(de)) != sizeof(de))
+      panic("isdirempty: readi");
+    if(de.inum != 0)
       return 0;
-    }
-    if(nameiparent && *path == '\0'){
-      // Stop one level early.
-      iunlock(ip);
-      return ip;
-    }
-    if((next = vfs_lookup(ip, name)) == 0){
-      iunlockput(ip);
-      return 0;
-    }
-    iunlockput(ip);
-    if((root = vfs_mounted_root(next)) != 0){
-      iput(next);
-      next = root;
-    }
-    ip = next;
   }
-  if(nameiparent){
-    iput(ip);
+  return 1;
+}
+
+// ---- vnode_ops implementations (all called UNLOCKED) ----
+
+static int
+xv6_read(struct vnode *vp, int user_dst, uint64 dst, uint off, uint n)
+{
+  int r;
+
+  vlock(vp);
+  r = xv6_readi_locked(vp, user_dst, dst, off, n);
+  vunlock(vp);
+  return r;
+}
+
+static int
+xv6_readdir(struct vnode *vp, int user_dst, uint64 dst, uint *off, uint n)
+{
+  int r;
+
+  vlock(vp);
+  r = xv6_readi_locked(vp, user_dst, dst, *off, n);
+  if(r > 0)
+    *off += (uint)r;
+  vunlock(vp);
+  return r;
+}
+
+static int
+xv6_write(struct vnode *vp, int user_src, uint64 src, uint off, uint n)
+{
+  int max = ((MAXOPBLOCKS - 1 - 1 - 2) / 2) * BSIZE;
+  uint done = 0;
+
+  while(done < n){
+    uint n1 = n - done;
+    if(n1 > (uint)max)
+      n1 = (uint)max;
+
+    begin_op();
+    vlock(vp);
+    int r = xv6_writei_locked(vp, user_src, src + done, off + done, n1);
+    vunlock(vp);
+    end_op();
+
+    if(r < 0)
+      return (done > 0) ? (int)done : -1;
+    done += (uint)r;
+    if((uint)r != n1)
+      break;
+  }
+  return (int)done;
+}
+
+static void
+xv6_stat(struct vnode *vp, struct stat *st)
+{
+  struct xv6_inode *xi;
+
+  vlock(vp);
+  xi = xv6_priv(vp);
+  st->dev = vp->dev;
+  st->ino = vp->inum;
+  st->type = vp->type;
+  st->nlink = xi->nlink;
+  st->size = xi->size;
+  vunlock(vp);
+}
+
+static void
+xv6_trunc(struct vnode *vp)
+{
+  begin_op();
+  vlock(vp);
+  xv6_itrunc_locked(vp);
+  vunlock(vp);
+  end_op();
+}
+
+static struct vnode *
+xv6_lookup(struct vnode *dp, char *name)
+{
+  uint inum;
+
+  vlock(dp);
+  inum = xv6_dirlookup_inum_locked(dp, name, 0);
+  vunlock(dp);
+  if(inum == 0)
+    return 0;
+  return xv6_vget(dp->mnt, inum);
+}
+
+static struct vnode *
+xv6_create(struct vnode *dp, char *name, short type, short major, short minor,
+           int open_existing)
+{
+  struct vnode *vp = 0;
+  uint existing_inum;
+
+  begin_op();
+  vlock(dp);
+  if(dp->type != T_DIR || xv6_priv(dp)->nlink < 1){
+    vunlock(dp);
+    end_op();
     return 0;
   }
-  return ip;
+
+  existing_inum = xv6_dirlookup_inum_locked(dp, name, 0);
+  if(existing_inum != 0){
+    vp = xv6_vget(dp->mnt, existing_inum);
+    vunlock(dp);
+    end_op();
+    if(vp == 0)
+      return 0;
+    if(open_existing && type == T_FILE &&
+       (vp->type == T_FILE || vp->type == T_DEVICE))
+      return vp;
+    vput(vp);
+    return 0;
+  }
+
+  vp = xv6_ialloc_locked(dp->mnt, type, major, minor);
+  if(vp == 0){
+    vunlock(dp);
+    end_op();
+    return 0;
+  }
+
+  if(type == T_DIR){
+    if(xv6_dirlink_locked(vp, ".", vp->inum) < 0 ||
+       xv6_dirlink_locked(vp, "..", dp->inum) < 0)
+      goto fail;
+  }
+
+  if(xv6_dirlink_locked(dp, name, vp->inum) < 0)
+    goto fail;
+
+  if(type == T_DIR){
+    xv6_priv(dp)->nlink++;
+    xv6_iupdate_locked(dp);
+  }
+
+  vunlock(vp);
+  vunlock(dp);
+  end_op();
+  return vp;
+
+fail:
+  xv6_priv(vp)->nlink = 0;
+  xv6_iupdate_locked(vp);
+  vunlock(vp);
+  vunlock(dp);
+  end_op();
+  // Release outside end_op() so xv6_evict() can run its own transaction safely.
+  vput(vp);
+  return 0;
 }
 
-struct inode*
-namei(char *path)
+static int
+xv6_unlink(struct vnode *dp, char *name)
 {
-  char name[DIRSIZ];
-  return namex(path, 0, name);
+  struct vnode *vp;
+  struct dirent de;
+  uint inum, off;
+
+  begin_op();
+  vlock(dp);
+  if(dp->type != T_DIR || xv6_priv(dp)->nlink < 1){
+    vunlock(dp);
+    end_op();
+    return -1;
+  }
+
+  inum = xv6_dirlookup_inum_locked(dp, name, &off);
+  if(inum == 0){
+    vunlock(dp);
+    end_op();
+    return -1;
+  }
+
+  vp = xv6_vget(dp->mnt, inum);
+  if(vp == 0 || vp == dp){
+    vunlock(dp);
+    end_op();
+    if(vp)
+      vput(vp);
+    return -1;
+  }
+
+  vlock(vp);
+  if(xv6_priv(vp)->nlink < 1)
+    panic("unlink: nlink < 1");
+  if(vp->type == T_DIR && !xv6_isdirempty_locked(vp)){
+    vunlock(vp);
+    vunlock(dp);
+    end_op();
+    vput(vp);
+    return -1;
+  }
+
+  memset(&de, 0, sizeof(de));
+  if(xv6_writei_locked(dp, 0, (uint64)&de, off, sizeof(de)) != sizeof(de))
+    panic("unlink: writei");
+  if(vp->type == T_DIR){
+    xv6_priv(dp)->nlink--;
+    xv6_iupdate_locked(dp);
+  }
+  xv6_priv(vp)->nlink--;
+  xv6_iupdate_locked(vp);
+
+  vunlock(vp);
+  vunlock(dp);
+  end_op();
+
+  // Drop reference outside end_op() so xv6_evict() never nests begin_op().
+  vput(vp);
+  return 0;
 }
 
-struct inode*
-nameiparent(char *path, char *name)
+static int
+xv6_link(struct vnode *ip, struct vnode *dp, char *name)
 {
-  return namex(path, 1, name);
+  begin_op();
+
+  vlock(ip);
+  if(ip->type == T_DIR || xv6_priv(ip)->nlink < 1){
+    vunlock(ip);
+    end_op();
+    return -1;
+  }
+  xv6_priv(ip)->nlink++;
+  xv6_iupdate_locked(ip);
+  vunlock(ip);
+
+  vlock(dp);
+  if(dp->dev != ip->dev || dp->type != T_DIR || xv6_priv(dp)->nlink < 1 ||
+     xv6_dirlink_locked(dp, name, ip->inum) < 0){
+    vunlock(dp);
+    vlock(ip);
+    xv6_priv(ip)->nlink--;
+    xv6_iupdate_locked(ip);
+    vunlock(ip);
+    end_op();
+    return -1;
+  }
+  vunlock(dp);
+
+  end_op();
+  return 0;
+}
+
+// Called by vput() when vp->ref drops to 0 on an unhashed vnode.
+static void
+xv6_evict(struct vnode *vp)
+{
+  struct xv6_inode *xi = xv6_priv(vp);
+  if(xi == 0)
+    return;
+
+  if(xi->nlink == 0){
+    begin_op();
+    vlock(vp);
+    xv6_itrunc_locked(vp);
+    vp->type = 0;
+    xv6_iupdate_locked(vp);
+    vunlock(vp);
+    end_op();
+  }
+
+  vp->fs_private = 0;
+  xv6_inode_free(xi);
+}
+
+static void
+xv6_ireclaim(struct mount *mnt)
+{
+  for(uint inum = 1; inum < sb.ninodes; inum++){
+    struct vnode *vp = 0;
+    struct buf *bp = bread(mnt->dev, IBLOCK(inum, sb));
+    struct dinode *dip = (struct dinode *)bp->data + inum % IPB;
+    if(dip->type != 0 && dip->nlink == 0){
+      printf("ireclaim: orphaned inode %d\n", inum);
+      brelse(bp);
+      vp = xv6_vget(mnt, inum);
+      if(vp)
+        vput(vp);
+      continue;
+    }
+    brelse(bp);
+  }
+}
+
+static int
+xv6_mount(struct mount *mnt)
+{
+  if(mnt == 0)
+    return -1;
+
+  initlock(&xv6_itable.lock, "xv6_itable");
+  memset(xv6_itable.inodes, 0, sizeof(xv6_itable.inodes));
+
+  readsb(mnt->dev, &sb);
+  if(sb.magic != FSMAGIC)
+    panic("invalid file system");
+  initlog(mnt->dev, &sb);
+
+  mnt->vops = &xv6_vnode_ops;
+  mnt->fs_private = &sb;
+  xv6_ireclaim(mnt);
+
+  mnt->root = xv6_vget(mnt, ROOTINO);
+  if(mnt->root == 0)
+    return -1;
+  return 0;
+}
+
+static struct vnode_ops xv6_vnode_ops = {
+  .read    = xv6_read,
+  .readdir = xv6_readdir,
+  .write   = xv6_write,
+  .stat    = xv6_stat,
+  .trunc   = xv6_trunc,
+  .lookup  = xv6_lookup,
+  .create  = xv6_create,
+  .unlink  = xv6_unlink,
+  .link    = xv6_link,
+  .evict   = xv6_evict,
+};
+
+static struct fs_ops xv6_fs_ops = {
+  .mount   = xv6_mount,
+  .unmount = 0,
+};
+
+struct fs_ops *
+xv6fs_get_fs_ops(void)
+{
+  return &xv6_fs_ops;
 }
