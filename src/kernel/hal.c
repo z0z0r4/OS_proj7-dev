@@ -6,8 +6,6 @@
 #include "spinlock.h"
 #include "sleeplock.h"
 #include "defs.h"
-#include "fs.h"
-#include "buf.h"
 #include "devdrv.h"
 
 void

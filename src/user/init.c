@@ -179,12 +179,11 @@ start_virtio_diskd(int blk_ep, int *blk_xv6_out, int *blk_ext2_out, int *blk_fat
     return -1;
 
   int blk_srv = ipc_cap_mint(blk_ep, CAP_R, 0);
-  int blk_raw = ipc_cap_mint(blk_ep, CAP_W, BLK_VOL_RAW);
   int blk_xv6 = ipc_cap_mint(blk_ep, CAP_W, BLK_VOL_XV6);
   int blk_ext2 = ipc_cap_mint(blk_ep, CAP_W, BLK_VOL_EXT2);
   int blk_fat32 = ipc_cap_mint(blk_ep, CAP_W, BLK_VOL_FAT32);
   ipc_close(blk_ep);
-  if(blk_srv < 0 || blk_raw < 0 || blk_xv6 < 0 || blk_ext2 < 0 || blk_fat32 < 0)
+  if(blk_srv < 0 || blk_xv6 < 0 || blk_ext2 < 0 || blk_fat32 < 0)
     return -1;
 
   int args[2] = { blk_srv, DEV_ID_BLK0 };
@@ -192,11 +191,9 @@ start_virtio_diskd(int blk_ep, int *blk_xv6_out, int *blk_ext2_out, int *blk_fat
                           blk_srv, -1, -1, args, 2);
   ipc_close(blk_srv);
   if(pid < 0 || irq_grant(pid, blk_info.irq) < 0 ||
-     wait_service_ping(blk_raw, BLK_OP_PING) < 0 ||
-     kfs_cmd(KFS_BIND_BLK, blk_raw, 0, 0, 0) < 0)
+     wait_service_ping(blk_xv6, BLK_OP_PING) < 0)
     return -1;
 
-  ipc_close(blk_raw);
   *blk_xv6_out = blk_xv6;
   *blk_ext2_out = blk_ext2;
   *blk_fat32_out = blk_fat32;

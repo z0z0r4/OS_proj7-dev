@@ -13,8 +13,6 @@ COMMON_OBJS = \
   $K/main.o \
   $K/syscall.o \
   $K/sysproc.o \
-  $K/bio.o \
-  $K/block.o \
   $K/fs_ipc.o \
   $K/vnode.o \
   $K/vfs.o \

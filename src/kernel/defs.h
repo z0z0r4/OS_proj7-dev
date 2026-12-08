@@ -1,4 +1,3 @@
-struct buf;
 struct context;
 struct vnode;
 struct mount;
@@ -16,18 +15,6 @@ struct dev_info;
 // initramfs.c
 void            initramfsinit(void);
 int             initramfs_lookup(const char*, struct initramfs_entry*);
-
-// bio.c
-void            binit(void);
-struct buf*     bread(uint, uint);
-void            brelse(struct buf*);
-void            bwrite(struct buf*);
-void            bpin(struct buf*);
-void            bunpin(struct buf*);
-
-// block.c
-int             block_read_bytes(uint, uint, uchar*, uint);
-int             block_write_bytes(uint, uint, uchar*, uint);
 
 // hal.c
 void            hal_intr_init(void);
@@ -63,7 +50,6 @@ int             kexec(char*, char**);
 
 // kfs_tmp.c
 void            kfs_tmp_init(void);
-void            kfs_blk_rw(struct buf *, int);
 
 // vnode.c
 void            vinit(void);

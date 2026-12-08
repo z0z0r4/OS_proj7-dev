@@ -10,7 +10,6 @@
 #define KFS_STATI  4
 #define KFS_IPUT     5
 #define KFS_BIND     6
-#define KFS_BIND_BLK 7
 #define KFS_BIND_FS  8
 
 #define KFS_FS_XV6   1
