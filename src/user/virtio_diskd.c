@@ -32,6 +32,8 @@
 #define PAGES_PER_SLOT       2   // 2 * 4 KiB = 8 KiB == BLK_MAX_IO_BLOCKS * BLK_BSIZE
 #define MAX_WAITERS          80
 
+_Static_assert(MAX_WAITERS >= NPROC, "MAX_WAITERS must accommodate NPROC");
+
 // VirtIO MMIO v2 register offsets
 #define VMMIO_MAGIC_VALUE         0x000
 #define VMMIO_VERSION             0x004

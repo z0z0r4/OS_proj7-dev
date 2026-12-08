@@ -96,20 +96,24 @@ place_cap_at_slot(int grant_cap, uint32 rights, uint64 badge, int target_slot)
 
 // Spawn a PFLAG_SERVICE process running path with integer argv[1..nargs],
 // retaining only capability slots in keep[0..nkeep-1] in the child.
+#define SVC_MAX_KEEP   8
+#define SVC_MAX_ARGS   8
+#define SVC_INT_BUFSZ 12
+
 static int
 spawn_service(const char *path, const char *name,
               const int *keep, int nkeep,
               const int *args, int nargs)
 {
-  if(nargs < 0 || nargs > 8 || nkeep < 0 || nkeep > 8)
+  if(nargs < 0 || nargs > SVC_MAX_ARGS || nkeep < 0 || nkeep > SVC_MAX_KEEP)
     return -1;
   int pid = fork_svc();
   if(pid < 0)
     return -1;
   if(pid == 0){
     close_all_except_list(keep, nkeep);
-    char bufs[8][12];
-    char *sargv[10];
+    char bufs[SVC_MAX_ARGS][SVC_INT_BUFSZ];
+    char *sargv[SVC_MAX_ARGS + 2];
     sargv[0] = (char *)name;
     for(int i = 0; i < nargs; i++){
       fmt_int(args[i], bufs[i]);

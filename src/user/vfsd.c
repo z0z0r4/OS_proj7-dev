@@ -29,13 +29,9 @@
 #include "abi/exec_abi.h"
 #include "user/user.h"
 
-#define NPIPE       64
-#define PIPESIZE    512
 #define STAGE_SZ    4096
-#define NMOUNT               8
-#define NVNODE               (NINODE * 3)
-#define NEXEC_SLOT           16
-#define UMOUNT_DRAIN_BUDGET  12
+
+_Static_assert(CAP_VFSD < NOIPC, "CAP_VFSD must fit in NOIPC");
 
 enum fs_type {
   FS_NONE  = 0,
@@ -2013,7 +2009,7 @@ handle_link(const struct ipc_request_msg *req)
 static void
 handle_mount(const struct ipc_request_msg *req)
 {
-  char fstype[16], path[MAXPATH];
+  char fstype[VFS_MAX_FSTYPE], path[MAXPATH];
   if(extract_path_grant(req, 0, fstype, sizeof(fstype)) < 0 ||
      extract_path_grant(req, 1, path, MAXPATH) < 0){
     reply_status(req->rcvid, -1, 0);

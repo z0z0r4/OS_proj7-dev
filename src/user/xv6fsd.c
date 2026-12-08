@@ -27,9 +27,6 @@
 #include "user/bcache.h"
 #include "user/xv6fs_log.h"
 
-#define XV6_NBUF   64
-#define XV6_NINODE 64
-
 #define min_u(a, b) ((a) < (b) ? (a) : (b))
 
 struct xv6_inode {
@@ -52,10 +49,10 @@ static int mounted;
 static uint64 vol_blocks;
 static struct superblock sb;
 
-static struct bbuf bbufs[XV6_NBUF];
+static struct bbuf bbufs[NBUF];
 static struct bcache bc;
 static struct xv6_log xlog;
-static struct xv6_inode itable[XV6_NINODE];
+static struct xv6_inode itable[NINODE];
 static uchar io_buf[BSIZE];
 
 // ---- Direct consoled diagnostic logger (never uses CAP_VFSD) ----
@@ -179,7 +176,7 @@ read_name_grant(const struct ipc_request_msg *req, char out[DIRSIZ])
 static struct xv6_inode *
 xi_find(uint inum)
 {
-  for(int i = 0; i < XV6_NINODE; i++){
+  for(int i = 0; i < NINODE; i++){
     if(itable[i].used && itable[i].inum == inum)
       return &itable[i];
   }
@@ -198,7 +195,7 @@ xi_find_pinned(uint inum)
 static struct xv6_inode *
 xi_alloc_slot(void)
 {
-  for(int i = 0; i < XV6_NINODE; i++){
+  for(int i = 0; i < NINODE; i++){
     if(!itable[i].used){
       memset(&itable[i], 0, sizeof(itable[i]));
       itable[i].used = 1;
@@ -623,7 +620,7 @@ handle_mount(const struct ipc_request_msg *req)
   }
   vol_blocks = brep.data[0];
 
-  if(bcache_init(&bc, bbufs, XV6_NBUF, blk_cap) < 0){
+  if(bcache_init(&bc, bbufs, NBUF, blk_cap) < 0){
     reply_status(req->rcvid, -1);
     return;
   }
