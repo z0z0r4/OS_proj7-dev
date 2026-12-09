@@ -1019,10 +1019,16 @@ main(int argc, char *argv[])
     if(req.tag == BLK_OP_PING){
       struct ipc_reply_msg rep;
       memset(&rep, 0, sizeof(rep));
-      rep.status = init_blk_hw();
+      // Only init (PID 1) triggers hardware init + irq_bind(), strictly after
+      // irq_grant() has completed, preventing SMP startup/restart races.
+      if(!hw_ready && req.sender_pid != 1){
+        rep.status = EIPC_BUSY;
+      } else {
+        rep.status = init_blk_hw();
+      }
       if(req.rcvid != 0)
         ipc_reply(req.rcvid, &rep);
-      if(rep.status < 0)
+      if(!hw_ready && req.sender_pid == 1 && rep.status < 0)
         exit(1);
     } else if(req.tag == BLK_OP_INFO){
       struct ipc_reply_msg rep;
