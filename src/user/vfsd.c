@@ -28,6 +28,7 @@
 #include "abi/vfs_abi.h"
 #include "abi/exec_abi.h"
 #include "user/user.h"
+#include "user/ipc_loop.h"
 
 #define STAGE_SZ    4096
 
@@ -182,6 +183,8 @@ fs_namelen(const char *name)
   return n;
 }
 
+static struct ipc_loop srv_loop;
+
 static void
 reply_status(uint64 rcvid, int status, uint64 d0)
 {
@@ -191,7 +194,7 @@ reply_status(uint64 rcvid, int status, uint64 d0)
   memset(&rep, 0, sizeof(rep));
   rep.status = status;
   rep.data[0] = d0;
-  ipc_reply(rcvid, &rep);
+  ipc_loop_reply(&srv_loop, rcvid, &rep);
 }
 
 // ---- Backend FS IPC client helpers (vfsd -> xv6fsd / ext2d / fat32d) ----
@@ -2132,8 +2135,9 @@ main(int argc, char *argv[])
     exit(1);
   ipc_close(hook_cap);
 
+  ipc_loop_init(&srv_loop, recv_cap);
   struct ipc_request_msg req;
-  while(ipc_recv(recv_cap, &req) == EIPC_OK){
+  while(ipc_loop_next(&srv_loop, &req) == EIPC_OK){
     if(req.tag == IPC_TAG_NOTIFY){
       if(req.notify & VFS_NOTIFY_CONSOLE_RX)
         pump_console_waiters();

@@ -12,6 +12,7 @@
 #include "abi/console_abi.h"
 #include "abi/vfs_abi.h"
 #include "user/user.h"
+#include "user/ipc_loop.h"
 
 #define C(x)           ((x) - '@')
 #define INPUT_BUF_SIZE 512
@@ -130,6 +131,8 @@ pull_uart_rx(void)
     ipc_notify(vfs_notify_cap, VFS_NOTIFY_CONSOLE_RX);
 }
 
+static struct ipc_loop srv_loop;
+
 static void
 handle_write(const struct ipc_request_msg *req)
 {
@@ -139,12 +142,12 @@ handle_write(const struct ipc_request_msg *req)
   uint32 n = req->grant_len[0];
   if(n == 0){
     rep.status = 0;
-    ipc_reply(req->rcvid, &rep);
+    ipc_loop_reply(&srv_loop, req->rcvid, &rep);
     return;
   }
   if((req->grant_flags[0] & IPC_GRANT_R) == 0){
     rep.status = -1;
-    ipc_reply(req->rcvid, &rep);
+    ipc_loop_reply(&srv_loop, req->rcvid, &rep);
     return;
   }
 
@@ -156,7 +159,7 @@ handle_write(const struct ipc_request_msg *req)
       chunk = sizeof(stage);
     if(ipc_grant_read(req->rcvid, 0, stage, off, chunk) != EIPC_OK){
       rep.status = (off > 0) ? (int)off : -1;
-      ipc_reply(req->rcvid, &rep);
+      ipc_loop_reply(&srv_loop, req->rcvid, &rep);
       return;
     }
     uart_send_bytes(stage, (int)chunk);
@@ -164,7 +167,7 @@ handle_write(const struct ipc_request_msg *req)
   }
 
   rep.status = (int)n;
-  ipc_reply(req->rcvid, &rep);
+  ipc_loop_reply(&srv_loop, req->rcvid, &rep);
 }
 
 static void
@@ -179,17 +182,17 @@ handle_read_poll(const struct ipc_request_msg *req)
   uint32 target = req->grant_len[0];
   if(target == 0){
     rep.status = 0;
-    ipc_reply(req->rcvid, &rep);
+    ipc_loop_reply(&srv_loop, req->rcvid, &rep);
     return;
   }
   if((req->grant_flags[0] & IPC_GRANT_W) == 0){
     rep.status = -1;
-    ipc_reply(req->rcvid, &rep);
+    ipc_loop_reply(&srv_loop, req->rcvid, &rep);
     return;
   }
   if(console_r == console_w){
     rep.status = CONSOLE_AGAIN;
-    ipc_reply(req->rcvid, &rep);
+    ipc_loop_reply(&srv_loop, req->rcvid, &rep);
     return;
   }
 
@@ -214,7 +217,7 @@ handle_read_poll(const struct ipc_request_msg *req)
       if(ipc_grant_write(req->rcvid, 0, copied, stage, slen) != EIPC_OK){
         console_r = rpos + 1 - slen;
         rep.status = (copied > 0) ? (int)copied : -1;
-        ipc_reply(req->rcvid, &rep);
+        ipc_loop_reply(&srv_loop, req->rcvid, &rep);
         return;
       }
       copied += slen;
@@ -228,14 +231,14 @@ handle_read_poll(const struct ipc_request_msg *req)
     if(ipc_grant_write(req->rcvid, 0, copied, stage, slen) != EIPC_OK){
       console_r -= slen;
       rep.status = (copied > 0) ? (int)copied : -1;
-      ipc_reply(req->rcvid, &rep);
+      ipc_loop_reply(&srv_loop, req->rcvid, &rep);
       return;
     }
     copied += slen;
   }
 
   rep.status = (int)copied;
-  ipc_reply(req->rcvid, &rep);
+  ipc_loop_reply(&srv_loop, req->rcvid, &rep);
 }
 
 int
@@ -248,8 +251,9 @@ main(int argc, char *argv[])
   uart_cap = atoi(argv[2]);
   vfs_notify_cap = atoi(argv[3]);
 
+  ipc_loop_init(&srv_loop, recv_cap);
   struct ipc_request_msg req;
-  while(ipc_recv(recv_cap, &req) == EIPC_OK){
+  while(ipc_loop_next(&srv_loop, &req) == EIPC_OK){
     if(req.tag == IPC_TAG_NOTIFY){
       if(req.notify & CONSOLE_NOTIFY_UART_RX)
         pull_uart_rx();
@@ -260,8 +264,7 @@ main(int argc, char *argv[])
       struct ipc_reply_msg rep;
       memset(&rep, 0, sizeof(rep));
       rep.status = 0;
-      if(req.rcvid != 0)
-        ipc_reply(req.rcvid, &rep);
+      ipc_loop_reply(&srv_loop, req.rcvid, &rep);
     } else if(req.tag == CONSOLE_OP_WRITE){
       if(req.rcvid != 0)
         handle_write(&req);
@@ -272,7 +275,7 @@ main(int argc, char *argv[])
       struct ipc_reply_msg rep;
       memset(&rep, 0, sizeof(rep));
       rep.status = EIPC_INVAL;
-      ipc_reply(req.rcvid, &rep);
+      ipc_loop_reply(&srv_loop, req.rcvid, &rep);
     }
   }
 
