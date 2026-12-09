@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { WebSocketServer } from 'ws';
-import { createAiTrace, getAiConfig } from './ai-trace.js';
+import { createAiTrace, findSymbolLine, getAiConfig } from './ai-trace.js';
 import { TerminalSession } from './terminal-session.js';
 
 const WEB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -91,7 +91,7 @@ app.post('/api/ai/trace', async (request, response) => {
 
 app.get('/api/source', (request, response) => {
   const relative = String(request.query.file || '').replaceAll('\\', '/');
-  const line = Math.max(1, Number(request.query.line || 1));
+  const symbol = String(request.query.symbol || '').trim();
   const candidate = path.resolve(REPO_ROOT, relative);
   const allowed = ['.c', '.h', '.S', '.pl', '.md'];
 
@@ -99,6 +99,8 @@ app.get('/api/source', (request, response) => {
     return response.status(400).json({ error: '不允许读取该路径' });
   if (!fs.existsSync(candidate)) return response.status(404).json({ error: '源码文件不存在' });
 
+  const resolvedLine = symbol ? findSymbolLine(REPO_ROOT, relative, symbol) : 0;
+  const line = resolvedLine || Math.max(1, Number(request.query.line || 1));
   const lines = fs.readFileSync(candidate, 'utf8').split(/\r?\n/);
   const start = Math.max(1, line - 6);
   const end = Math.min(lines.length, line + 9);
