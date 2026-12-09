@@ -11,6 +11,7 @@
 #include "abi/uart_abi.h"
 #include "abi/console_abi.h"
 #include "user/user.h"
+#include "user/ipc_loop.h"
 
 #define RHR             0
 #define THR             0
@@ -77,6 +78,8 @@ pump_hw_tx(void)
   }
 }
 
+static struct ipc_loop srv_loop;
+
 static void
 resume_pending_tx(void)
 {
@@ -96,7 +99,7 @@ resume_pending_tx(void)
       struct ipc_reply_msg rep;
       memset(&rep, 0, sizeof(rep));
       rep.status = (pending_tx_off > 0) ? (int)pending_tx_off : -1;
-      ipc_reply(pending_tx_rcvid, &rep);
+      ipc_loop_reply(&srv_loop, pending_tx_rcvid, &rep);
       pending_tx_rcvid = 0;
       pending_tx_len = 0;
       pending_tx_off = 0;
@@ -114,7 +117,7 @@ resume_pending_tx(void)
     struct ipc_reply_msg rep;
     memset(&rep, 0, sizeof(rep));
     rep.status = (int)pending_tx_len;
-    ipc_reply(pending_tx_rcvid, &rep);
+    ipc_loop_reply(&srv_loop, pending_tx_rcvid, &rep);
     pending_tx_rcvid = 0;
     pending_tx_len = 0;
     pending_tx_off = 0;
@@ -142,26 +145,34 @@ service_uart_hw(int ack_irq)
     ipc_notify(console_notify_cap, CONSOLE_NOTIFY_UART_RX);
 }
 
+static int hw_ready;
+
 static void
 handle_write(const struct ipc_request_msg *req)
 {
   struct ipc_reply_msg rep;
   memset(&rep, 0, sizeof(rep));
 
+  if(!hw_ready){
+    rep.status = EIPC_BUSY;
+    ipc_loop_reply(&srv_loop, req->rcvid, &rep);
+    return;
+  }
+
   uint32 n = req->grant_len[0];
   if(n == 0){
     rep.status = 0;
-    ipc_reply(req->rcvid, &rep);
+    ipc_loop_reply(&srv_loop, req->rcvid, &rep);
     return;
   }
   if((req->grant_flags[0] & IPC_GRANT_R) == 0){
     rep.status = -1;
-    ipc_reply(req->rcvid, &rep);
+    ipc_loop_reply(&srv_loop, req->rcvid, &rep);
     return;
   }
   if(pending_tx_rcvid != 0){
     rep.status = EIPC_BUSY;
-    ipc_reply(req->rcvid, &rep);
+    ipc_loop_reply(&srv_loop, req->rcvid, &rep);
     return;
   }
 
@@ -178,18 +189,24 @@ handle_read_poll(const struct ipc_request_msg *req)
   struct ipc_reply_msg rep;
   memset(&rep, 0, sizeof(rep));
 
+  if(!hw_ready){
+    rep.status = EIPC_BUSY;
+    ipc_loop_reply(&srv_loop, req->rcvid, &rep);
+    return;
+  }
+
   // Opportunistically poll hardware FIFO as well.
   drain_hw_rx();
 
   uint32 max_len = req->grant_len[0];
   if(max_len == 0 || rx_r == rx_w){
     rep.status = 0;
-    ipc_reply(req->rcvid, &rep);
+    ipc_loop_reply(&srv_loop, req->rcvid, &rep);
     return;
   }
   if((req->grant_flags[0] & IPC_GRANT_W) == 0){
     rep.status = -1;
-    ipc_reply(req->rcvid, &rep);
+    ipc_loop_reply(&srv_loop, req->rcvid, &rep);
     return;
   }
 
@@ -208,7 +225,7 @@ handle_read_poll(const struct ipc_request_msg *req)
 
     if(ipc_grant_write(req->rcvid, 0, total, stage, chunk) != EIPC_OK){
       rep.status = (total > 0) ? (int)total : -1;
-      ipc_reply(req->rcvid, &rep);
+      ipc_loop_reply(&srv_loop, req->rcvid, &rep);
       return;
     }
     rx_r += chunk;
@@ -216,10 +233,8 @@ handle_read_poll(const struct ipc_request_msg *req)
   }
 
   rep.status = (int)total;
-  ipc_reply(req->rcvid, &rep);
+  ipc_loop_reply(&srv_loop, req->rcvid, &rep);
 }
-
-static int hw_ready;
 
 static int
 init_uart_hw(void)
@@ -264,8 +279,9 @@ main(int argc, char *argv[])
   recv_cap = atoi(argv[1]);
   console_notify_cap = atoi(argv[2]);
 
+  ipc_loop_init(&srv_loop, recv_cap);
   struct ipc_request_msg req;
-  while(ipc_recv(recv_cap, &req) == EIPC_OK){
+  while(ipc_loop_next(&srv_loop, &req) == EIPC_OK){
     if(req.tag == IPC_TAG_NOTIFY){
       if(hw_ready && (req.notify & UART_IRQ_NOTIFY_BIT))
         service_uart_hw(1);
@@ -275,11 +291,18 @@ main(int argc, char *argv[])
     if(req.tag == UART_OP_PING){
       struct ipc_reply_msg rep;
       memset(&rep, 0, sizeof(rep));
-      rep.status = init_uart_hw();
-      if(req.rcvid != 0)
-        ipc_reply(req.rcvid, &rep);
-      if(rep.status < 0)
+      // Only init (PID 1) triggers hardware init + irq_bind(), strictly after
+      // irq_grant() has completed, preventing SMP startup/restart races.
+      if(!hw_ready && req.sender_pid != 1){
+        rep.status = EIPC_BUSY;
+      } else {
+        rep.status = init_uart_hw();
+      }
+      ipc_loop_reply(&srv_loop, req.rcvid, &rep);
+      if(!hw_ready && req.sender_pid == 1 && rep.status < 0){
+        ipc_loop_flush(&srv_loop);
         exit(1);
+      }
     } else if(req.tag == UART_OP_WRITE){
       if(req.rcvid != 0)
         handle_write(&req);
@@ -290,7 +313,7 @@ main(int argc, char *argv[])
       struct ipc_reply_msg rep;
       memset(&rep, 0, sizeof(rep));
       rep.status = EIPC_INVAL;
-      ipc_reply(req.rcvid, &rep);
+      ipc_loop_reply(&srv_loop, req.rcvid, &rep);
     }
   }
 

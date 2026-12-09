@@ -20,6 +20,7 @@
 #include "kernel/devdrv.h"
 #include "abi/blk_abi.h"
 #include "user/user.h"
+#include "user/ipc_loop.h"
 
 #define PGSIZE               4096UL
 #define MAP_FAILED           ((uint64)-1)
@@ -661,13 +662,15 @@ alloc_slot(void)
   return -1;
 }
 
+static struct ipc_loop srv_loop;
+
 static void
 reply_status(uint64 rcvid, int status)
 {
   struct ipc_reply_msg rep;
   memset(&rep, 0, sizeof(rep));
   rep.status = status;
-  ipc_reply(rcvid, &rep);
+  ipc_loop_reply(&srv_loop, rcvid, &rep);
 }
 
 // Submit one validated block read/write request onto a free inflight slot.
@@ -1008,8 +1011,9 @@ main(int argc, char *argv[])
   recv_cap = atoi(argv[1]);
   dev_id = atoi(argv[2]);
 
+  ipc_loop_init(&srv_loop, recv_cap);
   struct ipc_request_msg req;
-  while(ipc_recv(recv_cap, &req) == EIPC_OK){
+  while(ipc_loop_next(&srv_loop, &req) == EIPC_OK){
     if(req.tag == IPC_TAG_NOTIFY){
       if(hw_ready && (req.notify & BLK_IRQ_NOTIFY_BIT))
         service_blk_irq();
@@ -1019,11 +1023,18 @@ main(int argc, char *argv[])
     if(req.tag == BLK_OP_PING){
       struct ipc_reply_msg rep;
       memset(&rep, 0, sizeof(rep));
-      rep.status = init_blk_hw();
-      if(req.rcvid != 0)
-        ipc_reply(req.rcvid, &rep);
-      if(rep.status < 0)
+      // Only init (PID 1) triggers hardware init + irq_bind(), strictly after
+      // irq_grant() has completed, preventing SMP startup/restart races.
+      if(!hw_ready && req.sender_pid != 1){
+        rep.status = EIPC_BUSY;
+      } else {
+        rep.status = init_blk_hw();
+      }
+      ipc_loop_reply(&srv_loop, req.rcvid, &rep);
+      if(!hw_ready && req.sender_pid == 1 && rep.status < 0){
+        ipc_loop_flush(&srv_loop);
         exit(1);
+      }
     } else if(req.tag == BLK_OP_INFO){
       struct ipc_reply_msg rep;
       memset(&rep, 0, sizeof(rep));
@@ -1042,8 +1053,7 @@ main(int argc, char *argv[])
           rep.data[3] = req.badge;
         }
       }
-      if(req.rcvid != 0)
-        ipc_reply(req.rcvid, &rep);
+      ipc_loop_reply(&srv_loop, req.rcvid, &rep);
     } else if(req.tag == BLK_OP_READ || req.tag == BLK_OP_WRITE){
       if(req.rcvid != 0)
         handle_io_req(&req);

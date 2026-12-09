@@ -32,16 +32,16 @@ putc(struct printbuf *pb, char c)
 static void
 printint(struct printbuf *pb, long long xx, int base, int sgn)
 {
-  char buf[20];
+  char buf[24];
   int i, neg;
-  uint x;
+  uint64 x;
 
   neg = 0;
   if(sgn && xx < 0){
     neg = 1;
-    x = -xx;
+    x = -(uint64)xx;
   } else {
-    x = xx;
+    x = (uint64)xx;
   }
 
   i = 0;

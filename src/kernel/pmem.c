@@ -28,6 +28,8 @@
 #include "proc.h"
 #include "defs.h"
 
+extern struct proc *initproc;
+
 void
 pmem_init(struct proc *p)
 {
@@ -37,26 +39,35 @@ pmem_init(struct proc *p)
 void
 pmem_cleanup(struct proc *p, pagetable_t pt)
 {
-  // Note: When deterministic hardware DMA quiesce / fail-stop is added later,
-  // quiesce the process's DMA-capable devices right before releasing these
-  // pinned pages (falling back to do_free=0 quarantine if quiesce fails).
+  int has_pmem = 0;
+  for(int i = 0; i < NPMEM; i++){
+    if(p->pmem_maps[i].valid){
+      has_pmem = 1;
+      break;
+    }
+  }
+  if(!has_pmem)
+    return;
+
+  // Quiesce hardware DMA before returning pinned pages to kalloc(); if
+  // quiescence cannot be confirmed, quarantine pages (do_free = 0).
+  int do_free = (hal_dev_quiesce_dma() == 0) ? 1 : 0;
+
   for(int i = 0; i < NPMEM; i++){
     if(p->pmem_maps[i].valid){
       if(pt != 0)
-        uvmunmap(pt, p->pmem_maps[i].va, p->pmem_maps[i].npages, 1);
+        uvmunmap(pt, p->pmem_maps[i].va, p->pmem_maps[i].npages, do_free);
       memset(&p->pmem_maps[i], 0, sizeof(p->pmem_maps[i]));
     }
   }
 }
 
 // Permission gate for pinned physical memory allocation.
-// Currently bounded by per-process NPMEM / PMEM_MAX_PAGES quotas;
-// PFLAG_SERVICE / capability gating can be tightened here alongside
-// devmap_check_perm() once the supervisor policy is enabled.
+// Restricts pinned DMA page allocation to resident service processes and init.
 static int
 pmem_check_perm(struct proc *p)
 {
-  if(p == 0)
+  if(p == 0 || ((p->flags & PFLAG_SERVICE) == 0 && p != initproc))
     return -1;
   return 0;
 }
@@ -192,15 +203,29 @@ sys_pmem_free(void)
     return (uint64)-1;
 
   struct proc *p = myproc();
+  int target = -1;
+  int other_valid = 0;
   for(int i = 0; i < NPMEM; i++){
     struct pmem_map *pm = &p->pmem_maps[i];
     if(!pm->valid)
       continue;
-    if(pm->va == va && pm->npages == npages){
-      uvmunmap(p->pagetable, pm->va, pm->npages, 1);
-      memset(pm, 0, sizeof(*pm));
-      return 0;
-    }
+    if(pm->va == va && pm->npages == npages)
+      target = i;
+    else
+      other_valid++;
   }
-  return (uint64)-1;
+  if(target < 0)
+    return (uint64)-1;
+
+  struct pmem_map *pm = &p->pmem_maps[target];
+  // Only globally quiesce DMA hardware when releasing the process's last
+  // active DMA mapping; if other DMA mappings remain live, avoid resetting
+  // in-flight device I/O and quarantine these pages (do_free = 0) instead.
+  int do_free = 0;
+  if(other_valid == 0)
+    do_free = (hal_dev_quiesce_dma() == 0) ? 1 : 0;
+
+  uvmunmap(p->pagetable, pm->va, pm->npages, do_free);
+  memset(pm, 0, sizeof(*pm));
+  return 0;
 }

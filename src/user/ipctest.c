@@ -636,16 +636,17 @@ test_irq_routing_and_bench(void)
   ASSERT_EQ(irq_bind(UART0_IRQ, other_ep, 1), EIPC_BUSY, "kernel-owned IRQ protected");
   ipc_close(other_ep);
 
-  // 5. Unbind timer IRQ and test external PLIC IRQ enable + auto-cleanup on close
+  // 5. Default-deny ungranted hardware IRQs and test auto-cleanup on close
   ASSERT_EQ(irq_unbind(IRQ_TIMER, ep), EIPC_OK, "unbind timer IRQ");
-  ASSERT_EQ(irq_bind(15, ep, (1ULL << 15)), EIPC_OK, "bind PLIC IRQ 15");
-  ASSERT_EQ(irq_enable(15, ep), EIPC_OK, "enable PLIC IRQ 15");
-  ASSERT_EQ(ipc_close(ep), EIPC_OK, "close ep auto-disables & unbinds IRQ 15");
+  ASSERT_EQ(irq_bind(15, ep, (1ULL << 15)), EIPC_PERM, "ungranted hw IRQ 15 denied");
+  ASSERT_EQ(irq_bind(IRQ_TIMER, ep, TIMER_BIT), EIPC_OK, "re-bind timer IRQ for close test");
+  ASSERT_EQ(irq_enable(IRQ_TIMER, ep), EIPC_OK, "enable timer IRQ for close test");
+  ASSERT_EQ(ipc_close(ep), EIPC_OK, "close ep auto-disables & unbinds timer IRQ");
 
-  // Re-binding IRQ 15 on a fresh endpoint must succeed if auto-unbind worked
+  // Re-binding IRQ_TIMER on a fresh endpoint must succeed if auto-unbind worked
   int ep2 = ipc_ep_create();
-  ASSERT_EQ(irq_bind(15, ep2, (1ULL << 15)), EIPC_OK, "re-bind PLIC IRQ 15");
-  ASSERT_EQ(irq_unbind(15, ep2), EIPC_OK, "unbind PLIC IRQ 15");
+  ASSERT_EQ(irq_bind(IRQ_TIMER, ep2, TIMER_BIT), EIPC_OK, "re-bind timer IRQ after close");
+  ASSERT_EQ(irq_unbind(IRQ_TIMER, ep2), EIPC_OK, "unbind timer IRQ");
   ipc_close(ep2);
   printf("OK\n");
 

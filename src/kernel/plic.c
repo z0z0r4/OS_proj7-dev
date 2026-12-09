@@ -42,7 +42,7 @@ plicinithart(void)
   release(&plic_lock);
 
   // set this hart's S-mode priority threshold to 0.
-  *(uint32*)PLIC_SPRIORITY(hart) = 0;
+  *(volatile uint32 *)PLIC_SPRIORITY(hart) = 0;
 }
 
 void
@@ -52,7 +52,7 @@ plic_enable_irq(int irq)
     return;
 
   acquire(&plic_lock);
-  *(uint32*)(PLIC + irq*4) = 1;
+  *(volatile uint32 *)(PLIC + irq*4) = 1;
   plic_enabled_mask |= (1ULL << irq);
   for(int h = 0; h < NCPU; h++){
     if(plic_booted_harts & (1U << h))
@@ -73,7 +73,7 @@ plic_disable_irq(int irq)
     if(plic_booted_harts & (1U << h))
       plic_sync_hart_locked(h);
   }
-  *(uint32*)(PLIC + irq*4) = 0;
+  *(volatile uint32 *)(PLIC + irq*4) = 0;
   release(&plic_lock);
 }
 
@@ -82,7 +82,7 @@ int
 plic_claim(void)
 {
   int hart = cpuid();
-  int irq = *(uint32*)PLIC_SCLAIM(hart);
+  int irq = *(volatile uint32 *)PLIC_SCLAIM(hart);
   return irq;
 }
 
@@ -91,7 +91,7 @@ void
 plic_complete(int irq)
 {
   int hart = cpuid();
-  *(uint32*)PLIC_SCLAIM(hart) = irq;
+  *(volatile uint32 *)PLIC_SCLAIM(hart) = irq;
 }
 
 // tell the PLIC we've served this IRQ on the specific hart that claimed it.
@@ -99,5 +99,5 @@ void
 plic_complete_on_hart(int hart, int irq)
 {
   if(hart >= 0 && irq > 0)
-    *(uint32*)PLIC_SCLAIM(hart) = irq;
+    *(volatile uint32 *)PLIC_SCLAIM(hart) = irq;
 }

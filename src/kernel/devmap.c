@@ -16,6 +16,8 @@
 #include "devdrv.h"
 #include "defs.h"
 
+extern struct proc *initproc;
+
 void
 devmap_init(struct proc *p)
 {
@@ -35,12 +37,13 @@ devmap_cleanup(struct proc *p, pagetable_t pt)
 }
 
 // Permission and physical-range validation hook.
-// Currently enforces architecture MMIO whitelist only; capability /
-// PFLAG_SERVICE gating can be added here once the supervisor is enabled.
+// Restricts MMIO mapping to resident service processes and init, in addition
+// to enforcing the architecture MMIO whitelist.
 static int
 devmap_check_perm(struct proc *p, uint64 pa, uint64 size)
 {
-  (void)p;
+  if(p == 0 || ((p->flags & PFLAG_SERVICE) == 0 && p != initproc))
+    return -1;
   if(!hal_dev_mmio_allowed(pa, size))
     return -1;
   return 0;
