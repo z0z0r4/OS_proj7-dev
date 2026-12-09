@@ -122,7 +122,7 @@ walkaddr(pagetable_t pagetable, uint64 va)
   pte_t *pte;
   uint64 pa;
 
-  if(va >= MAXVA)
+  if(va >= DEV_MMIO_BASE)
     return 0;
 
   pte = walk(pagetable, va, 0);
@@ -332,7 +332,7 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
 uint64
 cow_alloc(pagetable_t pagetable, uint64 va)
 {
-  if(va >= MAXVA)
+  if(va >= DEV_MMIO_BASE)
     return 0;
   va = PGROUNDDOWN(va);
 
@@ -383,7 +383,7 @@ copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
 
   while(len > 0){
     va0 = PGROUNDDOWN(dstva);
-    if(va0 >= MAXVA)
+    if(va0 >= DEV_MMIO_BASE)
       return -1;
 
     pte = walk(pagetable, va0, 0);
@@ -424,7 +424,7 @@ copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len)
 
   while(len > 0){
     va0 = PGROUNDDOWN(srcva);
-    if(va0 >= MAXVA)
+    if(va0 >= DEV_MMIO_BASE)
       return -1;
     pa0 = walkaddr(pagetable, va0);
     if(pa0 == 0) {
@@ -456,7 +456,7 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
 
   while(got_null == 0 && max > 0){
     va0 = PGROUNDDOWN(srcva);
-    if(va0 >= MAXVA)
+    if(va0 >= DEV_MMIO_BASE)
       return -1;
     pa0 = walkaddr(pagetable, va0);
     if(pa0 == 0) {
