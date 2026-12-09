@@ -12,7 +12,7 @@ pagetable_t kernel_pagetable;
 void
 tlbinit(void)
 {
-  asm volatile("invtlb  0x0,$zero,$zero");
+  asm volatile("invtlb  0x0,$zero,$zero" : : : "memory");
   w_csr_stlbps(0xcU);
   w_csr_asid(0x0U);
   w_csr_tlbrehi(0xcU);
