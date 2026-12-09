@@ -55,7 +55,9 @@ function TraceNode({ data }) {
         <strong>{data.title}</strong>
         <code>{data.fn}</code>
       </span>
-      <span className="trace-node__file">{data.file.replace('src/', '')}:{data.line}</span>
+      <span className="trace-node__file">
+        {data.file.replace('src/', '')}{data.line ? `:${data.line}` : data.symbol ? ` · ${data.symbol}` : ''}
+      </span>
       <Handle type="source" position={data.sourcePosition || Position.Bottom} />
     </button>
   );
@@ -135,12 +137,15 @@ function SourceView({ node }) {
     let active = true;
     setSource(null);
     setError('');
-    fetch(`/api/source?file=${encodeURIComponent(node.file)}&line=${node.line}`)
+    const params = new URLSearchParams({ file: node.file });
+    if (node.symbol) params.set('symbol', node.symbol);
+    if (node.line) params.set('line', String(node.line));
+    fetch(`/api/source?${params.toString()}`)
       .then((response) => response.ok ? response.json() : response.json().then((body) => Promise.reject(new Error(body.error))))
       .then((body) => active && setSource(body))
       .catch((reason) => active && setError(reason.message));
     return () => { active = false; };
-  }, [node.file, node.line]);
+  }, [node.file, node.line, node.symbol]);
 
   if (error) return <div className="source-empty">{error}</div>;
   if (!source) return <div className="source-empty">正在读取当前仓库源码…</div>;
@@ -200,7 +205,7 @@ function DetailPanel({ node, onClose }) {
             </div>
           )}
           <button className="source-link" onClick={() => setTab('source')}>
-            <FileCode2 size={15} /> {node.file}:{node.line} <ExternalLink size={13} />
+            <FileCode2 size={15} /> {node.file}{node.line ? `:${node.line}` : node.symbol ? ` · ${node.symbol}` : ''} <ExternalLink size={13} />
           </button>
         </div>
       )}

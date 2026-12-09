@@ -11,6 +11,7 @@ import {
   getAiConfig,
   validateModelTrace,
 } from './ai-trace.js';
+import { traceCommand } from '../src/traces.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const readSourceLine = (relative, lineNumber) => {
@@ -148,4 +149,47 @@ test('AI request stops when the browser cancels an obsolete command', async () =
   });
   controller.abort();
   await assert.rejects(pending, /AI 分析已取消/);
+});
+
+test('every deterministic trace node resolves its file and symbol dynamically against the live repo', () => {
+  const state = { cwd: '/', mounts: { ext2: '/mnt', fat32: '/fat' } };
+  const commands = [
+    'ls /',
+    'cat /README',
+    'cat /mnt/hello.c',
+    'cat /fat/HELLO.TXT',
+    'echo hi',
+    'echo hi > /note',
+    'echo hi > /mnt/note',
+    'echo hi > /fat/NOTE.TXT',
+    'mount ext2 /mnt',
+    'mount fat32 /fat',
+    'umount /mnt',
+    'umount /fat',
+    'umount /',
+    'mkdir /d',
+    'mkdir /mnt/d',
+    'mkdir /fat/D',
+    'rm /a',
+    'rm /mnt/a',
+    'rm /fat/A',
+    'ln /a /b',
+    'ln /mnt/a /mnt/b',
+    'ln /fat/A /fat/B',
+    'cd /mnt',
+    'cd /fat',
+    'cd /',
+    'ps',
+  ];
+  for (const cmd of commands) {
+    const trace = traceCommand(cmd, state);
+    assert.ok(trace.nodes.length >= 3, `expected >=3 nodes for "${cmd}"`);
+    for (const node of trace.nodes) {
+      assert.ok(node.symbol, `missing symbol anchor on ${cmd} -> ${node.id}`);
+      const fullPath = path.join(REPO_ROOT, node.file);
+      assert.ok(fs.existsSync(fullPath), `missing file ${node.file} for ${cmd} -> ${node.id}`);
+      const resolved = findSymbolLine(REPO_ROOT, node.file, node.symbol);
+      assert.ok(resolved > 0, `symbol "${node.symbol}" not found in ${node.file} for ${cmd} -> ${node.id}`);
+    }
+  }
 });

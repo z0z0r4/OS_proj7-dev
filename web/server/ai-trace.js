@@ -43,6 +43,7 @@ export function findSymbolLine(repoRoot, relative, symbol) {
   const escaped = escapeRegExp(symbol);
   const patterns = [
     new RegExp(`^\\s*${escaped}\\s*\\(`),
+    new RegExp(`^\\s*struct\\s+${escaped}\\s*\\{`),
     new RegExp(`^\\s*${escaped}\\s*:`),
     new RegExp(`\\bentry\\s*\\(\\s*["']?${escaped}\\b`),
     new RegExp(`\\b${escaped}\\b`),
@@ -96,7 +97,8 @@ export function collectEvidence(repoRoot, payload) {
   const items = [];
   const seen = new Set();
   for (const node of payload.baseTrace?.nodes || []) {
-    addEvidence(items, seen, repoRoot, node.file, node.line, node.fn);
+    const focus = (node.symbol && findSymbolLine(repoRoot, node.file, node.symbol)) || node.line;
+    addEvidence(items, seen, repoRoot, node.file, focus, node.fn);
   }
 
   const program = commandName(payload.command);
@@ -112,10 +114,12 @@ export function collectEvidence(repoRoot, payload) {
       if (wrapperLine) addEvidence(items, seen, repoRoot, 'src/user/usys.pl', wrapperLine, `${syscall} system-call wrapper`);
       const dispatchLine = findTextLine(repoRoot, 'src/kernel/syscall.c', new RegExp(`SYS_${escapeRegExp(syscall)}\\]`));
       if (dispatchLine) addEvidence(items, seen, repoRoot, 'src/kernel/syscall.c', dispatchLine, `${syscall} dispatch entry`);
-      for (const implementation of ['src/kernel/sysfile.c', 'src/kernel/sysproc.c']) {
-        const sysLine = findSymbolLine(repoRoot, implementation, `sys_${syscall}`);
-        if (sysLine) addEvidence(items, seen, repoRoot, implementation, sysLine, `sys_${syscall}`);
-      }
+      const sysLine = findSymbolLine(repoRoot, 'src/kernel/sysproc.c', `sys_${syscall}`);
+      if (sysLine) addEvidence(items, seen, repoRoot, 'src/kernel/sysproc.c', sysLine, `sys_${syscall}`);
+      const ulibLine = findSymbolLine(repoRoot, 'src/user/ulib.c', syscall);
+      if (ulibLine) addEvidence(items, seen, repoRoot, 'src/user/ulib.c', ulibLine, `ulib ${syscall}`);
+      const vfsLine = findSymbolLine(repoRoot, 'src/user/vfsd.c', `handle_${syscall}`);
+      if (vfsLine) addEvidence(items, seen, repoRoot, 'src/user/vfsd.c', vfsLine, `vfsd::handle_${syscall}`);
     }
   }
 
@@ -220,7 +224,8 @@ function buildPrompt(payload, evidence) {
       title: clip(node.title, 80),
       fn: clip(node.fn, 140),
       file: normalizeSourcePath(node.file),
-      line: Number(node.line) || 1,
+      symbol: clip(node.symbol, 80),
+      line: Number(node.line) || 0,
     })),
   };
   return [
