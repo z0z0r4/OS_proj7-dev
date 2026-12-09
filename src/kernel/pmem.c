@@ -28,6 +28,8 @@
 #include "proc.h"
 #include "defs.h"
 
+extern struct proc *initproc;
+
 void
 pmem_init(struct proc *p)
 {
@@ -50,13 +52,11 @@ pmem_cleanup(struct proc *p, pagetable_t pt)
 }
 
 // Permission gate for pinned physical memory allocation.
-// Currently bounded by per-process NPMEM / PMEM_MAX_PAGES quotas;
-// PFLAG_SERVICE / capability gating can be tightened here alongside
-// devmap_check_perm() once the supervisor policy is enabled.
+// Restricts pinned DMA page allocation to resident service processes and init.
 static int
 pmem_check_perm(struct proc *p)
 {
-  if(p == 0)
+  if(p == 0 || ((p->flags & PFLAG_SERVICE) == 0 && p != initproc))
     return -1;
   return 0;
 }
