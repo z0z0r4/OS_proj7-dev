@@ -28,6 +28,7 @@
 #include "abi/vfs_abi.h"
 #include "abi/exec_abi.h"
 #include "user/user.h"
+#include "user/ipc_loop.h"
 
 #define STAGE_SZ    4096
 
@@ -182,6 +183,8 @@ fs_namelen(const char *name)
   return n;
 }
 
+static struct ipc_loop srv_loop;
+
 static void
 reply_status(uint64 rcvid, int status, uint64 d0)
 {
@@ -191,7 +194,7 @@ reply_status(uint64 rcvid, int status, uint64 d0)
   memset(&rep, 0, sizeof(rep));
   rep.status = status;
   rep.data[0] = d0;
-  ipc_reply(rcvid, &rep);
+  ipc_loop_reply(&srv_loop, rcvid, &rep);
 }
 
 // ---- Backend FS IPC client helpers (vfsd -> xv6fsd / ext2d / fat32d) ----
@@ -1489,35 +1492,30 @@ extract_path_grant(const struct ipc_request_msg *req, int gslot,
 
 // ---- VFS request handlers ----
 
-static void
+#define VFS_DEFERRED (-0x40000000)
+
+static int
 handle_open(const struct ipc_request_msg *req)
 {
   int pid = req->sender_pid;
   int omode = (int)req->data[0];
 
   char path[MAXPATH];
-  if(extract_path_grant(req, 0, path, MAXPATH) < 0){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+  if(extract_path_grant(req, 0, path, MAXPATH) < 0)
+    return -1;
 
   struct vfs_proc *vp = find_or_alloc_proc(pid);
-  if(vp == 0){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+  if(vp == 0)
+    return -1;
 
   int vf_idx = alloc_vfile();
-  if(vf_idx < 0){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+  if(vf_idx < 0)
+    return -1;
 
   int fd = alloc_fd(vp, vf_idx);
   if(fd < 0){
     vfiles[vf_idx].refcnt = 0;
-    reply_status(req->rcvid, -1, 0);
-    return;
+    return -1;
   }
 
   struct vnode *vn = 0;
@@ -1536,8 +1534,7 @@ handle_open(const struct ipc_request_msg *req)
   if(vn == 0){
     vp->ofile[fd] = -1;
     vfiles[vf_idx].refcnt = 0;
-    reply_status(req->rcvid, eagain ? VFS_EAGAIN : -1, 0);
-    return;
+    return eagain ? VFS_EAGAIN : -1;
   }
 
   if(vn->type == T_DEVICE &&
@@ -1545,8 +1542,7 @@ handle_open(const struct ipc_request_msg *req)
     vput(vn);
     vp->ofile[fd] = -1;
     vfiles[vf_idx].refcnt = 0;
-    reply_status(req->rcvid, -1, 0);
-    return;
+    return -1;
   }
 
   if((omode & O_TRUNC) && vn->type == T_FILE)
@@ -1559,59 +1555,49 @@ handle_open(const struct ipc_request_msg *req)
   vf->readable = !(omode & O_WRONLY);
   vf->writable = (omode & O_WRONLY) || (omode & O_RDWR);
 
-  reply_status(req->rcvid, fd, 0);
+  return fd;
 }
 
-static void
+static int
 handle_read(const struct ipc_request_msg *req)
 {
   int fd = (int)req->data[0];
   int n = (int)req->data[1];
-  if(fd < 0 || fd >= NOFILE || n < 0){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+  if(fd < 0 || fd >= NOFILE || n < 0)
+    return -1;
 
   struct vfs_proc *vp = find_proc(req->sender_pid);
-  if(vp == 0 || vp->ofile[fd] < 0){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+  if(vp == 0 || vp->ofile[fd] < 0)
+    return -1;
 
   struct vfs_file *vf = &vfiles[vp->ofile[fd]];
-  if(!vf->readable){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
-  if(n == 0){
-    reply_status(req->rcvid, 0, 0);
-    return;
-  }
-  if((req->grant_flags[0] & IPC_GRANT_W) == 0 || req->grant_len[0] < (uint32)n){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+  if(!vf->readable)
+    return -1;
+  if(n == 0)
+    return 0;
+  if((req->grant_flags[0] & IPC_GRANT_W) == 0 || req->grant_len[0] < (uint32)n)
+    return -1;
 
   if(vf->type == VF_PIPE){
     struct vfs_pipe *pi = &pipes[vf->pipe_id];
     if(oldest_waiter(WAIT_PIPE_READ, vf->pipe_id) == 0 &&
        pipe_step_read(pi, req->rcvid, (uint32)n)){
       pump_pipe(vf->pipe_id);
-      return;
+      return VFS_DEFERRED;
     }
     if(park_waiter(WAIT_PIPE_READ, req->sender_pid, vf->pipe_id,
                    req->rcvid, (uint32)n, 0) < 0)
-      reply_status(req->rcvid, -1, 0);
-    return;
+      return -1;
+    return VFS_DEFERRED;
   }
 
   if(vf->type == VF_CONSOLE){
     if(!has_console_waiters() && console_step_read(req->rcvid, (uint32)n))
-      return;
+      return VFS_DEFERRED;
     if(park_waiter(WAIT_CONSOLE_READ, req->sender_pid, -1,
                    req->rcvid, (uint32)n, 0) < 0)
-      reply_status(req->rcvid, -1, 0);
-    return;
+      return -1;
+    return VFS_DEFERRED;
   }
 
   if(vf->type == VF_INODE && vf->vp != 0){
@@ -1630,58 +1616,43 @@ handle_read(const struct ipc_request_msg *req)
         if(r > 0)
           next_off = vf->off + (uint)r;
       }
-      if(r < 0){
-        reply_status(req->rcvid, (total > 0) ? (int)total : -1, 0);
-        return;
-      }
+      if(r < 0)
+        return (total > 0) ? (int)total : -1;
       if(r == 0)
         break;
 
-      if(ipc_grant_write(req->rcvid, 0, total, fs_stage, (uint32)r) != EIPC_OK){
-        reply_status(req->rcvid, (total > 0) ? (int)total : -1, 0);
-        return;
-      }
+      if(ipc_grant_write(req->rcvid, 0, total, fs_stage, (uint32)r) != EIPC_OK)
+        return (total > 0) ? (int)total : -1;
       vf->off = next_off;
       total += (uint32)r;
       if((uint32)r < chunk)
         break;
     }
-    reply_status(req->rcvid, (int)total, 0);
-    return;
+    return (int)total;
   }
 
-  reply_status(req->rcvid, -1, 0);
+  return -1;
 }
 
-static void
+static int
 handle_write(const struct ipc_request_msg *req)
 {
   int fd = (int)req->data[0];
   int n = (int)req->data[1];
-  if(fd < 0 || fd >= NOFILE || n < 0){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+  if(fd < 0 || fd >= NOFILE || n < 0)
+    return -1;
 
   struct vfs_proc *vp = find_proc(req->sender_pid);
-  if(vp == 0 || vp->ofile[fd] < 0){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+  if(vp == 0 || vp->ofile[fd] < 0)
+    return -1;
 
   struct vfs_file *vf = &vfiles[vp->ofile[fd]];
-  if(!vf->writable){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
-  if(n == 0){
-    reply_status(req->rcvid, 0, 0);
-    return;
-  }
-  if((req->grant_flags[0] & IPC_GRANT_R) == 0 || req->grant_len[0] < (uint32)n){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+  if(!vf->writable)
+    return -1;
+  if(n == 0)
+    return 0;
+  if((req->grant_flags[0] & IPC_GRANT_R) == 0 || req->grant_len[0] < (uint32)n)
+    return -1;
 
   if(vf->type == VF_PIPE){
     int pid_slot = vf->pipe_id;
@@ -1691,16 +1662,16 @@ handle_write(const struct ipc_request_msg *req)
       int done = pipe_step_write(pi, req->rcvid, (uint32)n, &off);
       pump_pipe(pid_slot);
       if(done)
-        return;
+        return VFS_DEFERRED;
       done = pipe_step_write(pi, req->rcvid, (uint32)n, &off);
       pump_pipe(pid_slot);
       if(done)
-        return;
+        return VFS_DEFERRED;
     }
     if(park_waiter(WAIT_PIPE_WRITE, req->sender_pid, pid_slot,
                    req->rcvid, (uint32)n, off) < 0)
-      reply_status(req->rcvid, -1, 0);
-    return;
+      return -1;
+    return VFS_DEFERRED;
   }
 
   if(vf->type == VF_CONSOLE){
@@ -1709,10 +1680,8 @@ handle_write(const struct ipc_request_msg *req)
       uint32 chunk = (uint32)n - done;
       if(chunk > STAGE_SZ)
         chunk = STAGE_SZ;
-      if(ipc_grant_read(req->rcvid, 0, fs_stage, done, chunk) != EIPC_OK){
-        reply_status(req->rcvid, (done > 0) ? (int)done : -1, 0);
-        return;
-      }
+      if(ipc_grant_read(req->rcvid, 0, fs_stage, done, chunk) != EIPC_OK)
+        return (done > 0) ? (int)done : -1;
 
       struct ipc_request_msg creq;
       struct ipc_reply_msg cresp;
@@ -1725,16 +1694,13 @@ handle_write(const struct ipc_request_msg *req)
       cgrant.flags = IPC_GRANT_R;
 
       if(ipc_call_grant(console_cap, &creq, &cresp, &cgrant, 1) != EIPC_OK ||
-         cresp.status < 0){
-        reply_status(req->rcvid, (done > 0) ? (int)done : -1, 0);
-        return;
-      }
+         cresp.status < 0)
+        return (done > 0) ? (int)done : -1;
       done += (uint32)cresp.status;
       if((uint32)cresp.status < chunk)
         break;
     }
-    reply_status(req->rcvid, (int)done, 0);
-    return;
+    return (int)done;
   }
 
   if(vf->type == VF_INODE && vf->vp != 0){
@@ -1743,139 +1709,106 @@ handle_write(const struct ipc_request_msg *req)
       uint32 chunk = (uint32)n - done;
       if(chunk > STAGE_SZ)
         chunk = STAGE_SZ;
-      if(ipc_grant_read(req->rcvid, 0, fs_stage, done, chunk) != EIPC_OK){
-        reply_status(req->rcvid, -1, 0);
-        return;
-      }
+      if(ipc_grant_read(req->rcvid, 0, fs_stage, done, chunk) != EIPC_OK)
+        return -1;
       int w = fs_write(vf->vp, fs_stage, vf->off, chunk);
-      if(w > 0)
+      if(w > 0){
         vf->off += (uint)w;
-      if(w != (int)chunk){
-        reply_status(req->rcvid, -1, 0);
-        return;
+        done += (uint32)w;
       }
-      done += chunk;
+      if(w != (int)chunk)
+        return (done > 0) ? (int)done : -1;
     }
-    reply_status(req->rcvid, (int)done, 0);
-    return;
+    return (int)done;
   }
 
-  reply_status(req->rcvid, -1, 0);
+  return -1;
 }
 
-static void
+static int
 handle_close(const struct ipc_request_msg *req)
 {
   int fd = (int)req->data[0];
-  if(fd < 0 || fd >= NOFILE){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+  if(fd < 0 || fd >= NOFILE)
+    return -1;
 
   struct vfs_proc *vp = find_proc(req->sender_pid);
-  if(vp == 0 || vp->ofile[fd] < 0){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+  if(vp == 0 || vp->ofile[fd] < 0)
+    return -1;
 
   int vf_idx = vp->ofile[fd];
   vp->ofile[fd] = -1;
   vfile_close(vf_idx);
-  reply_status(req->rcvid, 0, 0);
+  return 0;
 }
 
-static void
+static int
 handle_dup(const struct ipc_request_msg *req)
 {
   int fd = (int)req->data[0];
-  if(fd < 0 || fd >= NOFILE){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+  if(fd < 0 || fd >= NOFILE)
+    return -1;
 
   struct vfs_proc *vp = find_proc(req->sender_pid);
-  if(vp == 0 || vp->ofile[fd] < 0){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+  if(vp == 0 || vp->ofile[fd] < 0)
+    return -1;
 
   int vf_idx = vp->ofile[fd];
   int new_fd = alloc_fd(vp, vf_idx);
-  if(new_fd < 0){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+  if(new_fd < 0)
+    return -1;
 
   vfiles[vf_idx].refcnt++;
-  reply_status(req->rcvid, new_fd, 0);
+  return new_fd;
 }
 
-static void
+static int
 handle_fstat(const struct ipc_request_msg *req)
 {
   int fd = (int)req->data[0];
-  if(fd < 0 || fd >= NOFILE){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+  if(fd < 0 || fd >= NOFILE)
+    return -1;
   if((req->grant_flags[0] & IPC_GRANT_W) == 0 ||
-     req->grant_len[0] < sizeof(struct stat)){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+     req->grant_len[0] < sizeof(struct stat))
+    return -1;
 
   struct vfs_proc *vp = find_proc(req->sender_pid);
-  if(vp == 0 || vp->ofile[fd] < 0){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+  if(vp == 0 || vp->ofile[fd] < 0)
+    return -1;
 
   struct vfs_file *vf = &vfiles[vp->ofile[fd]];
-  if((vf->type != VF_INODE && vf->type != VF_CONSOLE) || vf->vp == 0){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+  if((vf->type != VF_INODE && vf->type != VF_CONSOLE) || vf->vp == 0)
+    return -1;
 
   struct stat st;
-  if(fs_stat(vf->vp, &st) < 0){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
-  if(ipc_grant_write(req->rcvid, 0, 0, &st, sizeof(st)) != EIPC_OK){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
-  reply_status(req->rcvid, 0, 0);
+  if(fs_stat(vf->vp, &st) < 0)
+    return -1;
+  if(ipc_grant_write(req->rcvid, 0, 0, &st, sizeof(st)) != EIPC_OK)
+    return -1;
+  return 0;
 }
 
-static void
+static int
 handle_pipe(const struct ipc_request_msg *req)
 {
   if((req->grant_flags[0] & IPC_GRANT_W) == 0 ||
-     req->grant_len[0] < 2 * sizeof(int)){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+     req->grant_len[0] < 2 * sizeof(int))
+    return -1;
 
   struct vfs_proc *vp = find_or_alloc_proc(req->sender_pid);
-  if(vp == 0){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+  if(vp == 0)
+    return -1;
 
   int pid_slot = alloc_pipe_slot();
-  if(pid_slot < 0){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+  if(pid_slot < 0)
+    return -1;
 
   int rf_idx = alloc_vfile();
   int wf_idx = (rf_idx >= 0) ? alloc_vfile() : -1;
   if(rf_idx < 0 || wf_idx < 0){
     if(rf_idx >= 0) vfiles[rf_idx].refcnt = 0;
     pipes[pid_slot].used = 0;
-    reply_status(req->rcvid, -1, 0);
-    return;
+    return -1;
   }
 
   vfiles[rf_idx].type = VF_PIPE;
@@ -1894,8 +1827,7 @@ handle_pipe(const struct ipc_request_msg *req)
     if(fd0 >= 0) vp->ofile[fd0] = -1;
     vfile_close(rf_idx);
     vfile_close(wf_idx);
-    reply_status(req->rcvid, -1, 0);
-    return;
+    return -1;
   }
 
   int fds[2] = { fd0, fd1 };
@@ -1904,150 +1836,117 @@ handle_pipe(const struct ipc_request_msg *req)
     vp->ofile[fd1] = -1;
     vfile_close(rf_idx);
     vfile_close(wf_idx);
-    reply_status(req->rcvid, -1, 0);
-    return;
+    return -1;
   }
 
-  reply_status(req->rcvid, 0, 0);
+  return 0;
 }
 
-static void
+static int
 handle_chdir(const struct ipc_request_msg *req)
 {
   char path[MAXPATH];
-  if(extract_path_grant(req, 0, path, MAXPATH) < 0){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+  if(extract_path_grant(req, 0, path, MAXPATH) < 0)
+    return -1;
 
   struct vfs_proc *pr = find_or_alloc_proc(req->sender_pid);
-  if(pr == 0){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+  if(pr == 0)
+    return -1;
 
   struct vnode *vn = vfs_namei(req->sender_pid, path);
-  if(vn == 0){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+  if(vn == 0)
+    return -1;
   if(vn->type != T_DIR){
     vput(vn);
-    reply_status(req->rcvid, -1, 0);
-    return;
+    return -1;
   }
 
   if(pr->cwd != 0)
     vput(pr->cwd);
   pr->cwd = vn;
-  reply_status(req->rcvid, 0, 0);
+  return 0;
 }
 
-static void
+static int
 handle_mkdir(const struct ipc_request_msg *req)
 {
   char path[MAXPATH];
-  if(extract_path_grant(req, 0, path, MAXPATH) < 0){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+  if(extract_path_grant(req, 0, path, MAXPATH) < 0)
+    return -1;
 
   struct vnode *vn = vfs_create_path(req->sender_pid, path, T_DIR, 0, 0, 0);
-  if(vn == 0){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+  if(vn == 0)
+    return -1;
   vput(vn);
-  reply_status(req->rcvid, 0, 0);
+  return 0;
 }
 
-static void
+static int
 handle_mknod(const struct ipc_request_msg *req)
 {
   char path[MAXPATH];
-  if(extract_path_grant(req, 0, path, MAXPATH) < 0){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+  if(extract_path_grant(req, 0, path, MAXPATH) < 0)
+    return -1;
 
   short major = (short)req->data[0];
   short minor = (short)req->data[1];
   struct vnode *vn = vfs_create_path(req->sender_pid, path, T_DEVICE, major, minor, 0);
-  if(vn == 0){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+  if(vn == 0)
+    return -1;
   vput(vn);
-  reply_status(req->rcvid, 0, 0);
+  return 0;
 }
 
-static void
+static int
 handle_unlink(const struct ipc_request_msg *req)
 {
   char path[MAXPATH];
-  if(extract_path_grant(req, 0, path, MAXPATH) < 0){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
-
-  reply_status(req->rcvid, vfs_unlink_path(req->sender_pid, path), 0);
+  if(extract_path_grant(req, 0, path, MAXPATH) < 0)
+    return -1;
+  return vfs_unlink_path(req->sender_pid, path);
 }
 
-static void
+static int
 handle_link(const struct ipc_request_msg *req)
 {
   char oldpath[MAXPATH], newpath[MAXPATH];
   if(extract_path_grant(req, 0, oldpath, MAXPATH) < 0 ||
-     extract_path_grant(req, 1, newpath, MAXPATH) < 0){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
-
-  reply_status(req->rcvid, vfs_link_path(req->sender_pid, oldpath, newpath), 0);
+     extract_path_grant(req, 1, newpath, MAXPATH) < 0)
+    return -1;
+  return vfs_link_path(req->sender_pid, oldpath, newpath);
 }
 
-static void
+static int
 handle_mount(const struct ipc_request_msg *req)
 {
   char fstype[VFS_MAX_FSTYPE], path[MAXPATH];
   if(extract_path_grant(req, 0, fstype, sizeof(fstype)) < 0 ||
-     extract_path_grant(req, 1, path, MAXPATH) < 0){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
-
-  int dev = (int)req->data[0];
-  reply_status(req->rcvid, vfs_do_mount(req->sender_pid, fstype, path, dev), 0);
+     extract_path_grant(req, 1, path, MAXPATH) < 0)
+    return -1;
+  return vfs_do_mount(req->sender_pid, fstype, path, (int)req->data[0]);
 }
 
-static void
+static int
 handle_umount(const struct ipc_request_msg *req)
 {
   char path[MAXPATH];
-  if(extract_path_grant(req, 0, path, MAXPATH) < 0){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
-
-  reply_status(req->rcvid, vfs_do_umount(req->sender_pid, path), 0);
+  if(extract_path_grant(req, 0, path, MAXPATH) < 0)
+    return -1;
+  return vfs_do_umount(req->sender_pid, path);
 }
 
 // ---- Kernel-only ELF loader handlers (sender_pid == 0 strictly enforced) ----
 
-static void
-handle_exec_open(const struct ipc_request_msg *req)
+static int
+handle_exec_open(const struct ipc_request_msg *req, uint64 *d0_out)
 {
-  if(req->sender_pid != 0){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+  if(req->sender_pid != 0)
+    return -1;
 
   int pid = (int)req->data[0];
   char path[MAXPATH];
-  if(extract_path_grant(req, 0, path, MAXPATH) < 0){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+  if(extract_path_grant(req, 0, path, MAXPATH) < 0)
+    return -1;
 
   int slot = -1;
   for(int i = 0; i < NEXEC_SLOT; i++){
@@ -2056,10 +1955,8 @@ handle_exec_open(const struct ipc_request_msg *req)
       break;
     }
   }
-  if(slot < 0){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+  if(slot < 0)
+    return -1;
 
   struct vnode *vn = vfs_namei(pid, path);
   if(vn == 0 && path[0] != '/'){
@@ -2082,24 +1979,22 @@ handle_exec_open(const struct ipc_request_msg *req)
   if(vn == 0 || vn->type != T_FILE){
     if(vn != 0)
       vput(vn);
-    reply_status(req->rcvid, -1, 0);
-    return;
+    return -1;
   }
 
   uint64 gen = ++exec_gen_seq;
   exec_slots[slot].used = 1;
   exec_slots[slot].gen = gen;
   exec_slots[slot].vp = vn;
-  reply_status(req->rcvid, slot, gen);
+  *d0_out = gen;
+  return slot;
 }
 
-static void
+static int
 handle_exec_read(const struct ipc_request_msg *req)
 {
-  if(req->sender_pid != 0){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+  if(req->sender_pid != 0)
+    return -1;
 
   int slot = (int)req->data[0];
   uint64 gen = req->data[1];
@@ -2108,72 +2003,54 @@ handle_exec_read(const struct ipc_request_msg *req)
 
   if(slot < 0 || slot >= NEXEC_SLOT ||
      !exec_slots[slot].used || exec_slots[slot].gen != gen ||
-     off > 0xffffffffULL || n > STAGE_SZ || off + n < off){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
-  if(n == 0){
-    reply_status(req->rcvid, 0, 0);
-    return;
-  }
-  if((req->grant_flags[0] & IPC_GRANT_W) == 0 || req->grant_len[0] < (uint32)n){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+     off > 0xffffffffULL || n > STAGE_SZ || off + n < off)
+    return -1;
+  if(n == 0)
+    return 0;
+  if((req->grant_flags[0] & IPC_GRANT_W) == 0 || req->grant_len[0] < (uint32)n)
+    return -1;
 
   int r = fs_read(exec_slots[slot].vp, fs_stage, (uint)off, (uint)n);
-  if(r < 0){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
-  if(r > 0 && ipc_grant_write(req->rcvid, 0, 0, fs_stage, (uint32)r) != EIPC_OK){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
-  reply_status(req->rcvid, r, 0);
+  if(r < 0)
+    return -1;
+  if(r > 0 && ipc_grant_write(req->rcvid, 0, 0, fs_stage, (uint32)r) != EIPC_OK)
+    return -1;
+  return r;
 }
 
-static void
+static int
 handle_exec_close(const struct ipc_request_msg *req)
 {
-  if(req->sender_pid != 0){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+  if(req->sender_pid != 0)
+    return -1;
 
   int slot = (int)req->data[0];
   uint64 gen = req->data[1];
   if(slot < 0 || slot >= NEXEC_SLOT ||
-     !exec_slots[slot].used || exec_slots[slot].gen != gen){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+     !exec_slots[slot].used || exec_slots[slot].gen != gen)
+    return -1;
 
   struct vnode *vn = exec_slots[slot].vp;
   memset(&exec_slots[slot], 0, sizeof(exec_slots[slot]));
   if(vn != 0)
     vput(vn);
-  reply_status(req->rcvid, 0, 0);
+  return 0;
 }
 
 // ---- Process lifecycle hooks (sender_pid == 0 strictly enforced) ----
 
-static void
+static int
 handle_hook_fork(const struct ipc_request_msg *req)
 {
-  if(req->sender_pid != 0){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+  if(req->sender_pid != 0)
+    return -1;
 
   int ppid = (int)req->data[0];
   int cpid = (int)req->data[1];
 
   struct vfs_proc *child = find_or_alloc_proc(cpid);
-  if(child == 0){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+  if(child == 0)
+    return -1;
 
   struct vfs_proc *parent = find_proc(ppid);
   if(parent != 0){
@@ -2195,16 +2072,14 @@ handle_hook_fork(const struct ipc_request_msg *req)
       child->cwd = vfs_root();
   }
 
-  reply_status(req->rcvid, 0, 0);
+  return 0;
 }
 
-static void
+static int
 handle_hook_exit(const struct ipc_request_msg *req)
 {
-  if(req->sender_pid != 0){
-    reply_status(req->rcvid, -1, 0);
-    return;
-  }
+  if(req->sender_pid != 0)
+    return -1;
 
   int pid = (int)req->data[0];
 
@@ -2230,7 +2105,7 @@ handle_hook_exit(const struct ipc_request_msg *req)
     vp->pid = 0;
   }
 
-  reply_status(req->rcvid, 0, 0);
+  return 0;
 }
 
 int
@@ -2260,79 +2135,84 @@ main(int argc, char *argv[])
     exit(1);
   ipc_close(hook_cap);
 
+  ipc_loop_init(&srv_loop, recv_cap);
   struct ipc_request_msg req;
-  while(ipc_recv(recv_cap, &req) == EIPC_OK){
+  while(ipc_loop_next(&srv_loop, &req) == EIPC_OK){
     if(req.tag == IPC_TAG_NOTIFY){
       if(req.notify & VFS_NOTIFY_CONSOLE_RX)
         pump_console_waiters();
       continue;
     }
 
+    int status;
+    uint64 d0 = 0;
     switch(req.tag){
     case VFS_OP_PING:
-      reply_status(req.rcvid, 0, 0);
+      status = 0;
       break;
     case VFS_OP_OPEN:
-      handle_open(&req);
+      status = handle_open(&req);
       break;
     case VFS_OP_READ:
-      handle_read(&req);
+      status = handle_read(&req);
       break;
     case VFS_OP_WRITE:
-      handle_write(&req);
+      status = handle_write(&req);
       break;
     case VFS_OP_CLOSE:
-      handle_close(&req);
+      status = handle_close(&req);
       break;
     case VFS_OP_DUP:
-      handle_dup(&req);
+      status = handle_dup(&req);
       break;
     case VFS_OP_FSTAT:
-      handle_fstat(&req);
+      status = handle_fstat(&req);
       break;
     case VFS_OP_PIPE:
-      handle_pipe(&req);
+      status = handle_pipe(&req);
       break;
     case VFS_OP_CHDIR:
-      handle_chdir(&req);
+      status = handle_chdir(&req);
       break;
     case VFS_OP_MKDIR:
-      handle_mkdir(&req);
+      status = handle_mkdir(&req);
       break;
     case VFS_OP_MKNOD:
-      handle_mknod(&req);
+      status = handle_mknod(&req);
       break;
     case VFS_OP_UNLINK:
-      handle_unlink(&req);
+      status = handle_unlink(&req);
       break;
     case VFS_OP_LINK:
-      handle_link(&req);
+      status = handle_link(&req);
       break;
     case VFS_OP_MOUNT:
-      handle_mount(&req);
+      status = handle_mount(&req);
       break;
     case VFS_OP_UMOUNT:
-      handle_umount(&req);
+      status = handle_umount(&req);
       break;
     case EXEC_OP_OPEN:
-      handle_exec_open(&req);
+      status = handle_exec_open(&req, &d0);
       break;
     case EXEC_OP_READ:
-      handle_exec_read(&req);
+      status = handle_exec_read(&req);
       break;
     case EXEC_OP_CLOSE:
-      handle_exec_close(&req);
+      status = handle_exec_close(&req);
       break;
     case PROC_HOOK_FORK:
-      handle_hook_fork(&req);
+      status = handle_hook_fork(&req);
       break;
     case PROC_HOOK_EXIT:
-      handle_hook_exit(&req);
+      status = handle_hook_exit(&req);
       break;
     default:
-      reply_status(req.rcvid, EIPC_INVAL, 0);
+      status = EIPC_INVAL;
       break;
     }
+    if(status != VFS_DEFERRED)
+      reply_status(req.rcvid, status, d0);
   }
 
   proc_hook_unregister();
