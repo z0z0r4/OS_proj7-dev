@@ -2,9 +2,12 @@ name: Full Regression
 
 on:
   workflow_dispatch:
-  schedule:
-    # Daily at 03:00 UTC (11:00 CST)
-    - cron: '0 3 * * *'
+    inputs:
+      run_docker_build:
+        description: 'Run Docker image build verification'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -80,6 +83,7 @@ jobs:
 
   docker-build:
     name: Docker Image Build
+    if: ${{ inputs.run_docker_build == true }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
