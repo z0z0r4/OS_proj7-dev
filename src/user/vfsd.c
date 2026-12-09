@@ -1748,13 +1748,14 @@ handle_write(const struct ipc_request_msg *req)
         return;
       }
       int w = fs_write(vf->vp, fs_stage, vf->off, chunk);
-      if(w > 0)
+      if(w > 0){
         vf->off += (uint)w;
+        done += (uint32)w;
+      }
       if(w != (int)chunk){
-        reply_status(req->rcvid, -1, 0);
+        reply_status(req->rcvid, (done > 0) ? (int)done : -1, 0);
         return;
       }
-      done += chunk;
     }
     reply_status(req->rcvid, (int)done, 0);
     return;
