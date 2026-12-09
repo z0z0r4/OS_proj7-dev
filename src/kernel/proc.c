@@ -587,10 +587,12 @@ kexit(int status)
   do_proc_hook_unregister(p->pid);
   exec_unbind_pid(p->pid);
 
+  // Release held endpoints and wake pending IPC callers first so a dying
+  // service cannot AB-BA deadlock with proc_notify_exit() subscribers.
+  ipc_proc_exit(p);
+
   // Notify subscribed user-space services before waking waiting parent.
   proc_notify_exit(p->pid);
-
-  ipc_proc_exit(p);
 
   // Revoke delegated IRQ authority at process death, after IPC teardown
   // (which may auto-unbind the route). freeproc() repeats this as an
