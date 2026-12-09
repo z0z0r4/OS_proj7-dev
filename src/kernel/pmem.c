@@ -203,16 +203,29 @@ sys_pmem_free(void)
     return (uint64)-1;
 
   struct proc *p = myproc();
+  int target = -1;
+  int other_valid = 0;
   for(int i = 0; i < NPMEM; i++){
     struct pmem_map *pm = &p->pmem_maps[i];
     if(!pm->valid)
       continue;
-    if(pm->va == va && pm->npages == npages){
-      int do_free = (hal_dev_quiesce_dma() == 0) ? 1 : 0;
-      uvmunmap(p->pagetable, pm->va, pm->npages, do_free);
-      memset(pm, 0, sizeof(*pm));
-      return 0;
-    }
+    if(pm->va == va && pm->npages == npages)
+      target = i;
+    else
+      other_valid++;
   }
-  return (uint64)-1;
+  if(target < 0)
+    return (uint64)-1;
+
+  struct pmem_map *pm = &p->pmem_maps[target];
+  // Only globally quiesce DMA hardware when releasing the process's last
+  // active DMA mapping; if other DMA mappings remain live, avoid resetting
+  // in-flight device I/O and quarantine these pages (do_free = 0) instead.
+  int do_free = 0;
+  if(other_valid == 0)
+    do_free = (hal_dev_quiesce_dma() == 0) ? 1 : 0;
+
+  uvmunmap(p->pagetable, pm->va, pm->npages, do_free);
+  memset(pm, 0, sizeof(*pm));
+  return 0;
 }
