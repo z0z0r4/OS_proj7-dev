@@ -9,6 +9,10 @@
 #include "abi/vfs_abi.h"
 #include "user/user.h"
 
+// Cached fd 0 classification for gets(): 0 = unknown, 1 = non-device, 2 = T_DEVICE.
+// Invalidated whenever ulib mutates fd 0 via open/close/dup/pipe.
+static int stdin_kind;
+
 int
 open(const char *path, int omode)
 {
@@ -28,8 +32,11 @@ open(const char *path, int omode)
   for(;;){
     if(ipc_call_grant(CAP_VFSD, &req, &resp, &grant, 1) != EIPC_OK)
       return -1;
-    if(resp.status != VFS_EAGAIN)
+    if(resp.status != VFS_EAGAIN){
+      if(resp.status == 0)
+        stdin_kind = 0;
       return resp.status;
+    }
   }
 }
 
@@ -110,6 +117,8 @@ close(int fd)
 
   if(ipc_call(CAP_VFSD, &req, &resp) != EIPC_OK)
     return -1;
+  if(fd == 0)
+    stdin_kind = 0;
   return resp.status;
 }
 
@@ -128,6 +137,8 @@ dup(int fd)
 
   if(ipc_call(CAP_VFSD, &req, &resp) != EIPC_OK)
     return -1;
+  if(resp.status == 0)
+    stdin_kind = 0;
   return resp.status;
 }
 
@@ -172,6 +183,8 @@ pipe(int *p)
 
   if(ipc_call_grant(CAP_VFSD, &req, &resp, &grant, 1) != EIPC_OK)
     return -1;
+  if(resp.status == 0 && (p[0] == 0 || p[1] == 0))
+    stdin_kind = 0;
   return resp.status;
 }
 
@@ -339,6 +352,30 @@ gets(char *buf, int max)
 {
   int i, cc;
   char c;
+
+  if(max <= 0)
+    return buf;
+
+  if(max > 2){
+    if(stdin_kind == 0){
+      struct stat st;
+      stdin_kind = (fstat(0, &st) == 0 && st.type == T_DEVICE) ? 2 : 1;
+    }
+    if(stdin_kind == 2){
+      // Canonical console device always returns at most one line ending at '\n',
+      // avoiding per-byte IPC round-trips without over-reading past line end.
+      for(i = 0; i + 1 < max; ){
+        cc = read(0, buf + i, max - 1 - i);
+        if(cc < 1)
+          break;
+        i += cc;
+        if(buf[i - 1] == '\n' || buf[i - 1] == '\r')
+          break;
+      }
+      buf[i] = '\0';
+      return buf;
+    }
+  }
 
   for(i=0; i+1 < max; ){
     cc = read(0, &c, 1);
