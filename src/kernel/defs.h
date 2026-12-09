@@ -194,6 +194,7 @@ int             hal_dev_info(int, struct dev_info *);
 void            pmem_init(struct proc *);
 void            pmem_cleanup(struct proc *, pagetable_t);
 uint64          hal_kva_to_bus_pa(void *);
+int             hal_dev_quiesce_dma(void);
 
 // number of elements in fixed-size array
 #define NELEM(x) (sizeof(x)/sizeof((x)[0]))

@@ -129,3 +129,18 @@ hal_kva_to_bus_pa(void *kva)
 {
   return (uint64)kva;
 }
+
+// Deterministically halt DMA on platform DMA-capable devices before returning
+// pinned physical pages to kalloc(). Returns 0 if hardware DMA is confirmed
+// quiesced, or -1 if quiescence cannot be verified (caller must quarantine).
+int
+hal_dev_quiesce_dma(void)
+{
+  volatile uint32 *magic = (volatile uint32 *)(VIRTIO0 + 0x000);
+  volatile uint32 *status = (volatile uint32 *)(VIRTIO0 + 0x070);
+  if(*magic != 0x74726976U)
+    return 0;
+  *status = 0;
+  __sync_synchronize();
+  return (*status == 0) ? 0 : -1;
+}

@@ -39,13 +39,24 @@ pmem_init(struct proc *p)
 void
 pmem_cleanup(struct proc *p, pagetable_t pt)
 {
-  // Note: When deterministic hardware DMA quiesce / fail-stop is added later,
-  // quiesce the process's DMA-capable devices right before releasing these
-  // pinned pages (falling back to do_free=0 quarantine if quiesce fails).
+  int has_pmem = 0;
+  for(int i = 0; i < NPMEM; i++){
+    if(p->pmem_maps[i].valid){
+      has_pmem = 1;
+      break;
+    }
+  }
+  if(!has_pmem)
+    return;
+
+  // Quiesce hardware DMA before returning pinned pages to kalloc(); if
+  // quiescence cannot be confirmed, quarantine pages (do_free = 0).
+  int do_free = (hal_dev_quiesce_dma() == 0) ? 1 : 0;
+
   for(int i = 0; i < NPMEM; i++){
     if(p->pmem_maps[i].valid){
       if(pt != 0)
-        uvmunmap(pt, p->pmem_maps[i].va, p->pmem_maps[i].npages, 1);
+        uvmunmap(pt, p->pmem_maps[i].va, p->pmem_maps[i].npages, do_free);
       memset(&p->pmem_maps[i], 0, sizeof(p->pmem_maps[i]));
     }
   }
@@ -197,7 +208,8 @@ sys_pmem_free(void)
     if(!pm->valid)
       continue;
     if(pm->va == va && pm->npages == npages){
-      uvmunmap(p->pagetable, pm->va, pm->npages, 1);
+      int do_free = (hal_dev_quiesce_dma() == 0) ? 1 : 0;
+      uvmunmap(p->pagetable, pm->va, pm->npages, do_free);
       memset(pm, 0, sizeof(*pm));
       return 0;
     }

@@ -28,6 +28,9 @@ kvmmake(void)
   // uart registers (also required by early_uart after kvminithart)
   kvmmap(kpgtbl, UART0, UART0, PGSIZE, PTE_R | PTE_W);
 
+  // virtio mmio registers (used for deterministic DMA quiesce on pmem teardown)
+  kvmmap(kpgtbl, VIRTIO0, VIRTIO0, PGSIZE, PTE_R | PTE_W);
+
   // CLINT for inter-hart IPI delivery
   kvmmap(kpgtbl, CLINT, CLINT, 0x10000, PTE_R | PTE_W);
 

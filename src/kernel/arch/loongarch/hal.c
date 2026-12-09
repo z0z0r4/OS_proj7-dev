@@ -215,3 +215,24 @@ hal_kva_to_bus_pa(void *kva)
 {
   return ((uint64)kva) & ~DMWIN_MASK;
 }
+
+// Deterministically halt DMA on PCI bus-master storage devices via static
+// ECAM config space before returning pinned physical pages to kalloc().
+// Returns 0 if PCI_COMMAND_MASTER is confirmed cleared, or -1 to quarantine.
+int
+hal_dev_quiesce_dma(void)
+{
+  for(uint dev = 0; dev < 32; dev++){
+    uint64 cfg = PCI_ECAM + ((uint64)dev << 15);
+    uint16 vendor = *(volatile uint16 *)(cfg + 0x00);
+    uint16 device = *(volatile uint16 *)(cfg + 0x02);
+    if(vendor == 0x1af4U && device == 0x1042U){
+      volatile uint16 *cmd = (volatile uint16 *)(cfg + 0x04);
+      *cmd = (uint16)(*cmd & ~0x0004U);
+      __sync_synchronize();
+      if((*cmd & 0x0004U) != 0)
+        return -1;
+    }
+  }
+  return 0;
+}
