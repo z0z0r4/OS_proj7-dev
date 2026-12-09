@@ -410,4 +410,17 @@ typedef uint64 *pagetable_t; // 512 PTEs
 // that have the high bit set.
 #define MAXVA (1L << (9 + 9 + 9 + 12 - 1))
 
+#define VM_PA2KVA(pa)           ((uint64)(pa))
+#define VM_KVA2PA(kva)          ((uint64)(kva))
+#define VM_PTE_IS_READABLE(pte) (((pte) & PTE_R) != 0)
+#define VM_PTE_IS_WRITABLE(pte) (((pte) & PTE_W) != 0)
+#define VM_PTE_WRITE_BITS       (PTE_W)
+#define VM_USER_PERM(xperm)     (PTE_R | PTE_U | (xperm))
+#define VM_LAZY_PERM            (PTE_R | PTE_W | PTE_U)
+#define VM_DEV_PERM             (PTE_R | PTE_W | PTE_U)
+#define VM_DMA_PERM             (PTE_R | PTE_W | PTE_U)
+#define VM_DMA_PA_VALID(pa)     (1)
+#define hal_tlb_flush_all()     sfence_vma()
+#define hal_tlb_flush_va(va)    sfence_vma_va(va)
+
 #endif

@@ -300,6 +300,12 @@ cpu_idle()
 }
 
 static inline void
+invtlb_all(void)
+{
+  asm volatile("invtlb 0x0, $zero, $zero" : : : "memory");
+}
+
+static inline void
 invtlb_va(uint64 va)
 {
   asm volatile("invtlb 0x5, $zero, %0" : : "r" (va) : "memory");
@@ -335,6 +341,19 @@ invtlb_va(uint64 va)
 #define PX(level, va) ((((uint64) (va)) >> PXSHIFT(level)) & PXMASK)
 
 #define MAXVA (1L << (9 + 9 + 9 + 9 + 12 - 1)) // Lower half virtual address
+
+#define VM_PA2KVA(pa)           (((uint64)(pa)) | DMWIN_MASK)
+#define VM_KVA2PA(kva)          (((uint64)(kva)) & ~DMWIN_MASK)
+#define VM_PTE_IS_READABLE(pte) (((pte) & PTE_NR) == 0)
+#define VM_PTE_IS_WRITABLE(pte) (((pte) & (PTE_W | PTE_D)) == (PTE_W | PTE_D))
+#define VM_PTE_WRITE_BITS       (PTE_W | PTE_D)
+#define VM_USER_PERM(xperm)     (PTE_P | PTE_U | PTE_MAT | (xperm) | (((xperm) & PTE_W) ? PTE_D : 0))
+#define VM_LAZY_PERM            (PTE_P | PTE_W | PTE_U | PTE_MAT | PTE_D | PTE_NX)
+#define VM_DEV_PERM             (PTE_P | PTE_W | PTE_D | PTE_U | PTE_NX)
+#define VM_DMA_PERM             (PTE_P | PTE_W | PTE_D | PTE_U | PTE_MAT | PTE_NX)
+#define VM_DMA_PA_VALID(pa)     (((pa) & (DMWIN_MASK | DMWIN_UC_MASK)) == 0)
+#define hal_tlb_flush_all()     invtlb_all()
+#define hal_tlb_flush_va(va)    invtlb_va(va)
 
 typedef uint64 pte_t;
 typedef uint64 *pagetable_t;

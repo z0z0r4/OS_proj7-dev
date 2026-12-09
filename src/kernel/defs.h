@@ -123,11 +123,12 @@ void            trapinithart(void);
 extern struct spinlock tickslock;
 void            prepare_return(void);
 
-// vm.c
+// vm.c / uvm.c
 void            kvminit(void);
 void            kvminithart(void);
 void            kvmmap(pagetable_t, uint64, uint64, uint64, uint64);
 int             mappages(pagetable_t, uint64, uint64, uint64, uint64);
+void            freewalk(pagetable_t);
 pagetable_t     uvmcreate(void);
 uint64          uvmalloc(pagetable_t, uint64, uint64, uint64);
 uint64          uvmdealloc(pagetable_t, uint64, uint64);
