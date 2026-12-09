@@ -63,3 +63,4 @@ entry("proc_hook_unregister");
 entry("pmem_alloc");
 entry("pmem_free");
 entry("exec_bind");
+entry("findpid");

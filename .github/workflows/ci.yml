@@ -105,6 +105,7 @@ jobs:
             mount_lifecycle
             remount_io
             mount_storm
+            microkernel
           )
 
           failed=0

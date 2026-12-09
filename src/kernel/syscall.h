@@ -35,3 +35,4 @@
 #define SYS_pmem_alloc           49
 #define SYS_pmem_free            50
 #define SYS_exec_bind            51
+#define SYS_findpid              52

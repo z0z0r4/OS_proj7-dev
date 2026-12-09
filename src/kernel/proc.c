@@ -594,10 +594,10 @@ kexit(int status)
   // Notify subscribed user-space services before waking waiting parent.
   proc_notify_exit(p->pid);
 
-  // Revoke delegated IRQ authority at process death, after IPC teardown
-  // (which may auto-unbind the route). freeproc() repeats this as an
-  // idempotent safety net for failed creations and slot reuse.
-  irq_authority_release(p);
+  // Revoke delegated IRQ authority and tear down any active routes at process
+  // death (with no locks held). freeproc() repeats irq_authority_release() as
+  // an idempotent safety net for failed creations and slot reuse.
+  irq_proc_exit(p);
 
   // Free the exiting process's own user address space and trapframe in
   // parallel here (with no locks held) rather than serializing all zombie
@@ -913,6 +913,25 @@ kkill(int pid)
       if(ipc_blocked)
         ipc_proc_kill(p, pid);
       return 0;
+    }
+    release(&p->lock);
+  }
+  return -1;
+}
+
+// Return the PID of a live process whose name matches `name`, or -1 if none.
+int
+kfindpid(const char *name)
+{
+  struct proc *p;
+
+  for(p = proc; p < &proc[NPROC]; p++){
+    acquire(&p->lock);
+    if(p->state != UNUSED && p->state != ZOMBIE &&
+       strncmp(p->name, name, sizeof(p->name)) == 0){
+      int pid = p->pid;
+      release(&p->lock);
+      return pid;
     }
     release(&p->lock);
   }

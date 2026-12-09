@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
+XV6_DIR="$ROOT_DIR/src"
+LOG_DIR="$SCRIPT_DIR/logs"
+TEST_ARCH="${TEST_ARCH:-riscv}"
+LOG_SUFFIX=""
+CASE_NAME="microkernel"
+if [ "$TEST_ARCH" != "riscv" ]; then
+  LOG_SUFFIX="-$TEST_ARCH"
+  CASE_NAME="${TEST_ARCH}_microkernel"
+fi
+RAW_LOG="$LOG_DIR/qemu-microkernel$LOG_SUFFIX.log"
+RESULT_LOG="$LOG_DIR/result$LOG_SUFFIX.log"
+
+mkdir -p "$LOG_DIR"
+
+if [ ! -f "$ROOT_DIR/build/$TEST_ARCH/fs.img" ]; then
+  echo "[microkernel] fs.img not found"
+  echo "Use: make microkernel"
+  exit 1
+fi
+
+echo "[microkernel] running IPC, FD, console, bcache, and idempotent service-recovery tests"
+python3 "$ROOT_DIR/tests/runner/run_qemu_case.py" \
+  --case "$CASE_NAME" \
+  --xv6-dir "$XV6_DIR" \
+  --commands "$SCRIPT_DIR/cmds.sh" \
+  --log "$RAW_LOG" \
+  --prompt-wait \
+  --cmd-timeout 180 \
+  --expect "=== ALL IPC TESTS PASSED! ===" \
+  --expect "ALL FDTESTS PASSED [TOKEN:FD_CENTRAL_VFSD_OK_9481]" \
+  --expect "constest: ALL_OK" \
+  --expect "bcachetest: ALL_OK" \
+  --expect-count "init: restarted ext2d" 2 \
+  --expect-count "init: restarted fat32d" 2 \
+  --expect-count "init: restarted consoled" 2 \
+  --expect-count "init: restarted uartd" 2 \
+  --expect-count "init: restarted virtio_diskd" 2 \
+  --expect-count "svcrecovertest: ALL_OK" 2 \
+  --expect-count "MICROKERNEL_DONE" 2 \
+  --reject "panic:" \
+  --reject "kerneltrap" \
+  --reject "FAIL [" \
+  --reject "fdtest: FAIL" \
+  --reject "constest: FAIL" \
+  --reject "bcachetest: FAIL" \
+  --reject "svcrecovertest: FAIL" \
+  --reject "crash loop detected" \
+  --reject "failed to restart"
+test_status=$?
+
+if [ "$test_status" -eq 0 ]; then
+  result="PASS"
+else
+  result="FAIL"
+fi
+
+{
+  echo "Result: $result"
+  echo "Test Status: $test_status"
+  echo "Command File: $SCRIPT_DIR/cmds.sh"
+  echo "Raw Log: $RAW_LOG"
+} > "$RESULT_LOG"
+
+echo "[microkernel] result: $result"
+echo "[microkernel] logs: $LOG_DIR"
+
+if [ "$result" != "PASS" ]; then
+  exit 1
+fi

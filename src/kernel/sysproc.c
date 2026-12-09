@@ -158,6 +158,15 @@ sys_exec_bind(void)
 }
 
 uint64
+sys_findpid(void)
+{
+  char name[16];
+  if(argstr(0, name, sizeof(name)) < 0)
+    return (uint64)-1;
+  return (uint64)kfindpid(name);
+}
+
+uint64
 sys_exec(void)
 {
   char path[MAXPATH], *argv[MAXARG];

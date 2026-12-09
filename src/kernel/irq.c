@@ -213,6 +213,34 @@ irq_teardown_locked(int irq)
     ipc_ep_detach_source(ep);
 }
 
+// Called from kexit() with no locks held. Revokes p's delegated IRQ authority
+// and tears down any active route for those IRQs so a restarted service can
+// cleanly re-bind even when init retains a supervisor CAP_R on the endpoint.
+void
+irq_proc_exit(struct proc *p)
+{
+  if(p == 0)
+    return;
+
+  acquire(&irq_lock);
+  acquire(&irq_auth_lock);
+  uint64 owned_mask = 0;
+  for(int i = 0; i < NIRQ; i++){
+    if(irq_auth_owner[i] == p){
+      irq_auth_owner[i] = 0;
+      irq_auth_pid[i] = 0;
+      owned_mask |= (1ULL << i);
+    }
+  }
+  release(&irq_auth_lock);
+
+  for(int i = 0; i < NIRQ; i++){
+    if((owned_mask & (1ULL << i)) && irq_routes[i].active)
+      irq_teardown_locked(i);
+  }
+  release(&irq_lock);
+}
+
 // Validate irq range, caller CAP_R on cap, route ownership, and (for a
 // delegated IRQ such as UART0) IRQ authority under irq_lock.
 // On EIPC_OK, returns with irq_lock HELD!

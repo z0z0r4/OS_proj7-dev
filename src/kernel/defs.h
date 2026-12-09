@@ -70,6 +70,7 @@ void            proc_mapstacks(pagetable_t);
 pagetable_t     proc_pagetable(struct proc *);
 void            proc_freepagetable(pagetable_t, uint64);
 int             kkill(int);
+int             kfindpid(const char*);
 int             killed(struct proc*);
 void            setkilled(struct proc*);
 struct cpu*     mycpu(void);
@@ -183,6 +184,7 @@ int             irq_route_bound(int);
 int             irq_authority_grant(struct proc *, int);
 int             irq_grant_pid(int, int);
 void            irq_authority_release(struct proc *);
+void            irq_proc_exit(struct proc *);
 int             proc_irq_authorized(struct proc *, int);
 
 // devmap.c
