@@ -61,6 +61,8 @@ test_devinfo_and_security(void)
 
   if(procdump() != -1)
     fail("unprivileged procdump should fail");
+  if(dvmmap(info.pa, info.size) != (uint64)-1)
+    fail("unprivileged dvmmap should fail");
 }
 
 static void
