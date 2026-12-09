@@ -291,6 +291,7 @@ UPROGS=\
 	$(BUILD)/$U/_constest\
 	$(BUILD)/$U/_fdtest\
 	$(BUILD)/$U/_bcachetest\
+	$(BUILD)/$U/_svcrecovertest\
 
 EXT2_BLOCKS := $(shell awk '/^#define[[:space:]]+EXT2SIZE/{print $$3}' include/fs_param.h)
 

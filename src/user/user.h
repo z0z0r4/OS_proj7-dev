@@ -79,6 +79,7 @@ int irq_grant(int pid, int irq);
 int proc_hook_register(int cap);
 int proc_hook_unregister(void);
 int exec_bind(int cap);
+int findpid(const char *name);
 
 // ulib.c
 int stat(const char*, struct stat*);
