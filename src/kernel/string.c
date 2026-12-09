@@ -3,11 +3,24 @@
 void*
 memset(void *dst, int c, uint n)
 {
-  char *cdst = (char *) dst;
-  int i;
-  for(i = 0; i < n; i++){
-    cdst[i] = c;
+  uchar *cdst = (uchar *)dst;
+  uchar byte = (uchar)c;
+
+  while(n > 0 && ((uint64)cdst & 7) != 0){
+    *cdst++ = byte;
+    n--;
   }
+  if(n >= 8){
+    uint64 word = (uint64)byte * 0x0101010101010101ULL;
+    uint64 *wdst = (uint64 *)cdst;
+    while(n >= 8){
+      *wdst++ = word;
+      n -= 8;
+    }
+    cdst = (uchar *)wdst;
+  }
+  while(n-- > 0)
+    *cdst++ = byte;
   return dst;
 }
 
@@ -35,17 +48,42 @@ memmove(void *dst, const void *src, uint n)
 
   if(n == 0)
     return dst;
-  
+
   s = src;
   d = dst;
   if(s < d && s + n > d){
     s += n;
     d += n;
+    if((((uint64)d ^ (uint64)s) & 7) == 0){
+      while(n > 0 && ((uint64)d & 7) != 0){
+        *--d = *--s;
+        n--;
+      }
+      while(n >= 8){
+        d -= 8;
+        s -= 8;
+        *(uint64 *)d = *(const uint64 *)s;
+        n -= 8;
+      }
+    }
     while(n-- > 0)
       *--d = *--s;
-  } else
+  } else {
+    if((((uint64)d ^ (uint64)s) & 7) == 0){
+      while(n > 0 && ((uint64)d & 7) != 0){
+        *d++ = *s++;
+        n--;
+      }
+      while(n >= 8){
+        *(uint64 *)d = *(const uint64 *)s;
+        d += 8;
+        s += 8;
+        n -= 8;
+      }
+    }
     while(n-- > 0)
       *d++ = *s++;
+  }
 
   return dst;
 }

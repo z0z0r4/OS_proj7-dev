@@ -157,17 +157,19 @@ irq_authority_release(struct proc *p)
 }
 
 // Return 1 if p may manage irq (and thus receive its notifications).
-// Non-delegated IRQs keep the pre-existing CAP_R-only semantics so IRQ_TIMER
-// and generic test IRQs are unaffected; kernel-owned IRQs are never
-// authorized. Stage 2 uses this query to gate sys_irq_bind(),
-// irq_lookup_owned_locked() and irq_is_owner() for delegated IRQs.
+// Default-deny for all hardware IRQs (irq > 0): only a service explicitly
+// granted exclusive authority via irq_grant() may bind/control a hardware IRQ.
+// Virtual IRQ_TIMER (0) never touches hardware IRQ controllers and keeps
+// CAP_R-only semantics for user-space timer notifications.
 int
 proc_irq_authorized(struct proc *p, int irq)
 {
   if(p == 0 || irq < 0 || irq >= NIRQ)
     return 0;
-  if(!irq_delegatable(irq))
+  if(irq == IRQ_TIMER)
     return 1;
+  if(!irq_delegatable(irq))
+    return 0;
 
   acquire(&irq_auth_lock);
   int ok = (irq_auth_owner[irq] == p &&

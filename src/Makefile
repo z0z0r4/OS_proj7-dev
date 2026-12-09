@@ -5,6 +5,7 @@ BUILD ?= ../build/$(ARCH)
 HOST_BUILD ?= ../build/host
 
 COMMON_OBJS = \
+  $K/uvm.o \
   $K/early_uart.o \
   $K/printf.o \
   $K/kalloc.o \
