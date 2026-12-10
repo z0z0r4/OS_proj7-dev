@@ -71,6 +71,49 @@ test_cap_permissions_and_badge(void)
   int st = 0;
   wait(&st);
   ASSERT_EQ(st, 0, "child exit status");
+
+  // Single-receiver MPSC invariant: once parent bound as active receiver on
+  // master, a forked child sharing CAP_R must be rejected with EIPC_BUSY;
+  // after the active receiver closes its CAP_R, a successor may take over.
+  int dup_pid = fork();
+  if(dup_pid == 0){
+    ASSERT_EQ(ipc_recv(master, &m), EIPC_BUSY, "second concurrent receiver rejected");
+    ipc_close(master);
+    exit(0);
+  }
+  wait(&st);
+  ASSERT_EQ(st, 0, "dup receiver rejection exit");
+
+  int handoff_ep = ipc_ep_create();
+  int r1 = ipc_cap_mint(handoff_ep, CAP_R, 0);
+  int p1 = fork();
+  if(p1 == 0){
+    ipc_close(handoff_ep);
+    ASSERT_EQ(ipc_recv(r1, &m), EIPC_OK, "first receiver claims endpoint");
+    ASSERT_EQ(m.notify, (1ULL << 3), "first receiver got notify");
+    ipc_close(r1);
+    exit(0);
+  }
+  ipc_close(r1);
+  ASSERT_EQ(ipc_notify(handoff_ep, (1ULL << 3)), EIPC_OK, "notify first receiver");
+  wait(&st);
+  ASSERT_EQ(st, 0, "first receiver clean exit");
+
+  int r2 = ipc_cap_mint(handoff_ep, CAP_R, 0);
+  int p2 = fork();
+  if(p2 == 0){
+    ipc_close(handoff_ep);
+    ASSERT_EQ(ipc_recv(r2, &m), EIPC_OK, "successor receiver takes over endpoint");
+    ASSERT_EQ(m.notify, (1ULL << 4), "successor receiver got notify");
+    ipc_close(r2);
+    exit(0);
+  }
+  ipc_close(r2);
+  ASSERT_EQ(ipc_notify(handoff_ep, (1ULL << 4)), EIPC_OK, "notify successor receiver");
+  wait(&st);
+  ASSERT_EQ(st, 0, "successor receiver clean exit");
+  ASSERT_EQ(ipc_close(handoff_ep), EIPC_OK, "close handoff_ep");
+
   ASSERT_EQ(ipc_close(master), EIPC_OK, "close master");
   printf("OK\n");
 }
