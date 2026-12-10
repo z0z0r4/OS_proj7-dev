@@ -173,8 +173,8 @@ struct pending_req {
 // Driver runtime state
 static int    recv_cap;
 static int    dev_id;
+static int    irq_cap;
 static int    hw_ready;
-static int    blk_irq;
 static uint32 bus_type;
 static uint64 disk_blocks;  // total capacity in BLK_BSIZE blocks
 
@@ -807,7 +807,7 @@ service_blk_irq(void)
 {
   vt_intr_ack();
   drain_used_ring();
-  irq_ack(blk_irq, recv_cap);
+  irq_ack(irq_cap);
 
   // User-space post-ACK recheck (mirrors uartd): catch any completion that
   // arrived between draining the used ring and completing the IRQ controller.
@@ -829,7 +829,6 @@ init_blk_hw(void)
     return -1;
 
   bus_type = info.bus_type;
-  blk_irq = info.irq;
 
   if(bus_type == DEV_BUS_PCI){
     if(init_pci_transport(&info) < 0)
@@ -903,9 +902,9 @@ init_blk_hw(void)
   }
   used_idx = 0;
 
-  if(irq_bind(blk_irq, recv_cap, BLK_IRQ_NOTIFY_BIT) != EIPC_OK)
+  if(irq_bind(irq_cap, recv_cap, BLK_IRQ_NOTIFY_BIT) != EIPC_OK)
     return -1;
-  if(irq_enable(blk_irq, recv_cap) != EIPC_OK)
+  if(irq_enable(irq_cap) != EIPC_OK)
     return -1;
 
   status |= VIRTIO_S_DRIVER_OK;
@@ -1005,11 +1004,14 @@ handle_io_req(const struct ipc_request_msg *req)
 int
 main(int argc, char *argv[])
 {
-  if(argc < 3)
+  if(argc < 4)
     exit(1);
 
   recv_cap = atoi(argv[1]);
   dev_id = atoi(argv[2]);
+  irq_cap = atoi(argv[3]);
+
+  int init_rc = init_blk_hw();
 
   ipc_loop_init(&srv_loop, recv_cap);
   struct ipc_request_msg req;
@@ -1023,15 +1025,9 @@ main(int argc, char *argv[])
     if(req.tag == BLK_OP_PING){
       struct ipc_reply_msg rep;
       memset(&rep, 0, sizeof(rep));
-      // Only init (PID 1) triggers hardware init + irq_bind(), strictly after
-      // irq_grant() has completed, preventing SMP startup/restart races.
-      if(!hw_ready && req.sender_pid != 1){
-        rep.status = EIPC_BUSY;
-      } else {
-        rep.status = init_blk_hw();
-      }
+      rep.status = hw_ready ? 0 : init_rc;
       ipc_loop_reply(&srv_loop, req.rcvid, &rep);
-      if(!hw_ready && req.sender_pid == 1 && rep.status < 0){
+      if(!hw_ready){
         ipc_loop_flush(&srv_loop);
         exit(1);
       }

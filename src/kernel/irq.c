@@ -8,52 +8,48 @@
 #include "defs.h"
 
 //
-// User-space interrupt routing subsystem.
+// Capability-based user-space interrupt routing subsystem.
 //
 // Orthogonal API & responsibilities:
-//   - irq_bind / irq_unbind : Manage routing (irq -> endpoint + bit) only;
-//                             irq_bind starts disabled and never touches PLIC.
-//   - irq_enable / irq_disable : Explicitly enable or disable the interrupt
-//                                line at the controller (plic_enable_irq /
-//                                plic_disable_irq) while keeping the route.
-//   - irq_ack : Pure EOI / completion for a delivered interrupt instance
-//               (clears pending_ack state and calls plic_complete_on_hart).
+//   - irq_cap_create : Mint an exclusive CAP_TYPE_IRQ capability for an IRQ
+//                      line (initproc-only for delegatable hardware IRQs;
+//                      open for virtual IRQ_TIMER when unclaimed). Closing the
+//                      last reference to the IRQ capability automatically
+//                      disables the interrupt line, tears down any bound route,
+//                      and releases exclusive ownership of the IRQ.
+//   - irq_bind / irq_unbind : Bind or unbind (irq_cap -> endpoint + bit);
+//                             irq_bind starts disabled and never unmasks the
+//                             hardware interrupt controller.
+//   - irq_enable / irq_disable : Explicitly unmask or mask the interrupt line
+//                                at the hardware controller while keeping the
+//                                endpoint route intact.
+//   - irq_ack : Complete a delivered interrupt instance (clears pending_ack
+//               state and completes EOI on the claiming hart).
 //
 // Lock ordering:
-//   irq_lock -> irq_auth_lock (leaf, for delegated-IRQ authority checks)
-//   irq_lock -> ep->lock (inside ipc_ep_*) / plic_lock (inside plic_*)
+//   irq_lock -> ep->lock (inside ipc_ep_*) / controller lock (inside hal_irq_*)
 //
 
-struct irq_route {
-  int active;                       // 1 when bound to an endpoint
-  int irq_enabled;                  // 1 when enabled via irq_enable()
-  int pending_ack;                  // 1 while awaiting user irq_ack()
-  int claimed_hart;                 // Hart ID that executed plic_claim(), or -1
-  uint64 bit;                       // Notification bit to OR into endpoint
-  struct ipc_endpoint *ep;
-  uint64 ep_gen;                    // Endpoint generation (prevents ABA on auto-unbind)
-};
-
-static struct spinlock irq_lock;
-static struct irq_route irq_routes[NIRQ];
-
-// IRQ authority (Patch 1A Stage 1):
-//   - A delegated IRQ (currently only UART0_IRQ) may be granted to at most
-//     one service process at a time.
-//   - The global owner table is the single source of truth; deliberately no
-//     per-process bitmap duplicates the same relationship.
-//   - irq_auth_pid is a generation tag so a stale owner pointer can never
-//     authorize a different process that reuses the same proc slot.
-//   - irq_auth_lock is a leaf lock: callers may hold p->lock (grant from
-//     kfork_service, release from freeproc) or irq_lock (Stage 2 permission
-//     gates), but nothing is acquired while holding it.
+_Static_assert(NIRQ <= 256, "NIRQ must fit in ipc_cap.irq (uint8)");
 _Static_assert(UART0_IRQ < NIRQ, "UART0_IRQ must fit in the IRQ tables");
 _Static_assert(VIRTIO0_IRQ < NIRQ, "VIRTIO0_IRQ must fit in the IRQ tables");
 _Static_assert(UART0_IRQ != VIRTIO0_IRQ, "UART0_IRQ and VIRTIO0_IRQ must be distinct");
 
-static struct spinlock irq_auth_lock;
-static struct proc *irq_auth_owner[NIRQ];
-static int irq_auth_pid[NIRQ];
+struct irq_route {
+  int cap_refs;                     // Live CAP_TYPE_IRQ capability references
+  uint64 cap_gen;                   // Monotonic IRQ capability generation tag
+  int active;                       // 1 when bound to an endpoint
+  int irq_enabled;                  // 1 when enabled via irq_enable()
+  int pending_ack;                  // 1 while awaiting user irq_ack()
+  int claimed_hart;                 // Hart ID that claimed this IRQ, or -1
+  uint64 bit;                       // Notification bit to OR into endpoint
+  struct ipc_endpoint *ep;
+  uint64 ep_gen;                    // Endpoint generation (prevents ABA on ep close)
+};
+
+static struct spinlock irq_lock;
+static struct irq_route irq_routes[NIRQ];
+extern struct proc *initproc;
 
 static int
 irq_delegatable(int irq)
@@ -65,8 +61,9 @@ void
 irqinit(void)
 {
   initlock(&irq_lock, "irq_route");
-  initlock(&irq_auth_lock, "irq_auth");
   for(int i = 0; i < NIRQ; i++){
+    irq_routes[i].cap_refs = 0;
+    irq_routes[i].cap_gen = 0;
     irq_routes[i].active = 0;
     irq_routes[i].irq_enabled = 0;
     irq_routes[i].pending_ack = 0;
@@ -74,112 +71,10 @@ irqinit(void)
     irq_routes[i].bit = 0;
     irq_routes[i].ep = 0;
     irq_routes[i].ep_gen = 0;
-    irq_auth_owner[i] = 0;
-    irq_auth_pid[i] = 0;
   }
 }
 
-// Return 1 if irq currently has an active user-space route.
-// Advisory only: route registration itself stays authoritative in
-// sys_irq_bind(), which rejects an already-active route with EIPC_BUSY.
-int
-irq_route_bound(int irq)
-{
-  if(irq < 0 || irq >= NIRQ)
-    return 0;
-  acquire(&irq_lock);
-  int bound = irq_routes[irq].active;
-  release(&irq_lock);
-  return bound;
-}
-
-// Grant exclusive management authority for a delegatable IRQ to service p.
-// The caller must hold p->lock (p->flags is protected by it) or otherwise
-// guarantee p's role cannot change concurrently; do_fork() calls this with
-// the not-yet-RUNNABLE child's lock held. Returns 0 on success, -1 if the
-// IRQ is not delegatable, p is not a service process, or another process
-// owns it.
-int
-irq_authority_grant(struct proc *p, int irq)
-{
-  if(p == 0 || irq < 0 || irq >= NIRQ)
-    return -1;
-  if((p->flags & PFLAG_SERVICE) == 0 || !irq_delegatable(irq))
-    return -1;
-
-  acquire(&irq_auth_lock);
-  if(irq_auth_owner[irq] != 0){
-    release(&irq_auth_lock);
-    return -1;
-  }
-  irq_auth_owner[irq] = p;
-  irq_auth_pid[irq] = __atomic_load_n(&p->pid, __ATOMIC_ACQUIRE);
-  release(&irq_auth_lock);
-  return 0;
-}
-
-int
-irq_grant_pid(int pid, int irq)
-{
-  if(pid <= 0 || irq < 0 || irq >= NIRQ)
-    return -1;
-  if(!irq_delegatable(irq) || irq_route_bound(irq))
-    return -1;
-
-  for(struct proc *p = proc; p < &proc[NPROC]; p++){
-    acquire(&p->lock);
-    if(p->state != UNUSED && p->pid == pid){
-      int rc = irq_authority_grant(p, irq);
-      release(&p->lock);
-      return rc;
-    }
-    release(&p->lock);
-  }
-  return -1;
-}
-
-// Drop every IRQ authority held by p. Idempotent and safe for processes
-// that never held one; only entries owned by p are cleared, so one service
-// exiting can never revoke another service's authority.
-void
-irq_authority_release(struct proc *p)
-{
-  if(p == 0)
-    return;
-  acquire(&irq_auth_lock);
-  for(int i = 0; i < NIRQ; i++){
-    if(irq_auth_owner[i] == p){
-      irq_auth_owner[i] = 0;
-      irq_auth_pid[i] = 0;
-    }
-  }
-  release(&irq_auth_lock);
-}
-
-// Return 1 if p may manage irq (and thus receive its notifications).
-// Default-deny for all hardware IRQs (irq > 0): only a service explicitly
-// granted exclusive authority via irq_grant() may bind/control a hardware IRQ.
-// Virtual IRQ_TIMER (0) never touches hardware IRQ controllers and keeps
-// CAP_R-only semantics for user-space timer notifications.
-int
-proc_irq_authorized(struct proc *p, int irq)
-{
-  if(p == 0 || irq < 0 || irq >= NIRQ)
-    return 0;
-  if(irq == IRQ_TIMER)
-    return 1;
-  if(!irq_delegatable(irq))
-    return 0;
-
-  acquire(&irq_auth_lock);
-  int ok = (irq_auth_owner[irq] == p &&
-            irq_auth_pid[irq] == __atomic_load_n(&p->pid, __ATOMIC_ACQUIRE));
-  release(&irq_auth_lock);
-  return ok;
-}
-
-// Disable hardware delivery on a bound route (completing any claimed IRQ
-// first while enabled, as required by the RISC-V PLIC spec).
+// Mask hardware controller delivery and clear in-flight ACK tracking.
 // Caller must hold irq_lock.
 static void
 irq_disable_locked(int irq)
@@ -213,69 +108,42 @@ irq_teardown_locked(int irq)
     ipc_ep_detach_source(ep);
 }
 
-// Called from kexit() with no locks held. Revokes p's delegated IRQ authority
-// and tears down any active route for those IRQs so a restarted service can
-// cleanly re-bind even when init retains a supervisor CAP_R on the endpoint.
+// Increment reference count on an active IRQ capability across fork().
 void
-irq_proc_exit(struct proc *p)
+irq_cap_dup(int irq, uint64 gen)
 {
-  if(p == 0)
+  if(irq < 0 || irq >= NIRQ)
+    panic("irq_cap_dup: bad irq");
+
+  acquire(&irq_lock);
+  if(irq_routes[irq].cap_refs <= 0 || irq_routes[irq].cap_gen != gen){
+    release(&irq_lock);
+    panic("irq_cap_dup: stale irq cap");
+  }
+  irq_routes[irq].cap_refs++;
+  release(&irq_lock);
+}
+
+// Drop one IRQ capability reference on ipc_close() or process exit.
+// When the last handle closes, any active route is disabled and detached,
+// freeing the IRQ line for a restarted service even if init retains the EP.
+void
+irq_cap_release(int irq, uint64 gen)
+{
+  if(irq < 0 || irq >= NIRQ)
     return;
 
   acquire(&irq_lock);
-  acquire(&irq_auth_lock);
-  uint64 owned_mask = 0;
-  for(int i = 0; i < NIRQ; i++){
-    if(irq_auth_owner[i] == p){
-      irq_auth_owner[i] = 0;
-      irq_auth_pid[i] = 0;
-      owned_mask |= (1ULL << i);
-    }
-  }
-  release(&irq_auth_lock);
-
-  for(int i = 0; i < NIRQ; i++){
-    if((owned_mask & (1ULL << i)) && irq_routes[i].active)
-      irq_teardown_locked(i);
+  if(irq_routes[irq].cap_refs > 0 && irq_routes[irq].cap_gen == gen){
+    irq_routes[irq].cap_refs--;
+    if(irq_routes[irq].cap_refs == 0 && irq_routes[irq].active)
+      irq_teardown_locked(irq);
   }
   release(&irq_lock);
 }
 
-// Validate irq range, caller CAP_R on cap, route ownership, and (for a
-// delegated IRQ such as UART0) IRQ authority under irq_lock.
-// On EIPC_OK, returns with irq_lock HELD!
-static int
-irq_lookup_owned_locked(int irq, int cap)
-{
-  if(irq < 0 || irq >= NIRQ)
-    return EIPC_INVAL;
-
-  struct ipc_endpoint *ep = 0;
-  uint64 ep_gen = 0;
-  int rc = ipc_cap_resolve(myproc(), cap, CAP_R, &ep, &ep_gen, 0);
-  if(rc < 0)
-    return rc;
-
-  acquire(&irq_lock);
-  if(!irq_routes[irq].active){
-    release(&irq_lock);
-    return EIPC_INVAL;
-  }
-  if(irq_routes[irq].ep != ep || irq_routes[irq].ep_gen != ep_gen){
-    release(&irq_lock);
-    return EIPC_PERM;
-  }
-  // Delegated IRQs additionally require the service-pool authority; holding
-  // an inherited CAP_R on the route endpoint is not sufficient. Non-delegated
-  // IRQs keep the pre-existing CAP_R-only semantics.
-  if(!proc_irq_authorized(myproc(), irq)){
-    release(&irq_lock);
-    return EIPC_PERM;
-  }
-  return EIPC_OK;
-}
-
-// Called when an IPC endpoint loses its last CAP_R receiver.
+// Called when an IPC endpoint loses its last CAP_R receiver while an IRQ
+// capability is still open and bound to that endpoint.
 void
 irq_unbind_ep(struct ipc_endpoint *ep, uint64 ep_gen)
 {
@@ -288,6 +156,32 @@ irq_unbind_ep(struct ipc_endpoint *ep, uint64 ep_gen)
     }
   }
   release(&irq_lock);
+}
+
+// Validate caller's CAP_TYPE_IRQ handle and active route state under irq_lock.
+// On EIPC_OK, returns with irq_lock HELD.
+static int
+irq_lookup_cap_locked(int irq_cap, int *irq_out)
+{
+  int irq = -1;
+  uint64 gen = 0;
+  int rc = ipc_cap_resolve_irq(myproc(), irq_cap, &irq, &gen);
+  if(rc < 0)
+    return rc;
+  if(irq < 0 || irq >= NIRQ)
+    return EIPC_INVAL;
+
+  acquire(&irq_lock);
+  if(irq_routes[irq].cap_refs <= 0 || irq_routes[irq].cap_gen != gen){
+    release(&irq_lock);
+    return EIPC_DEAD;
+  }
+  if(!irq_routes[irq].active){
+    release(&irq_lock);
+    return EIPC_INVAL;
+  }
+  *irq_out = irq;
+  return EIPC_OK;
 }
 
 // Called from trap.c (clockintr / devintr) in interrupt context.
@@ -307,7 +201,7 @@ irq_dispatch(int irq)
   if(irq == IRQ_TIMER){
     if(!irq_routes[irq].irq_enabled || irq_routes[irq].pending_ack){
       release(&irq_lock);
-      return 1;
+      return 0;
     }
     irq_routes[irq].pending_ack = 1;
     irq_routes[irq].claimed_hart = -1;
@@ -316,7 +210,7 @@ irq_dispatch(int irq)
     return 1;
   }
 
-  // External hardware IRQ: devintr() has already claimed it on cpuid().
+  // External device IRQ already claimed on this hart.
   if(!irq_routes[irq].irq_enabled){
     // Spurious delivery while disabled: complete immediately and do not notify.
     hal_irq_complete_on_hart(cpuid(), irq, 0);
@@ -333,38 +227,75 @@ irq_dispatch(int irq)
 }
 
 uint64
-sys_irq_bind(void)
+sys_irq_cap_create(void)
 {
-  int irq, cap;
-  uint64 bit;
+  int irq;
   argint(0, &irq);
-  argint(1, &cap);
-  argaddr(2, &bit);
 
-  if(irq < 0 || irq >= NIRQ || bit == 0)
+  if(irq < 0 || irq >= NIRQ)
     return EIPC_INVAL;
 
   struct proc *p = myproc();
+  // Default-deny for all hardware IRQs (irq > 0): only initproc may mint
+  // capabilities for delegatable device IRQs. Virtual IRQ_TIMER (0) never
+  // touches hardware interrupt controllers and may be claimed when free.
+  if(irq != IRQ_TIMER){
+    if(p != initproc || !irq_delegatable(irq))
+      return EIPC_PERM;
+  }
+
+  acquire(&irq_lock);
+  if(irq_routes[irq].cap_refs > 0 || irq_routes[irq].active){
+    release(&irq_lock);
+    return EIPC_BUSY;
+  }
+  uint64 gen = ++irq_routes[irq].cap_gen;
+  if(gen == 0)
+    gen = ++irq_routes[irq].cap_gen;
+  irq_routes[irq].cap_refs = 1;
+  release(&irq_lock);
+
+  int slot = ipc_cap_install_irq(p, irq, gen);
+  if(slot < 0){
+    irq_cap_release(irq, gen);
+    return slot;
+  }
+  return slot;
+}
+
+uint64
+sys_irq_bind(void)
+{
+  int irq_cap, ep_cap;
+  uint64 bit;
+  argint(0, &irq_cap);
+  argint(1, &ep_cap);
+  argaddr(2, &bit);
+
+  if(bit == 0)
+    return EIPC_INVAL;
+
+  struct proc *p = myproc();
+  int irq = -1;
+  uint64 irq_gen = 0;
+  int rc = ipc_cap_resolve_irq(p, irq_cap, &irq, &irq_gen);
+  if(rc < 0)
+    return rc;
 
   struct ipc_endpoint *ep = 0;
   uint64 ep_gen = 0;
-  int rc = ipc_cap_resolve(p, cap, CAP_R, &ep, &ep_gen, 0);
+  rc = ipc_cap_resolve(p, ep_cap, CAP_R, &ep, &ep_gen, 0);
   if(rc < 0)
     return rc;
 
   acquire(&irq_lock);
+  if(irq_routes[irq].cap_refs <= 0 || irq_routes[irq].cap_gen != irq_gen){
+    release(&irq_lock);
+    return EIPC_DEAD;
+  }
   if(irq_routes[irq].active){
     release(&irq_lock);
     return EIPC_BUSY;
-  }
-
-  // Authority gate for delegated IRQs (currently UART0_IRQ). Existing route
-  // conflicts deliberately win with EIPC_BUSY above; only an unbound IRQ can
-  // reach this check and fail with EIPC_PERM. Non-delegated IRQs (IRQ_TIMER,
-  // generic test IRQs) keep the pre-existing CAP_R-only behavior.
-  if(!proc_irq_authorized(p, irq)){
-    release(&irq_lock);
-    return EIPC_PERM;
   }
 
   rc = ipc_ep_attach_source(ep, ep_gen);
@@ -373,7 +304,7 @@ sys_irq_bind(void)
     return rc;
   }
 
-  // Pure routing registration: starts disabled and does not touch PLIC.
+  // Pure routing registration: starts disabled and does not unmask hardware.
   irq_routes[irq].active = 1;
   irq_routes[irq].irq_enabled = 0;
   irq_routes[irq].pending_ack = 0;
@@ -389,11 +320,11 @@ sys_irq_bind(void)
 uint64
 sys_irq_unbind(void)
 {
-  int irq, cap;
-  argint(0, &irq);
-  argint(1, &cap);
+  int irq_cap;
+  argint(0, &irq_cap);
 
-  int rc = irq_lookup_owned_locked(irq, cap);
+  int irq = -1;
+  int rc = irq_lookup_cap_locked(irq_cap, &irq);
   if(rc < 0)
     return rc;
 
@@ -405,11 +336,11 @@ sys_irq_unbind(void)
 uint64
 sys_irq_enable(void)
 {
-  int irq, cap;
-  argint(0, &irq);
-  argint(1, &cap);
+  int irq_cap;
+  argint(0, &irq_cap);
 
-  int rc = irq_lookup_owned_locked(irq, cap);
+  int irq = -1;
+  int rc = irq_lookup_cap_locked(irq_cap, &irq);
   if(rc < 0)
     return rc;
 
@@ -428,11 +359,11 @@ sys_irq_enable(void)
 uint64
 sys_irq_disable(void)
 {
-  int irq, cap;
-  argint(0, &irq);
-  argint(1, &cap);
+  int irq_cap;
+  argint(0, &irq_cap);
 
-  int rc = irq_lookup_owned_locked(irq, cap);
+  int irq = -1;
+  int rc = irq_lookup_cap_locked(irq_cap, &irq);
   if(rc < 0)
     return rc;
 
@@ -446,11 +377,11 @@ sys_irq_disable(void)
 uint64
 sys_irq_ack(void)
 {
-  int irq, cap;
-  argint(0, &irq);
-  argint(1, &cap);
+  int irq_cap;
+  argint(0, &irq_cap);
 
-  int rc = irq_lookup_owned_locked(irq, cap);
+  int irq = -1;
+  int rc = irq_lookup_cap_locked(irq_cap, &irq);
   if(rc < 0)
     return rc;
 
@@ -468,36 +399,4 @@ sys_irq_ack(void)
 
   release(&irq_lock);
   return EIPC_OK;
-}
-
-// Return 1 if process p holds CAP_R on the endpoint currently bound to irq
-// and, for a delegated IRQ, also holds its exclusive authority. An ordinary
-// fork child that merely inherited a CAP_R is therefore not the UART owner.
-// Non-delegated IRQs keep the pre-existing CAP_R-only rule.
-int
-irq_is_owner(int irq, struct proc *p)
-{
-  if(p == 0 || irq < 0 || irq >= NIRQ)
-    return 0;
-
-  if(!proc_irq_authorized(p, irq))
-    return 0;
-
-  acquire(&irq_lock);
-  if(!irq_routes[irq].active || irq_routes[irq].ep == 0){
-    release(&irq_lock);
-    return 0;
-  }
-  struct ipc_endpoint *ep = irq_routes[irq].ep;
-  uint64 ep_gen = irq_routes[irq].ep_gen;
-  release(&irq_lock);
-
-  for(int i = 0; i < NOIPC; i++){
-    struct ipc_endpoint *cap_ep = 0;
-    uint64 cap_gen = 0;
-    if(ipc_cap_resolve(p, i, CAP_R, &cap_ep, &cap_gen, 0) == EIPC_OK &&
-       cap_ep == ep && cap_gen == ep_gen)
-      return 1;
-  }
-  return 0;
 }

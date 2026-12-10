@@ -167,6 +167,8 @@ void            ipc_proc_fork(struct proc *, struct proc *);
 void            ipc_proc_exit(struct proc *);
 void            ipc_proc_kill(struct proc *, int);
 int             ipc_cap_resolve(struct proc *, int, uint32, struct ipc_endpoint **, uint64 *, uint64 *);
+int             ipc_cap_install_irq(struct proc *, int, uint64);
+int             ipc_cap_resolve_irq(struct proc *, int, int *, uint64 *);
 int             ipc_ep_attach_source(struct ipc_endpoint *, uint64);
 void            ipc_ep_detach_source(struct ipc_endpoint *);
 void            ipc_ep_notify(struct ipc_endpoint *, uint64);
@@ -179,13 +181,8 @@ int             ipc_kcall_grant(struct ipc_endpoint *, uint64, uint64, const str
 void            irqinit(void);
 int             irq_dispatch(int);
 void            irq_unbind_ep(struct ipc_endpoint *, uint64);
-int             irq_is_owner(int, struct proc *);
-int             irq_route_bound(int);
-int             irq_authority_grant(struct proc *, int);
-int             irq_grant_pid(int, int);
-void            irq_authority_release(struct proc *);
-void            irq_proc_exit(struct proc *);
-int             proc_irq_authorized(struct proc *, int);
+void            irq_cap_dup(int, uint64);
+void            irq_cap_release(int, uint64);
 
 // devmap.c
 void            devmap_init(struct proc *);

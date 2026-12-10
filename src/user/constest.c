@@ -33,10 +33,10 @@ test_devinfo_and_security(void)
   if(devinfo(DEV_ID_UART0, (struct dev_info *)0) != -1)
     fail("devinfo(NULL) should fail");
 
-  // Unprivileged processes must not grant/hijack/manipulate UART0_IRQ
-  // or trigger kernel procdump().
-  if(irq_grant(getpid(), info.irq) != -1)
-    fail("unprivileged irq_grant should fail");
+  // Unprivileged processes must not mint/hijack/manipulate UART0_IRQ
+  // capabilities or trigger kernel procdump().
+  if(irq_cap_create(info.irq) != EIPC_PERM)
+    fail("unprivileged irq_cap_create should return EIPC_PERM");
 
   int ep = ipc_ep_create();
   if(ep < 0)
@@ -45,15 +45,15 @@ test_devinfo_and_security(void)
   if(rcap < 0)
     fail("ipc_cap_mint CAP_R failed");
 
-  if(irq_bind(info.irq, rcap, 1) != EIPC_BUSY)
-    fail("hijacking active UART0_IRQ should return EIPC_BUSY");
-  if(irq_ack(info.irq, rcap) != EIPC_PERM)
+  if(irq_bind(rcap, rcap, 1) != EIPC_PERM)
+    fail("irq_bind with endpoint cap should return EIPC_PERM");
+  if(irq_ack(rcap) != EIPC_PERM)
     fail("unprivileged irq_ack should return EIPC_PERM");
-  if(irq_enable(info.irq, rcap) != EIPC_PERM)
+  if(irq_enable(rcap) != EIPC_PERM)
     fail("unprivileged irq_enable should return EIPC_PERM");
-  if(irq_disable(info.irq, rcap) != EIPC_PERM)
+  if(irq_disable(rcap) != EIPC_PERM)
     fail("unprivileged irq_disable should return EIPC_PERM");
-  if(irq_unbind(info.irq, rcap) != EIPC_PERM)
+  if(irq_unbind(rcap) != EIPC_PERM)
     fail("unprivileged irq_unbind should return EIPC_PERM");
 
   ipc_close(rcap);

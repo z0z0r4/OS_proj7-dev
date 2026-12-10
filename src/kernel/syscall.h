@@ -29,7 +29,7 @@
 #define SYS_devinfo           42
 #define SYS_procdump          43
 #define SYS_fork_svc          44
-#define SYS_irq_grant         45
+#define SYS_irq_cap_create    45
 #define SYS_proc_hook_register   46
 #define SYS_proc_hook_unregister 47
 #define SYS_pmem_alloc           49

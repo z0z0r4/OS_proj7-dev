@@ -197,18 +197,20 @@ launch_uartd(void)
 
   int uart_srv = ipc_cap_mint(svc_eps[SVC_UART], CAP_R, 0);
   int console_notify = ipc_cap_mint(svc_eps[SVC_CONSOLE], CAP_W, 0);
-  if(uart_srv < 0 || console_notify < 0){
+  int uart_irq_cap = irq_cap_create(uart_irq);
+  if(uart_srv < 0 || console_notify < 0 || uart_irq_cap < 0){
     if(uart_srv >= 0) ipc_close(uart_srv);
     if(console_notify >= 0) ipc_close(console_notify);
+    if(uart_irq_cap >= 0) ipc_close(uart_irq_cap);
     return -1;
   }
 
-  int args[2] = { uart_srv, console_notify };
-  int pid = spawn_service("/boot/uartd", "uartd", args, 2, args, 2);
+  int args[3] = { uart_srv, console_notify, uart_irq_cap };
+  int pid = spawn_service("/boot/uartd", "uartd", args, 3, args, 3);
   ipc_close(uart_srv);
   ipc_close(console_notify);
-  if(pid < 0 || irq_grant(pid, uart_irq) < 0 ||
-     wait_service_ping(svc_eps[SVC_UART], UART_OP_PING) < 0){
+  ipc_close(uart_irq_cap);
+  if(pid < 0 || wait_service_ping(svc_eps[SVC_UART], UART_OP_PING) < 0){
     if(pid > 0)
       kill(pid);
     return -1;
@@ -256,16 +258,20 @@ launch_virtio_diskd(void)
     return -1;
 
   int blk_srv = ipc_cap_mint(svc_eps[SVC_BLK], CAP_R, 0);
-  if(blk_srv < 0)
+  int blk_irq_cap = irq_cap_create(blk_irq);
+  if(blk_srv < 0 || blk_irq_cap < 0){
+    if(blk_srv >= 0) ipc_close(blk_srv);
+    if(blk_irq_cap >= 0) ipc_close(blk_irq_cap);
     return -1;
+  }
 
-  int keep[1] = { blk_srv };
-  int args[2] = { blk_srv, DEV_ID_BLK0 };
+  int keep[2] = { blk_srv, blk_irq_cap };
+  int args[3] = { blk_srv, DEV_ID_BLK0, blk_irq_cap };
   int pid = spawn_service("/boot/virtio_diskd", "virtio_diskd",
-                          keep, 1, args, 2);
+                          keep, 2, args, 3);
   ipc_close(blk_srv);
-  if(pid < 0 || irq_grant(pid, blk_irq) < 0 ||
-     wait_service_ping(svc_eps[SVC_BLK], BLK_OP_PING) < 0){
+  ipc_close(blk_irq_cap);
+  if(pid < 0 || wait_service_ping(svc_eps[SVC_BLK], BLK_OP_PING) < 0){
     if(pid > 0)
       kill(pid);
     return -1;

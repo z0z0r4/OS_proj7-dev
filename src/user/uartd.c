@@ -28,9 +28,9 @@
 #define TX_BUF_SZ           4096
 
 static volatile uchar *uart_regs;
-static int uart_irq;
 static int recv_cap;
 static int console_notify_cap;
+static int irq_cap;
 
 static uchar rx_buf[RX_BUF_SZ];
 static uint rx_r;
@@ -132,7 +132,7 @@ service_uart_hw(int ack_irq)
   pump_hw_tx();
 
   if(ack_irq){
-    irq_ack(uart_irq, recv_cap);
+    irq_ack(irq_cap);
     // Re-check LSR after ACK so edge-triggered LS7A UART never drops edges.
     if(drain_hw_rx())
       got_rx = 1;
@@ -251,7 +251,6 @@ init_uart_hw(void)
     return -1;
 
   uart_regs = (volatile uchar *)va;
-  uart_irq = info.irq;
 
   // Preserve 38.4K 8N1 + FIFO set by early_uart_init() without touching LCR/FCR (TRAP-14).
   reg_write(IER, 0x00);
@@ -259,9 +258,9 @@ init_uart_hw(void)
     (void)reg_read(RHR);
   (void)reg_read(ISR);
 
-  if(irq_bind(uart_irq, recv_cap, UART_IRQ_NOTIFY_BIT) != EIPC_OK)
+  if(irq_bind(irq_cap, recv_cap, UART_IRQ_NOTIFY_BIT) != EIPC_OK)
     return -1;
-  if(irq_enable(uart_irq, recv_cap) != EIPC_OK)
+  if(irq_enable(irq_cap) != EIPC_OK)
     return -1;
 
   reg_write(IER, IER_RX_ENABLE | IER_TX_ENABLE);
@@ -273,11 +272,14 @@ init_uart_hw(void)
 int
 main(int argc, char *argv[])
 {
-  if(argc < 3)
+  if(argc < 4)
     exit(1);
 
   recv_cap = atoi(argv[1]);
   console_notify_cap = atoi(argv[2]);
+  irq_cap = atoi(argv[3]);
+
+  int init_rc = init_uart_hw();
 
   ipc_loop_init(&srv_loop, recv_cap);
   struct ipc_request_msg req;
@@ -291,15 +293,9 @@ main(int argc, char *argv[])
     if(req.tag == UART_OP_PING){
       struct ipc_reply_msg rep;
       memset(&rep, 0, sizeof(rep));
-      // Only init (PID 1) triggers hardware init + irq_bind(), strictly after
-      // irq_grant() has completed, preventing SMP startup/restart races.
-      if(!hw_ready && req.sender_pid != 1){
-        rep.status = EIPC_BUSY;
-      } else {
-        rep.status = init_uart_hw();
-      }
+      rep.status = hw_ready ? 0 : init_rc;
       ipc_loop_reply(&srv_loop, req.rcvid, &rep);
-      if(!hw_ready && req.sender_pid == 1 && rep.status < 0){
+      if(!hw_ready){
         ipc_loop_flush(&srv_loop);
         exit(1);
       }

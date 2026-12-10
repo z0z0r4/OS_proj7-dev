@@ -19,6 +19,11 @@
 // Asynchronous notification tag bit (placed in ipc_msg.tag)
 #define IPC_TAG_NOTIFY  (1ULL << 63)
 
+// Capability object types in per-process capability table
+#define CAP_TYPE_NONE   0U
+#define CAP_TYPE_EP     1U          // IPC Endpoint capability
+#define CAP_TYPE_IRQ    2U          // Exclusive IRQ handler capability
+
 // Capability access rights
 #define CAP_R           (1U << 0)   // Can receive messages / notifications
 #define CAP_W           (1U << 1)   // Can send / call / notify
@@ -68,10 +73,11 @@ struct ipc_endpoint;
 
 // Per-process capability table entry
 struct ipc_cap {
-  int used;
-  uint32 rights;                    // Bitmask of CAP_R | CAP_W | CAP_GRANT
-  uint64 badge;                     // Unforgeable token stamped on outgoing msgs
-  struct ipc_endpoint *ep;
+  uint8  used;                      // CAP_TYPE_NONE / CAP_TYPE_EP / CAP_TYPE_IRQ
+  uint8  irq;                       // IRQ line index when used == CAP_TYPE_IRQ
+  uint32 rights;                    // Bitmask of CAP_R | CAP_W | CAP_GRANT (EP)
+  uint64 badge;                     // Unforgeable token (EP) or IRQ cap generation (IRQ)
+  struct ipc_endpoint *ep;          // Endpoint pointer when used == CAP_TYPE_EP
 };
 
 #endif // _KERNEL_IPC_H_

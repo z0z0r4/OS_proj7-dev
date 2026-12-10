@@ -172,21 +172,23 @@ static int
 alloc_cap_slot(struct proc *p)
 {
   for(int i = 0; i < NOIPC; i++){
-    if(!p->ipc_caps[i].used)
+    if(p->ipc_caps[i].used == CAP_TYPE_NONE)
       return i;
   }
   return -1;
 }
 
-// Validate capability index and required rights for process p.
+// Validate endpoint capability index and required rights for process p.
 static int
 lookup_cap(struct proc *p, int cap, uint32 req_rights,
            struct ipc_endpoint **ep_out, uint64 *badge_out)
 {
   if(cap < 0 || cap >= NOIPC)
     return EIPC_INVAL;
-  if(!p->ipc_caps[cap].used || p->ipc_caps[cap].ep == 0)
+  if(p->ipc_caps[cap].used == CAP_TYPE_NONE)
     return EIPC_INVAL;
+  if(p->ipc_caps[cap].used != CAP_TYPE_EP || p->ipc_caps[cap].ep == 0)
+    return EIPC_PERM;
   if((p->ipc_caps[cap].rights & req_rights) != req_rights)
     return EIPC_PERM;
 
@@ -365,6 +367,36 @@ ipc_cap_resolve(struct proc *p, int cap, uint32 req_rights,
     *ep_out = ep;
   if(badge_out)
     *badge_out = badge;
+  return EIPC_OK;
+}
+
+int
+ipc_cap_install_irq(struct proc *p, int irq, uint64 gen)
+{
+  int slot = alloc_cap_slot(p);
+  if(slot < 0)
+    return EIPC_NOSPACE;
+  p->ipc_caps[slot].used = CAP_TYPE_IRQ;
+  p->ipc_caps[slot].irq = (uint8)irq;
+  p->ipc_caps[slot].rights = 0;
+  p->ipc_caps[slot].badge = gen;
+  p->ipc_caps[slot].ep = 0;
+  return slot;
+}
+
+int
+ipc_cap_resolve_irq(struct proc *p, int cap, int *irq_out, uint64 *gen_out)
+{
+  if(cap < 0 || cap >= NOIPC)
+    return EIPC_INVAL;
+  if(p->ipc_caps[cap].used == CAP_TYPE_NONE)
+    return EIPC_INVAL;
+  if(p->ipc_caps[cap].used != CAP_TYPE_IRQ)
+    return EIPC_PERM;
+  if(irq_out)
+    *irq_out = (int)p->ipc_caps[cap].irq;
+  if(gen_out)
+    *gen_out = p->ipc_caps[cap].badge;
   return EIPC_OK;
 }
 
@@ -570,16 +602,25 @@ ipc_kcall(struct ipc_endpoint *ep, uint64 ep_gen, uint64 badge,
 static int
 ipc_close_slot(struct proc *p, int cap)
 {
-  if(cap < 0 || cap >= NOIPC || !p->ipc_caps[cap].used)
+  if(cap < 0 || cap >= NOIPC || p->ipc_caps[cap].used == CAP_TYPE_NONE)
     return EIPC_INVAL;
 
+  uint8 ctype = p->ipc_caps[cap].used;
+  uint8 irq = p->ipc_caps[cap].irq;
+  uint64 cbadge = p->ipc_caps[cap].badge;
   struct ipc_endpoint *ep = p->ipc_caps[cap].ep;
   uint32 rights = p->ipc_caps[cap].rights;
 
-  p->ipc_caps[cap].used = 0;
+  p->ipc_caps[cap].used = CAP_TYPE_NONE;
+  p->ipc_caps[cap].irq = 0;
   p->ipc_caps[cap].rights = 0;
   p->ipc_caps[cap].badge = 0;
   p->ipc_caps[cap].ep = 0;
+
+  if(ctype == CAP_TYPE_IRQ){
+    irq_cap_release((int)irq, cbadge);
+    return EIPC_OK;
+  }
 
   int detach_ext = 0;
   uint64 ep_gen = 0;
@@ -629,7 +670,7 @@ void
 ipc_proc_fork(struct proc *parent, struct proc *child)
 {
   for(int i = 0; i < NOIPC; i++){
-    if(parent->ipc_caps[i].used){
+    if(parent->ipc_caps[i].used == CAP_TYPE_EP){
       struct ipc_endpoint *ep = parent->ipc_caps[i].ep;
       uint32 rights = parent->ipc_caps[i].rights;
       acquire(&ep->lock);
@@ -639,6 +680,9 @@ ipc_proc_fork(struct proc *parent, struct proc *child)
       if(rights & CAP_W)
         ep->send_refs++;
       release(&ep->lock);
+      child->ipc_caps[i] = parent->ipc_caps[i];
+    } else if(parent->ipc_caps[i].used == CAP_TYPE_IRQ){
+      irq_cap_dup((int)parent->ipc_caps[i].irq, parent->ipc_caps[i].badge);
       child->ipc_caps[i] = parent->ipc_caps[i];
     }
   }
@@ -655,7 +699,7 @@ ipc_proc_exit(struct proc *p)
 
   // Close all open capabilities.
   for(int i = 0; i < NOIPC; i++){
-    if(p->ipc_caps[i].used)
+    if(p->ipc_caps[i].used != CAP_TYPE_NONE)
       ipc_close_slot(p, i);
   }
 }
@@ -1061,7 +1105,8 @@ sys_ipc_ep_create(void)
   if(ep == 0)
     return EIPC_NOSPACE;
 
-  p->ipc_caps[slot].used = 1;
+  p->ipc_caps[slot].used = CAP_TYPE_EP;
+  p->ipc_caps[slot].irq = 0;
   p->ipc_caps[slot].rights = CAP_ALL;
   p->ipc_caps[slot].badge = 0;
   p->ipc_caps[slot].ep = ep;
@@ -1103,7 +1148,8 @@ sys_ipc_cap_mint(void)
     ep->send_refs++;
   release(&ep->lock);
 
-  p->ipc_caps[dst_slot].used = 1;
+  p->ipc_caps[dst_slot].used = CAP_TYPE_EP;
+  p->ipc_caps[dst_slot].irq = 0;
   p->ipc_caps[dst_slot].rights = new_rights;
   p->ipc_caps[dst_slot].badge = badge;
   p->ipc_caps[dst_slot].ep = ep;

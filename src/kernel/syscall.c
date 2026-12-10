@@ -110,7 +110,7 @@ extern uint64 sys_dvmunmap(void);
 extern uint64 sys_devinfo(void);
 extern uint64 sys_procdump(void);
 extern uint64 sys_fork_svc(void);
-extern uint64 sys_irq_grant(void);
+extern uint64 sys_irq_cap_create(void);
 extern uint64 sys_proc_hook_register(void);
 extern uint64 sys_proc_hook_unregister(void);
 extern uint64 sys_pmem_alloc(void);
@@ -151,7 +151,7 @@ static uint64 (*syscalls[])(void) = {
 [SYS_devinfo]            sys_devinfo,
 [SYS_procdump]           sys_procdump,
 [SYS_fork_svc]           sys_fork_svc,
-[SYS_irq_grant]          sys_irq_grant,
+[SYS_irq_cap_create]     sys_irq_cap_create,
 [SYS_proc_hook_register]   sys_proc_hook_register,
 [SYS_proc_hook_unregister] sys_proc_hook_unregister,
 [SYS_pmem_alloc]           sys_pmem_alloc,

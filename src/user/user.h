@@ -57,12 +57,13 @@ ipc_grant_read(uint64 rcvid, int slot, void *dst, uint64 src_off, uint64 len)
   return ipc_grant_copy(rcvid, slot, 1, src_off, dst, len);
 }
 
-// user-space IRQ routing system calls (irq.c)
-int irq_bind(int irq, int cap, uint64 bit);
-int irq_unbind(int irq, int cap);
-int irq_enable(int irq, int cap);
-int irq_disable(int irq, int cap);
-int irq_ack(int irq, int cap);
+// capability-based user-space IRQ routing system calls (irq.c)
+int irq_cap_create(int irq);
+int irq_bind(int irq_cap, int ep_cap, uint64 bit);
+int irq_unbind(int irq_cap);
+int irq_enable(int irq_cap);
+int irq_disable(int irq_cap);
+int irq_ack(int irq_cap);
 
 // user-space device MMIO mapping, pinned physical memory & service control
 uint64 dvmmap(uint64 pa, uint64 size);
@@ -75,7 +76,6 @@ int pmem_free(uint64 va, uint64 npages);
 int devinfo(int dev_id, struct dev_info *out);
 int procdump(void);
 int fork_svc(void);
-int irq_grant(int pid, int irq);
 int proc_hook_register(int cap);
 int proc_hook_unregister(void);
 int exec_bind(int cap);

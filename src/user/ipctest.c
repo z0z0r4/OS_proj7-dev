@@ -591,13 +591,19 @@ test_irq_routing_and_bench(void)
   printf("[8/10] testing IRQ bind/enable/ack/disable/unbind & RPC benchmark... ");
 
   int ep = ipc_ep_create();
+  int tcap = irq_cap_create(IRQ_TIMER);
+  if(tcap < 0){
+    printf("FAIL: irq_cap_create(IRQ_TIMER) returned %d\n", tcap);
+    exit(1);
+  }
+  ASSERT_EQ(irq_cap_create(IRQ_TIMER), EIPC_BUSY, "duplicate IRQ cap claim rejected");
   const uint64 TIMER_BIT = (1ULL << 16);
   const uint64 PROBE_BIT = (1ULL << 1);
 
   // 1. Bind starts disabled: ack before enable is rejected, and no ticks arrive
-  ASSERT_EQ(irq_bind(IRQ_TIMER, ep, TIMER_BIT), EIPC_OK, "bind timer IRQ");
-  ASSERT_EQ(irq_bind(IRQ_TIMER, ep, TIMER_BIT), EIPC_BUSY, "double bind rejected");
-  ASSERT_EQ(irq_ack(IRQ_TIMER, ep), EIPC_INVAL, "ack while disabled rejected");
+  ASSERT_EQ(irq_bind(tcap, ep, TIMER_BIT), EIPC_OK, "bind timer IRQ");
+  ASSERT_EQ(irq_bind(tcap, ep, TIMER_BIT), EIPC_BUSY, "double bind rejected");
+  ASSERT_EQ(irq_ack(tcap), EIPC_INVAL, "ack while disabled rejected");
 
   pause(2);
   ASSERT_EQ(ipc_notify(ep, PROBE_BIT), EIPC_OK, "probe notify before enable");
@@ -605,19 +611,21 @@ test_irq_routing_and_bench(void)
   ASSERT_EQ(ipc_recv(ep, &msg), EIPC_OK, "recv probe before enable");
   ASSERT_EQ(msg.badge, 0, "badge zero on probe notify");
   ASSERT_EQ(msg.notify, PROBE_BIT, "no timer IRQ delivered before irq_enable");
+  ASSERT_EQ(ipc_recv(tcap, &msg), EIPC_PERM, "ipc_recv on IRQ cap rejected");
+  ASSERT_EQ(ipc_cap_mint(tcap, CAP_W, 0), EIPC_PERM, "ipc_cap_mint on IRQ cap rejected");
 
   // 2. Enable IRQ and receive + ack 3 real hardware timer interrupts
-  ASSERT_EQ(irq_enable(IRQ_TIMER, ep), EIPC_OK, "enable timer IRQ");
+  ASSERT_EQ(irq_enable(tcap), EIPC_OK, "enable timer IRQ");
   for(int i = 0; i < 3; i++){
     ASSERT_EQ(ipc_recv(ep, &msg), EIPC_OK, "recv timer IRQ notification");
     ASSERT_EQ(msg.tag, IPC_TAG_NOTIFY, "ISR notification tag");
     ASSERT_EQ(msg.badge, 0, "ISR notification badge zero");
     ASSERT_EQ(msg.notify, TIMER_BIT, "ISR notification bit");
-    ASSERT_EQ(irq_ack(IRQ_TIMER, ep), EIPC_OK, "ack timer IRQ");
+    ASSERT_EQ(irq_ack(tcap), EIPC_OK, "ack timer IRQ");
   }
 
   // 3. Disable IRQ: drain any in-flight tick, then verify no new ticks arrive
-  ASSERT_EQ(irq_disable(IRQ_TIMER, ep), EIPC_OK, "disable timer IRQ");
+  ASSERT_EQ(irq_disable(tcap), EIPC_OK, "disable timer IRQ");
   ASSERT_EQ(ipc_notify(ep, PROBE_BIT), EIPC_OK, "drain notify after disable");
   ASSERT_EQ(ipc_recv(ep, &msg), EIPC_OK, "recv drain after disable");
   pause(2);
@@ -625,28 +633,41 @@ test_irq_routing_and_bench(void)
   ASSERT_EQ(ipc_recv(ep, &msg), EIPC_OK, "recv probe while disabled");
   ASSERT_EQ(msg.notify, PROBE_BIT, "no timer IRQ delivered after irq_disable");
 
-  // 4. Invalid cap (-1) and unauthorized endpoint checks
-  ASSERT_EQ(irq_bind(IRQ_TIMER, -1, TIMER_BIT), EIPC_INVAL, "bind with -1 rejected");
+  // 4. Invalid cap (-1) and non-IRQ capability type checks
+  ASSERT_EQ(irq_bind(-1, ep, TIMER_BIT), EIPC_INVAL, "bind with -1 irq_cap rejected");
+  ASSERT_EQ(irq_bind(tcap, -1, TIMER_BIT), EIPC_INVAL, "bind with -1 ep_cap rejected");
   int other_ep = ipc_ep_create();
-  ASSERT_EQ(irq_enable(IRQ_TIMER, other_ep), EIPC_PERM, "enable with wrong ep rejected");
-  ASSERT_EQ(irq_disable(IRQ_TIMER, other_ep), EIPC_PERM, "disable with wrong ep rejected");
-  ASSERT_EQ(irq_ack(IRQ_TIMER, other_ep), EIPC_PERM, "ack with wrong ep rejected");
-  ASSERT_EQ(irq_unbind(IRQ_TIMER, other_ep), EIPC_PERM, "unbind with wrong ep rejected");
-  // Kernel-owned UART0_IRQ cannot be hijacked
-  ASSERT_EQ(irq_bind(UART0_IRQ, other_ep, 1), EIPC_BUSY, "kernel-owned IRQ protected");
+  ASSERT_EQ(irq_bind(other_ep, ep, TIMER_BIT), EIPC_PERM, "bind with endpoint cap as irq_cap rejected");
+  ASSERT_EQ(irq_enable(other_ep), EIPC_PERM, "enable with endpoint cap rejected");
+  ASSERT_EQ(irq_disable(other_ep), EIPC_PERM, "disable with endpoint cap rejected");
+  ASSERT_EQ(irq_ack(other_ep), EIPC_PERM, "ack with endpoint cap rejected");
+  ASSERT_EQ(irq_unbind(other_ep), EIPC_PERM, "unbind with endpoint cap rejected");
+  // Hardware IRQs are default-deny for non-init processes
+  ASSERT_EQ(irq_cap_create(UART0_IRQ), EIPC_PERM, "UART0_IRQ cap denied to user");
+  ASSERT_EQ(irq_cap_create(15), EIPC_PERM, "ungranted hw IRQ 15 cap denied");
   ipc_close(other_ep);
 
-  // 5. Default-deny ungranted hardware IRQs and test auto-cleanup on close
-  ASSERT_EQ(irq_unbind(IRQ_TIMER, ep), EIPC_OK, "unbind timer IRQ");
-  ASSERT_EQ(irq_bind(15, ep, (1ULL << 15)), EIPC_PERM, "ungranted hw IRQ 15 denied");
-  ASSERT_EQ(irq_bind(IRQ_TIMER, ep, TIMER_BIT), EIPC_OK, "re-bind timer IRQ for close test");
-  ASSERT_EQ(irq_enable(IRQ_TIMER, ep), EIPC_OK, "enable timer IRQ for close test");
-  ASSERT_EQ(ipc_close(ep), EIPC_OK, "close ep auto-disables & unbinds timer IRQ");
+  // 5. Auto-cleanup both on endpoint close and on IRQ capability close
+  ASSERT_EQ(irq_unbind(tcap), EIPC_OK, "unbind timer IRQ");
+  ASSERT_EQ(irq_bind(tcap, ep, TIMER_BIT), EIPC_OK, "re-bind timer IRQ for ep close test");
+  ASSERT_EQ(irq_enable(tcap), EIPC_OK, "enable timer IRQ for ep close test");
+  ASSERT_EQ(ipc_close(ep), EIPC_OK, "close ep auto-disables & detaches timer IRQ");
 
-  // Re-binding IRQ_TIMER on a fresh endpoint must succeed if auto-unbind worked
+  // Re-binding the still-open tcap onto a fresh endpoint must succeed
   int ep2 = ipc_ep_create();
-  ASSERT_EQ(irq_bind(IRQ_TIMER, ep2, TIMER_BIT), EIPC_OK, "re-bind timer IRQ after close");
-  ASSERT_EQ(irq_unbind(IRQ_TIMER, ep2), EIPC_OK, "unbind timer IRQ");
+  ASSERT_EQ(irq_bind(tcap, ep2, TIMER_BIT), EIPC_OK, "re-bind timer IRQ after ep close");
+  ASSERT_EQ(irq_enable(tcap), EIPC_OK, "enable timer IRQ for irq_cap close test");
+  // Closing tcap while ep2 stays open (mirrors supervisor retaining master ep)
+  // must disable & tear down the route and release IRQ_TIMER exclusivity
+  ASSERT_EQ(ipc_close(tcap), EIPC_OK, "close irq_cap tears down route on live ep2");
+  int tcap2 = irq_cap_create(IRQ_TIMER);
+  if(tcap2 < 0){
+    printf("FAIL: re-claiming IRQ_TIMER after irq_cap close returned %d\n", tcap2);
+    exit(1);
+  }
+  ASSERT_EQ(irq_bind(tcap2, ep2, TIMER_BIT), EIPC_OK, "re-bind fresh irq_cap on live ep2");
+  ASSERT_EQ(irq_unbind(tcap2), EIPC_OK, "unbind fresh timer IRQ");
+  ipc_close(tcap2);
   ipc_close(ep2);
   printf("OK\n");
 
