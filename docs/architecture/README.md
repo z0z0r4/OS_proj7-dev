@@ -70,7 +70,7 @@ flowchart TB
 - **抽象 ELF 字节流装载（`exec.c` + `src/abi/exec_abi.h`）**：内核完全移除磁盘 inode、目录与 VFS 概念，`kexec` 通过统一的 `elf_source` 字节流接口构建新页表：对 `/boot/*` 直接读取只读 `initramfs`；对普通磁盘程序则通过受 `PFLAG_SERVICE` 门控注册的 `SYS_exec_bind` 端点（由 `vfsd` 承接），以内核盖戳 `sender_pid == 0` 的 `ipc_kcall` / `ipc_kcall_grant` 发送 `EXEC_OP_OPEN` / `EXEC_OP_READ` / `EXEC_OP_CLOSE`，按 4 KiB 页粒度流式装入新用户页表。
 
 ### 2. 纯内核 IPC、能力授权与数据面传输
-- **Endpoint + Capability 模型**：进程通过私有能力表持有端点权限（`CAP_R` / `CAP_W` / `CAP_GRANT`）及不可伪造的 `badge`，仅支持单调降权派生（`ipc_cap_mint`）；内核不维护任何静态业务服务端点表。
+- **MPSC Endpoint + Capability 模型**：每个端点采用严格的多发送者单接收者（MPSC）模型（单活动接收者 `recv_owner` / 单等待槽 `receiver`，彻底消除多接收者争抢异步 `notify_pending` 位图的语义歧义，同时允许 `init` 保活主端点在服务重启空窗期缓冲 `sendq` 请求并平滑接管）；进程通过统一私有能力表持有端点能力（`CAP_R` / `CAP_W` / `CAP_GRANT` + 不可伪造 `badge`，支持 `ipc_cap_mint` 单调降权派生）与独占中断能力（`CAP_TYPE_IRQ`）；内核不维护任何静态业务服务端点表。
 - **消息分离与无限制延迟应答**：请求与应答拆分为独立结构（无字段语义重载）；单线程或异步事件驱动服务（如 `vfsd`、`consoled`、`virtio_diskd`）借助基于调用方索引的 `rcvid` 支持任意并发调用方的乱序/延迟应答。
 - **数据面策略（明确不采用 `ipc_forward`）**：
   - 小标量与元数据结果直接走应答内联词返回；
@@ -92,7 +92,7 @@ flowchart TB
 - **基于能力 `badge` 的分区强隔离（`src/abi/blk_abi.h`）**：`init` 为三个文件系统服务分别派生盖有 `BLK_VOL_XV6`、`BLK_VOL_EXT2`、`BLK_VOL_FAT32` 不可伪造 `badge` 的发送能力；`virtio_diskd` 依据内核传入的 `req.badge` 强制执行分区起始扇区换算与容量越界拦截，并通过 `BLK_OP_INFO` 回报卷标识供挂载校验，使任一文件系统服务即使被攻破或逻辑出错也无法越界读写其他分区的磁盘块。
 
 ### 6. 中断路由、MMIO 映射、串口/终端分层与服务授权解耦
-- **三层中断解耦与独占授权**：纯软件 IPC（`ipc.c`）→ 中断路由与独占授权（`irq.c`）→ 双架构中断控制器 HAL（RISC-V PLIC / LoongArch64 LS7A APIC + EXTIOI）。中断管理拆分为正交原语（路由 `bind/unbind`、控制器开关 `enable/disable`、完成应答 `ack`）；`UART0_IRQ` 与 `VIRTIO0_IRQ` 由 `irq_grant` 按全局唯一 owner + PID 代次表独占授予对应驱动进程，并在进程退出时幂等回收。
+- **三层中断解耦与纯能力化独占授权**：纯软件 IPC（`ipc.c`）→ 中断能力与路由管理（`irq.c`）→ 双架构中断控制器 HAL（RISC-V PLIC / LoongArch64 LS7A APIC + EXTIOI）。中断管理拆分为正交原语（能力铸造 `irq_cap_create`、路由 `bind/unbind`、控制器开关 `enable/disable`、完成应答 `ack`）；`UART0_IRQ` 与 `VIRTIO0_IRQ` 由 `init` 通过 `irq_cap_create` 铸造独占 `CAP_TYPE_IRQ` 能力并在 `fork_svc` 时随句柄表直接授予驱动进程（零 PID 授权表、零 SMP 启动竞态），驱动崩溃退出关闭最后一个 `CAP_TYPE_IRQ` 引用时自动关中断、拆路由并释放独占权，与 `init` 保活通信端点完全正交。
 - **正交服务创建与高位 MMIO 映射**：`fork_svc` 仅负责从预留服务池 `[0, NPROC_SVC)` 分配 `PFLAG_SERVICE` 进程，与具体设备或中断解耦；`dvmmap` / `dvmunmap` 将经 HAL 白名单校验的外设物理窗口映射至 `[DEV_MMIO_BASE, DEV_MMIO_TOP)`（LoongArch64 强制强序非缓存 `MAT_SUC` 并保留页内偏移），退出或 `exec` 时按 `do_free=0` 安全卸载，绝不混入 `kfree`。
 - **串口与终端分层 + `early_uart` 兜底**：`uartd` 独占 16550A MMIO 与 `UART0_IRQ`，仅提供原始字节流收发；`consoled` 零硬件特权，仅负责规范行规程与 `Ctrl-P`（`SYS_procdump`）；内核仅保留无锁、仅发送的轮询 `early_uart` 用于开机早期打印与 `panic` 兜底。
 
