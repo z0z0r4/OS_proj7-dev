@@ -293,6 +293,7 @@ UPROGS=\
 	$(BUILD)/$U/_fdtest\
 	$(BUILD)/$U/_bcachetest\
 	$(BUILD)/$U/_svcrecovertest\
+	$(BUILD)/$U/_vfsrecovertest\
 
 EXT2_BLOCKS := $(shell awk '/^#define[[:space:]]+EXT2SIZE/{print $$3}' include/fs_param.h)
 
