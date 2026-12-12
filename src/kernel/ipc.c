@@ -586,9 +586,12 @@ ipc_close_slot(struct proc *p, int cap)
   acquire(&ep->lock);
   if(rights & CAP_R){
     ep->recv_refs--;
-    if(ep->recv_refs == 0 && ep->ext_sources > 0){
-      detach_ext = 1;
-      ep_gen = ep->gen;
+    if(ep->recv_refs == 0){
+      ep->notify_pending = 0;
+      if(ep->ext_sources > 0){
+        detach_ext = 1;
+        ep_gen = ep->gen;
+      }
     }
   }
   if(rights & CAP_W)
@@ -1083,12 +1086,20 @@ sys_ipc_cap_mint(void)
 
   struct proc *p = myproc();
   struct ipc_endpoint *ep = 0;
-  int rc = lookup_cap(p, src_cap, CAP_GRANT, &ep, 0);
+  int rc = lookup_cap(p, src_cap, 0, &ep, 0);
   if(rc < 0)
     return rc;
 
-  // Monotonic attenuation: cannot amplify rights beyond source capability.
-  if((p->ipc_caps[src_cap].rights & new_rights) != new_rights)
+  // Directional mint authorization: CAP_GRANT_R mints R-side rights without
+  // holding CAP_R (zero recv_refs), and CAP_GRANT_W mints W-side rights
+  // without holding CAP_W (zero send_refs).
+  uint32 src_rights = p->ipc_caps[src_cap].rights;
+  uint32 mintable = 0;
+  if(src_rights & CAP_GRANT_R)
+    mintable |= (CAP_R | CAP_GRANT_R);
+  if(src_rights & CAP_GRANT_W)
+    mintable |= (CAP_W | CAP_GRANT_W);
+  if((new_rights & ~mintable) != 0)
     return EIPC_PERM;
 
   int dst_slot = alloc_cap_slot(p);
