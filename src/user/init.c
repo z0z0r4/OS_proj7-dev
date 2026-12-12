@@ -92,6 +92,10 @@ static void
 close_svc_endpoint(enum svc_id id)
 {
   if(svc_eps[id] >= 0){
+    if(id == SVC_UART)
+      irq_unbind(uart_irq, svc_eps[id]);
+    if(id == SVC_BLK)
+      irq_unbind(blk_irq, svc_eps[id]);
     ipc_close(svc_eps[id]);
     svc_eps[id] = -1;
   }
@@ -207,8 +211,7 @@ launch_uartd(void)
   int pid = spawn_service("/boot/uartd", "uartd", args, 2, args, 2);
   ipc_close(uart_srv);
   ipc_close(console_notify);
-  if(pid < 0 || irq_grant(pid, uart_irq) < 0 ||
-     wait_service_ping(svc_eps[SVC_UART], UART_OP_PING) < 0){
+  if(pid < 0 || wait_service_ping(svc_eps[SVC_UART], UART_OP_PING) < 0){
     if(pid > 0)
       kill(pid);
     return -1;
@@ -264,8 +267,7 @@ launch_virtio_diskd(void)
   int pid = spawn_service("/boot/virtio_diskd", "virtio_diskd",
                           keep, 1, args, 2);
   ipc_close(blk_srv);
-  if(pid < 0 || irq_grant(pid, blk_irq) < 0 ||
-     wait_service_ping(svc_eps[SVC_BLK], BLK_OP_PING) < 0){
+  if(pid < 0 || wait_service_ping(svc_eps[SVC_BLK], BLK_OP_PING) < 0){
     if(pid > 0)
       kill(pid);
     return -1;
@@ -448,6 +450,14 @@ bootstrap_core_services(void)
     svc_crash_streak[i] = 0;
     if(svc_eps[i] < 0)
       return -1;
+  }
+
+  // Register disabled routes once. Restarted drivers reuse the same endpoints.
+  if(irq_bind(uart_irq, svc_eps[SVC_UART], UART_IRQ_NOTIFY_BIT) != EIPC_OK)
+    return -1;
+  if(irq_bind(blk_irq, svc_eps[SVC_BLK], BLK_IRQ_NOTIFY_BIT) != EIPC_OK){
+    irq_unbind(uart_irq, svc_eps[SVC_UART]);
+    return -1;
   }
 
   for(int i = 0; i < SVC_COUNT; i++){

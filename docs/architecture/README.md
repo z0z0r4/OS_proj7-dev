@@ -92,7 +92,9 @@ flowchart TB
 - **基于能力 `badge` 的分区强隔离（`src/abi/blk_abi.h`）**：`init` 为三个文件系统服务分别派生盖有 `BLK_VOL_XV6`、`BLK_VOL_EXT2`、`BLK_VOL_FAT32` 不可伪造 `badge` 的发送能力；`virtio_diskd` 依据内核传入的 `req.badge` 强制执行分区起始扇区换算与容量越界拦截，并通过 `BLK_OP_INFO` 回报卷标识供挂载校验，使任一文件系统服务即使被攻破或逻辑出错也无法越界读写其他分区的磁盘块。
 
 ### 6. 中断路由、MMIO 映射、串口/终端分层与服务授权解耦
-- **三层中断解耦与独占授权**：纯软件 IPC（`ipc.c`）→ 中断路由与独占授权（`irq.c`）→ 双架构中断控制器 HAL（RISC-V PLIC / LoongArch64 LS7A APIC + EXTIOI）。中断管理拆分为正交原语（路由 `bind/unbind`、控制器开关 `enable/disable`、完成应答 `ack`）；`UART0_IRQ` 与 `VIRTIO0_IRQ` 由 `irq_grant` 按全局唯一 owner + PID 代次表独占授予对应驱动进程，并在进程退出时幂等回收。
+- **中断路由与授权**：`init` 在启动驱动前用 `CAP_W` 将 `UART0_IRQ` 和 `VIRTIO0_IRQ` 分别绑定到对应的服务端点。每条硬件 IRQ 只保存一个目标端点、端点代次及通知位，绑定后默认禁用。驱动凭服务资格和匹配的 `CAP_R` 执行 `enable/disable/ack`，底层继续使用 RISC-V PLIC 或 LoongArch64 LS7A APIC + EXTIOI。
+- **中断投递**：IRQ 通过普通端点通知机制投递。`init` 和受信任的服务负责分配接收权限、关闭无需继承的句柄，并约定各通知源使用的位。同一端点上的同位通知会合并，IPC 层不区分来源。
+- **驱动重启**：驱动正常退出前调用 `irq_disable`。异常退出时，只要 `init` 保留主端点，中断路由及其状态就会保留。驱动每次启动先调用 `irq_disable`，完成旧的未决应答、停用中断并清除该路由的待处理通知位，再初始化设备并调用 `irq_enable`。永久停服时由 `init` 解绑，最后一个 `CAP_R` 消失时内核也会自动解绑。
 - **正交服务创建与高位 MMIO 映射**：`fork_svc` 仅负责从预留服务池 `[0, NPROC_SVC)` 分配 `PFLAG_SERVICE` 进程，与具体设备或中断解耦；`dvmmap` / `dvmunmap` 将经 HAL 白名单校验的外设物理窗口映射至 `[DEV_MMIO_BASE, DEV_MMIO_TOP)`（LoongArch64 强制强序非缓存 `MAT_SUC` 并保留页内偏移），退出或 `exec` 时按 `do_free=0` 安全卸载，绝不混入 `kfree`。
 - **串口与终端分层 + `early_uart` 兜底**：`uartd` 独占 16550A MMIO 与 `UART0_IRQ`，仅提供原始字节流收发；`consoled` 零硬件特权，仅负责规范行规程与 `Ctrl-P`（`SYS_procdump`）；内核仅保留无锁、仅发送的轮询 `early_uart` 用于开机早期打印与 `panic` 兜底。
 

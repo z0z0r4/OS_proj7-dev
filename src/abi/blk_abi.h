@@ -1,6 +1,8 @@
 #ifndef _ABI_BLK_ABI_H_
 #define _ABI_BLK_ABI_H_
 
+#define BLK_IRQ_NOTIFY_BIT   (1ULL << 1)
+
 // Logical block and hardware sector sizes (bytes)
 #define BLK_BSIZE           1024U
 #define BLK_SECTOR_SIZE     512U
@@ -10,7 +12,7 @@
 #define BLK_MAX_IO_BLOCKS   8U
 
 // Block driver IPC opcodes (FS service -> virtio_diskd)
-//   BLK_OP_PING  : initialize hardware & verify driver ready; resp.status = 0
+//   BLK_OP_PING  : verify driver ready; resp.status = 0
 //   BLK_OP_INFO  : resp.data[0] = volume capacity in BLK_BSIZE blocks,
 //                  resp.data[1] = BLK_BSIZE,
 //                  resp.data[2] = BLK_MAX_IO_BLOCKS,

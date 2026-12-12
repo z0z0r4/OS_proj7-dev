@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 //
 // Standalone user-space 16550A UART hardware driver (uartd).
-// Owns MMIO registers via dvmmap() and UART0_IRQ via irq_bind(), providing
+// Owns MMIO registers via dvmmap() and UART0_IRQ via the service endpoint, providing
 // raw byte-stream TX/RX and async RX notifications to consoled.
 //
 
@@ -23,7 +23,6 @@
 #define LSR_RX_READY    (1 << 0)
 #define LSR_TX_IDLE     (1 << 5)
 
-#define UART_IRQ_NOTIFY_BIT (1ULL << 1)
 #define RX_BUF_SZ           1024
 #define TX_BUF_SZ           4096
 
@@ -246,12 +245,16 @@ init_uart_hw(void)
   if(devinfo(DEV_ID_UART0, &info) < 0)
     return -1;
 
+  // The previous driver may have died before acknowledging its last IRQ.
+  uart_irq = info.irq;
+  if(irq_disable(uart_irq, recv_cap) != EIPC_OK)
+    return -1;
+
   uint64 va = dvmmap(info.pa, info.size);
   if(va == (uint64)-1)
     return -1;
 
   uart_regs = (volatile uchar *)va;
-  uart_irq = info.irq;
 
   // Preserve 38.4K 8N1 + FIFO set by early_uart_init() without touching LCR/FCR (TRAP-14).
   reg_write(IER, 0x00);
@@ -259,8 +262,6 @@ init_uart_hw(void)
     (void)reg_read(RHR);
   (void)reg_read(ISR);
 
-  if(irq_bind(uart_irq, recv_cap, UART_IRQ_NOTIFY_BIT) != EIPC_OK)
-    return -1;
   if(irq_enable(uart_irq, recv_cap) != EIPC_OK)
     return -1;
 
@@ -279,6 +280,7 @@ main(int argc, char *argv[])
   recv_cap = atoi(argv[1]);
   console_notify_cap = atoi(argv[2]);
 
+  int init_rc = init_uart_hw();
   ipc_loop_init(&srv_loop, recv_cap);
   struct ipc_request_msg req;
   while(ipc_loop_next(&srv_loop, &req) == EIPC_OK){
@@ -291,15 +293,9 @@ main(int argc, char *argv[])
     if(req.tag == UART_OP_PING){
       struct ipc_reply_msg rep;
       memset(&rep, 0, sizeof(rep));
-      // Only init (PID 1) triggers hardware init + irq_bind(), strictly after
-      // irq_grant() has completed, preventing SMP startup/restart races.
-      if(!hw_ready && req.sender_pid != 1){
-        rep.status = EIPC_BUSY;
-      } else {
-        rep.status = init_uart_hw();
-      }
+      rep.status = init_rc;
       ipc_loop_reply(&srv_loop, req.rcvid, &rep);
-      if(!hw_ready && req.sender_pid == 1 && rep.status < 0){
+      if(!hw_ready){
         ipc_loop_flush(&srv_loop);
         exit(1);
       }
@@ -317,5 +313,10 @@ main(int argc, char *argv[])
     }
   }
 
+  if(hw_ready){
+    reg_write(IER, 0x00);
+    if(irq_disable(uart_irq, recv_cap) != EIPC_OK)
+      exit(1);
+  }
   exit(0);
 }

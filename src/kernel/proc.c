@@ -228,9 +228,6 @@ freeproc(struct proc *p)
   p->chan = 0;
   p->killed = 0;
   p->xstate = 0;
-  // Drop any delegated IRQ authority before the slot can be reused.
-  // No-op for processes that never held one.
-  irq_authority_release(p);
   ipc_proc_init(p);
   p->state = UNUSED;
 
@@ -593,11 +590,6 @@ kexit(int status)
 
   // Notify subscribed user-space services before waking waiting parent.
   proc_notify_exit(p->pid);
-
-  // Revoke delegated IRQ authority and tear down any active routes at process
-  // death (with no locks held). freeproc() repeats irq_authority_release() as
-  // an idempotent safety net for failed creations and slot reuse.
-  irq_proc_exit(p);
 
   // Free the exiting process's own user address space and trapframe in
   // parallel here (with no locks held) rather than serializing all zombie
