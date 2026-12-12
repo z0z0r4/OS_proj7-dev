@@ -125,17 +125,6 @@ sys_fork_svc(void)
 }
 
 uint64
-sys_irq_grant(void)
-{
-  int pid, irq;
-  argint(0, &pid);
-  argint(1, &irq);
-  if(myproc() != initproc)
-    return (uint64)-1;
-  return (uint64)irq_grant_pid(pid, irq);
-}
-
-uint64
 sys_proc_hook_register(void)
 {
   int cap;

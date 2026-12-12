@@ -33,14 +33,12 @@ test_devinfo_and_security(void)
   if(devinfo(DEV_ID_UART0, (struct dev_info *)0) != -1)
     fail("devinfo(NULL) should fail");
 
-  // Unprivileged processes must not grant/hijack/manipulate UART0_IRQ
-  // or trigger kernel procdump().
-  if(irq_grant(getpid(), info.irq) != -1)
-    fail("unprivileged irq_grant should fail");
-
+  // Even CAP_ALL on a private endpoint grants no hardware authority.
   int ep = ipc_ep_create();
   if(ep < 0)
     fail("ipc_ep_create failed");
+  if(irq_unbind(info.irq, ep) != EIPC_PERM)
+    fail("unprivileged route removal should return EIPC_PERM");
   int rcap = ipc_cap_mint(ep, CAP_R, 0);
   if(rcap < 0)
     fail("ipc_cap_mint CAP_R failed");

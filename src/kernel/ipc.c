@@ -396,6 +396,15 @@ ipc_ep_detach_source(struct ipc_endpoint *ep)
   release(&ep->lock);
 }
 
+// Clear pending bits for a stopped source without draining other notifications.
+void
+ipc_ep_clear_notify_bits(struct ipc_endpoint *ep, uint64 bits)
+{
+  acquire(&ep->lock);
+  ep->notify_pending &= ~bits;
+  release(&ep->lock);
+}
+
 void
 ipc_ep_notify(struct ipc_endpoint *ep, uint64 bits)
 {

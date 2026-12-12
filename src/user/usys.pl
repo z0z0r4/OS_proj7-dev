@@ -57,7 +57,6 @@ entry("dvmunmap");
 entry("devinfo");
 entry("procdump");
 entry("fork_svc");
-entry("irq_grant");
 entry("proc_hook_register");
 entry("proc_hook_unregister");
 entry("pmem_alloc");

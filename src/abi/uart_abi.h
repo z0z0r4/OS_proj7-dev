@@ -1,6 +1,8 @@
 #ifndef _ABI_UART_ABI_H_
 #define _ABI_UART_ABI_H_
 
+#define UART_IRQ_NOTIFY_BIT (1ULL << 1)
+
 // Raw 16550A byte-stream IPC protocol (consoled -> uartd)
 #define UART_OP_PING       1
 #define UART_OP_WRITE      2   // grant[0] (R): raw TX bytes

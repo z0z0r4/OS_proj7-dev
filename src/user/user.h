@@ -75,7 +75,6 @@ int pmem_free(uint64 va, uint64 npages);
 int devinfo(int dev_id, struct dev_info *out);
 int procdump(void);
 int fork_svc(void);
-int irq_grant(int pid, int irq);
 int proc_hook_register(int cap);
 int proc_hook_unregister(void);
 int exec_bind(int cap);

@@ -7,7 +7,7 @@
 //     devinfo(dev_id, &info), with zero compile-time architecture conditionals.
 //   - Maps MMIO / PCI BAR windows via dvmmap() and allocates pinned DMA pages
 //     via pmem_alloc() (respecting page-wise non-contiguity via scatter-gather).
-//   - Receives interrupts via irq_bind()/irq_enable()/irq_ack() and performs a
+//   - Receives interrupts via irq_enable()/irq_ack() and performs a
 //     user-space post-irq_ack() used-ring recheck.
 //   - Serves concurrent BLK_OP_READ / BLK_OP_WRITE IPC requests using deferred
 //     rcvid replies and zero-bounce-copy ipc_grant_read()/ipc_grant_write().
@@ -24,7 +24,6 @@
 
 #define PGSIZE               4096UL
 #define MAP_FAILED           ((uint64)-1)
-#define BLK_IRQ_NOTIFY_BIT   (1ULL << 1)
 
 // VirtQueue parameters (64 descriptors fit easily in one 4 KiB page;
 // MAX_INFLIGHT=8 + MAX_WAITERS=80 > NPROC ensures waiter queue never overflows).
@@ -829,7 +828,10 @@ init_blk_hw(void)
     return -1;
 
   bus_type = info.bus_type;
+  // Stop any outstanding delivery before resetting the device and queues.
   blk_irq = info.irq;
+  if(irq_disable(blk_irq, recv_cap) != EIPC_OK)
+    return -1;
 
   if(bus_type == DEV_BUS_PCI){
     if(init_pci_transport(&info) < 0)
@@ -903,8 +905,6 @@ init_blk_hw(void)
   }
   used_idx = 0;
 
-  if(irq_bind(blk_irq, recv_cap, BLK_IRQ_NOTIFY_BIT) != EIPC_OK)
-    return -1;
   if(irq_enable(blk_irq, recv_cap) != EIPC_OK)
     return -1;
 
@@ -1011,6 +1011,7 @@ main(int argc, char *argv[])
   recv_cap = atoi(argv[1]);
   dev_id = atoi(argv[2]);
 
+  int init_rc = init_blk_hw();
   ipc_loop_init(&srv_loop, recv_cap);
   struct ipc_request_msg req;
   while(ipc_loop_next(&srv_loop, &req) == EIPC_OK){
@@ -1023,15 +1024,9 @@ main(int argc, char *argv[])
     if(req.tag == BLK_OP_PING){
       struct ipc_reply_msg rep;
       memset(&rep, 0, sizeof(rep));
-      // Only init (PID 1) triggers hardware init + irq_bind(), strictly after
-      // irq_grant() has completed, preventing SMP startup/restart races.
-      if(!hw_ready && req.sender_pid != 1){
-        rep.status = EIPC_BUSY;
-      } else {
-        rep.status = init_blk_hw();
-      }
+      rep.status = init_rc;
       ipc_loop_reply(&srv_loop, req.rcvid, &rep);
-      if(!hw_ready && req.sender_pid == 1 && rep.status < 0){
+      if(!hw_ready){
         ipc_loop_flush(&srv_loop);
         exit(1);
       }
@@ -1062,5 +1057,7 @@ main(int argc, char *argv[])
     }
   }
 
+  if(hw_ready && irq_disable(blk_irq, recv_cap) != EIPC_OK)
+    exit(1);
   exit(0);
 }
