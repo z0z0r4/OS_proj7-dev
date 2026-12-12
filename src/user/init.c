@@ -273,7 +273,7 @@ launch_uartd(void)
 
   struct svc_cap_spec caps[2] = {
     { svc_eps[SVC_UART],    CAP_R, 0 },
-    { svc_eps[SVC_CONSOLE], CAP_W, 0 },
+    { svc_eps[SVC_CONSOLE], CAP_N, 0 },
   };
   int pid = spawn_service("/boot/uartd", "uartd", caps, 2, 0, 0);
   if(pid < 0 || irq_grant(pid, uart_irq) < 0 ||
@@ -296,7 +296,7 @@ launch_consoled(void)
   struct svc_cap_spec caps[3] = {
     { svc_eps[SVC_CONSOLE], CAP_R, 0 },
     { svc_eps[SVC_UART],    CAP_W, 0 },
-    { svc_eps[SVC_VFS],     CAP_W, 0 },
+    { svc_eps[SVC_VFS],     CAP_N, 0 },
   };
   int pid = spawn_service("/boot/consoled", "consoled", caps, 3, 0, 0);
   if(pid < 0 || wait_service_ping(svc_eps[SVC_CONSOLE], CONSOLE_OP_PING) < 0){

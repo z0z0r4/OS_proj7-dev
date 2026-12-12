@@ -426,6 +426,8 @@ test_privilege_isolation(void)
   req.data[1] = getpid();
   if(ipc_call(CAP_VFSD, &req, &resp) != EIPC_OK || resp.status != -1)
     fail("spoofed PROC_HOOK_FORK was not rejected");
+  if(ipc_notify(CAP_VFSD, VFS_NOTIFY_CONSOLE_RX) != EIPC_PERM)
+    fail("ordinary process allowed ipc_notify() on CAP_W-only CAP_VFSD");
 
   printf("OK\n");
 }
