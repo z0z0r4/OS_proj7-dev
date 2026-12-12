@@ -36,8 +36,11 @@ static const char *svc_names[SVC_COUNT] = {
 };
 
 // Crash-loop protection: if a service restarts more than SVC_MAX_RAPID_RESTARTS
-// times within SVC_RAPID_WINDOW_TICKS, stop restarting and close its master
-// endpoint so ep->recv_refs drops to 0 and clients fail fast with EIPC_DEAD.
+// times within SVC_RAPID_WINDOW_TICKS, stop restarting and close init's
+// supervisor capability (CAP_W | CAP_GRANT_R | CAP_GRANT_W) on its endpoint.
+// Because init never holds CAP_R on service endpoints, ep->recv_refs already
+// drops to 0 immediately whenever a service exits, failing callers fast with
+// EIPC_DEAD instead of hanging in sendq.
 #define SVC_RAPID_WINDOW_TICKS 50
 #define SVC_MAX_RAPID_RESTARTS 5
 
@@ -383,9 +386,12 @@ launch_service_by_id(enum svc_id id)
 // - vfsd is the stateful core FD/namespace server: restarting it restores
 //   init's own console stdio and future shells, while pre-existing FDs held
 //   by already-running user processes are invalidated by design.
+// - Because init retains only CAP_W | CAP_GRANT_R | CAP_GRANT_W (never CAP_R)
+//   on svc_eps[], ep->recv_refs drops to 0 immediately when a service exits,
+//   waking queued senders and wait_service_ping() with EIPC_DEAD instead of
+//   blocking in sendq.
 // - If a service crash-loops or fails to respawn, init closes its retained
-//   master endpoint so ep->recv_refs reaches 0 and clients fail fast with
-//   EIPC_DEAD instead of blocking indefinitely in sendq.
+//   supervisor capability so no further restarts occur.
 static void
 handle_service_exit(int wpid)
 {
@@ -442,10 +448,18 @@ bootstrap_core_services(void)
   blk_irq = blk_info.irq;
 
   for(int i = 0; i < SVC_COUNT; i++){
-    svc_eps[i] = ipc_ep_create();
+    int raw = ipc_ep_create();
+    svc_eps[i] = -1;
     svc_pids[i] = -1;
     svc_last_restart[i] = 0;
     svc_crash_streak[i] = 0;
+    if(raw < 0)
+      return -1;
+    // Drop CAP_R before retaining the supervisor handle so ep->recv_refs tracks
+    // live service receivers only; keep CAP_W so resident daemons keep send_refs > 0
+    // across boot / upstream restarts and init can ping them directly.
+    svc_eps[i] = ipc_cap_mint(raw, CAP_W | CAP_GRANT_R | CAP_GRANT_W, 0);
+    ipc_close(raw);
     if(svc_eps[i] < 0)
       return -1;
   }

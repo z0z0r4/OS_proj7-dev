@@ -22,8 +22,9 @@
 // Capability access rights
 #define CAP_R           (1U << 0)   // Can receive messages / notifications
 #define CAP_W           (1U << 1)   // Can send / call / notify
-#define CAP_GRANT       (1U << 2)   // Can mint derived capabilities
-#define CAP_ALL         (CAP_R | CAP_W | CAP_GRANT)
+#define CAP_GRANT_R     (1U << 2)   // Can mint CAP_R / CAP_GRANT_R (no recv_refs)
+#define CAP_GRANT_W     (1U << 3)   // Can mint CAP_W / CAP_GRANT_W (no send_refs)
+#define CAP_ALL         (CAP_R | CAP_W | CAP_GRANT_R | CAP_GRANT_W)
 
 // Call-scoped memory grant access flags
 #define IPC_GRANT_NONE  0U
@@ -69,7 +70,7 @@ struct ipc_endpoint;
 // Per-process capability table entry
 struct ipc_cap {
   int used;
-  uint32 rights;                    // Bitmask of CAP_R | CAP_W | CAP_GRANT
+  uint32 rights;                    // Bitmask of CAP_R | CAP_W | CAP_GRANT_R | CAP_GRANT_W
   uint64 badge;                     // Unforgeable token stamped on outgoing msgs
   struct ipc_endpoint *ep;
 };

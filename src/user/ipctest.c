@@ -17,7 +17,7 @@
 static void
 test_cap_permissions_and_badge(void)
 {
-  printf("[1/10] testing capability rights & unforgeable badges... ");
+  printf("[1/11] testing capability rights & unforgeable badges... ");
 
   int master = ipc_ep_create();
   if(master < 0){
@@ -35,13 +35,14 @@ test_cap_permissions_and_badge(void)
   struct ipc_request_msg m;
   memset(&m, 0, sizeof(m));
 
-  // send_only lacks CAP_R and CAP_GRANT
+  // send_only lacks CAP_R and CAP_GRANT_R / CAP_GRANT_W
   ASSERT_EQ(ipc_recv(send_only, &m), EIPC_PERM, "recv on CAP_W-only cap");
-  ASSERT_EQ(ipc_cap_mint(send_only, CAP_W, 1), EIPC_PERM, "mint without CAP_GRANT");
+  ASSERT_EQ(ipc_cap_mint(send_only, CAP_W, 1), EIPC_PERM, "mint without CAP_GRANT_W");
 
-  // Mint recv+grant capability, verify it cannot escalate to CAP_W
-  int rg_cap = ipc_cap_mint(master, CAP_R | CAP_GRANT, 0);
+  // Mint recv+grant_r capability, verify it cannot escalate to CAP_W or CAP_GRANT_W
+  int rg_cap = ipc_cap_mint(master, CAP_R | CAP_GRANT_R, 0);
   ASSERT_EQ(ipc_cap_mint(rg_cap, CAP_W, 0), EIPC_PERM, "privilege escalation blocked");
+  ASSERT_EQ(ipc_cap_mint(rg_cap, CAP_GRANT_W, 0), EIPC_PERM, "grant_w escalation blocked");
   ASSERT_EQ(ipc_close(rg_cap), EIPC_OK, "close rg_cap");
 
   int pid = fork();
@@ -79,7 +80,7 @@ test_cap_permissions_and_badge(void)
 static void
 test_sync_send_recv_eof(void)
 {
-  printf("[2/10] testing sync send/recv & no-sender EOF... ");
+  printf("[2/11] testing sync send/recv & no-sender EOF... ");
 
   int master = ipc_ep_create();
   int recv_only = ipc_cap_mint(master, CAP_R, 0);
@@ -133,7 +134,7 @@ test_sync_send_recv_eof(void)
 static void
 test_concurrent_rpc(void)
 {
-  printf("[3/10] testing 4-client concurrent RPC (ipc_call + ipc_reply_recv)... ");
+  printf("[3/11] testing 4-client concurrent RPC (ipc_call + ipc_reply_recv)... ");
 
   const int NCLIENTS = 4;
   const int NITER = 150;
@@ -229,7 +230,7 @@ test_concurrent_rpc(void)
 static void
 test_chained_three_tier_rpc(void)
 {
-  printf("[4/10] testing 3-tier chained RPC (App -> FS -> Disk)... ");
+  printf("[4/11] testing 3-tier chained RPC (App -> FS -> Disk)... ");
 
   int fs_ep = ipc_ep_create();
   int disk_ep = ipc_ep_create();
@@ -316,7 +317,7 @@ test_chained_three_tier_rpc(void)
 static void
 test_kill_and_crash_recovery(void)
 {
-  printf("[5/10] testing kill() queue unlink & server crash recovery... ");
+  printf("[5/11] testing kill() queue unlink & server crash recovery... ");
 
   // Part A: Kill a client blocked in BLOCKED_SEND, verify endpoint stays healthy
   int ep = ipc_ep_create();
@@ -386,7 +387,7 @@ test_kill_and_crash_recovery(void)
 static void
 test_async_notifications(void)
 {
-  printf("[6/10] testing async notifications (coalescing & wakeup)... ");
+  printf("[6/11] testing async notifications (coalescing & wakeup)... ");
 
   int ep = ipc_ep_create();
   int notify_cap = ipc_cap_mint(ep, CAP_W, 0);
@@ -429,7 +430,7 @@ test_async_notifications(void)
 static void
 test_deferred_multi_reply_and_aba(void)
 {
-  printf("[7/10] testing multi-caller rcvid (out-of-order, ABA & 18-caller fan-in)... ");
+  printf("[7/11] testing multi-caller rcvid (out-of-order, ABA & 18-caller fan-in)... ");
 
   // Part A: Receive 3 concurrent ipc_calls WITHOUT replying, then reply in reverse order
   int ep = ipc_ep_create();
@@ -588,7 +589,7 @@ test_deferred_multi_reply_and_aba(void)
 static void
 test_irq_routing_and_bench(void)
 {
-  printf("[8/10] testing IRQ bind/enable/ack/disable/unbind & RPC benchmark... ");
+  printf("[8/11] testing IRQ bind/enable/ack/disable/unbind & RPC benchmark... ");
 
   int ep = ipc_ep_create();
   const uint64 TIMER_BIT = (1ULL << 16);
@@ -740,7 +741,7 @@ test_irq_routing_and_bench(void)
 static void
 test_call_grant_multi_slot_and_fs_pipeline(void)
 {
-  printf("[9/10] testing ipc_call_grant multi-slot grants & nested FS read pipeline... ");
+  printf("[9/11] testing ipc_call_grant multi-slot grants & nested FS read pipeline... ");
 
   const uint LEN = 8192 + 373; // Spans 3 pages at unaligned offsets
   int ep = ipc_ep_create();
@@ -940,7 +941,7 @@ static char cow_shared_page[4096] __attribute__((aligned(4096)));
 static void
 test_ipc_grant_safety_cow_lazy_and_kill(void)
 {
-  printf("[10/10] testing ipc_grant guards, lazy sbrk, COW split & kill race... ");
+  printf("[10/11] testing ipc_grant guards, lazy sbrk, COW split & kill race... ");
 
   int ep = ipc_ep_create();
   int cli_cap = ipc_cap_mint(ep, CAP_W, 1);
@@ -1096,6 +1097,128 @@ test_ipc_grant_safety_cow_lazy_and_kill(void)
   printf("OK\n");
 }
 
+static void
+test_cap_grant_rw_supervisor_isolation(void)
+{
+  printf("[11/11] testing CAP_GRANT_R/W zero-R/W refs, early crash EIPC_DEAD & notify reset... ");
+
+  int raw = ipc_ep_create();
+  if(raw < 0){
+    printf("FAIL: ipc_ep_create failed %d\n", raw);
+    exit(1);
+  }
+
+  // Directional attenuation: CAP_GRANT_W can mint W-side only; CAP_GRANT_R can mint R-side only.
+  int gw_cap = ipc_cap_mint(raw, CAP_GRANT_W, 0);
+  ASSERT_EQ(gw_cap >= 0, 1, "mint pure CAP_GRANT_W");
+  ASSERT_EQ(ipc_cap_mint(gw_cap, CAP_R, 0), EIPC_PERM, "GRANT_W cannot mint CAP_R");
+  ASSERT_EQ(ipc_cap_mint(gw_cap, CAP_GRANT_R, 0), EIPC_PERM, "GRANT_W cannot mint CAP_GRANT_R");
+  int gw_sub = ipc_cap_mint(gw_cap, CAP_W, 0x55AAULL);
+  ASSERT_EQ(gw_sub >= 0, 1, "GRANT_W can mint CAP_W");
+  ASSERT_EQ(ipc_close(gw_sub), EIPC_OK, "close gw_sub");
+  ASSERT_EQ(ipc_close(gw_cap), EIPC_OK, "close gw_cap");
+
+  int gr_cap = ipc_cap_mint(raw, CAP_GRANT_R, 0);
+  ASSERT_EQ(gr_cap >= 0, 1, "mint pure CAP_GRANT_R");
+  ASSERT_EQ(ipc_cap_mint(gr_cap, CAP_W, 0), EIPC_PERM, "GRANT_R cannot mint CAP_W");
+  ASSERT_EQ(ipc_cap_mint(gr_cap, CAP_GRANT_W, 0), EIPC_PERM, "GRANT_R cannot mint CAP_GRANT_W");
+  int gr_sub = ipc_cap_mint(gr_cap, CAP_R, 0);
+  ASSERT_EQ(gr_sub >= 0, 1, "GRANT_R can mint CAP_R");
+  ASSERT_EQ(ipc_close(gr_sub), EIPC_OK, "close gr_sub");
+  ASSERT_EQ(ipc_close(gr_cap), EIPC_OK, "close gr_cap");
+
+  // Pure CAP_GRANT_R | CAP_GRANT_W holds neither CAP_R nor CAP_W and has 0 recv_refs / 0 send_refs.
+  int factory = ipc_cap_mint(raw, CAP_GRANT_R | CAP_GRANT_W, 0);
+  ASSERT_EQ(factory >= 0, 1, "mint pure CAP_GRANT_R|CAP_GRANT_W");
+  ASSERT_EQ(ipc_close(raw), EIPC_OK, "close initial CAP_ALL");
+
+  struct ipc_request_msg req, msg;
+  struct ipc_reply_msg resp;
+  memset(&req, 0, sizeof(req));
+  memset(&msg, 0, sizeof(msg));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = 0x101;
+
+  ASSERT_EQ(ipc_recv(factory, &msg), EIPC_PERM, "pure GRANT_R|GRANT_W cannot recv");
+  ASSERT_EQ(ipc_send(factory, &req), EIPC_PERM, "pure GRANT_R|GRANT_W cannot send");
+  ASSERT_EQ(ipc_call(factory, &req, &resp), EIPC_PERM, "pure GRANT_R|GRANT_W cannot call");
+  ASSERT_EQ(ipc_notify(factory, 1), EIPC_PERM, "pure GRANT_R|GRANT_W cannot notify");
+
+  // Minting CAP_W from factory fails fast with EIPC_DEAD while no CAP_R exists.
+  int cli = ipc_cap_mint(factory, CAP_W, 0x1234ULL);
+  ASSERT_EQ(cli >= 0, 1, "factory mints CAP_W");
+  ASSERT_EQ(ipc_send(cli, &req), EIPC_DEAD, "send EIPC_DEAD with only GRANT_R|GRANT_W");
+  ASSERT_EQ(ipc_call(cli, &req, &resp), EIPC_DEAD, "call EIPC_DEAD with only GRANT_R|GRANT_W");
+  ASSERT_EQ(ipc_notify(cli, 0x1ULL), EIPC_DEAD, "notify EIPC_DEAD with only GRANT_R|GRANT_W");
+  ASSERT_EQ(ipc_close(cli), EIPC_OK, "close cli");
+
+  // Minting CAP_R from factory sees EIPC_DEAD immediately while no CAP_W exists.
+  int srv_eof = ipc_cap_mint(factory, CAP_R, 0);
+  ASSERT_EQ(srv_eof >= 0, 1, "factory mints CAP_R");
+  ASSERT_EQ(ipc_recv(srv_eof, &msg), EIPC_DEAD, "recv EIPC_DEAD with only GRANT_R|GRANT_W");
+  ASSERT_EQ(ipc_close(srv_eof), EIPC_OK, "close srv_eof");
+
+  // Supervisor pattern (CAP_W | CAP_GRANT_R | CAP_GRANT_W): recv_refs == 0 when no live server exists.
+  int sup = ipc_cap_mint(factory, CAP_W | CAP_GRANT_R | CAP_GRANT_W, 0);
+  ASSERT_EQ(sup >= 0, 1, "factory mints CAP_W|CAP_GRANT_R|CAP_GRANT_W");
+  ASSERT_EQ(ipc_close(factory), EIPC_OK, "close factory");
+  ASSERT_EQ(ipc_recv(sup, &msg), EIPC_PERM, "supervisor cap cannot recv");
+  ASSERT_EQ(ipc_call(sup, &req, &resp), EIPC_DEAD, "supervisor call EIPC_DEAD with no server");
+
+  // Early-crash test: child holds CAP_R, pauses briefly, and exits without calling ipc_recv().
+  // Parent blocked in sendq must wake immediately with EIPC_DEAD instead of deadlocking.
+  int srv1 = ipc_cap_mint(sup, CAP_R, 0);
+  ASSERT_EQ(srv1 >= 0, 1, "supervisor mints srv1 CAP_R");
+  int pid1 = fork();
+  if(pid1 == 0){
+    ipc_close(sup);
+    pause(2);
+    exit(0);
+  }
+  ASSERT_EQ(ipc_close(srv1), EIPC_OK, "parent closes srv1");
+  ASSERT_EQ(ipc_call(sup, &req, &resp), EIPC_DEAD, "sendq waiter wakes EIPC_DEAD on early server death");
+  int st = 0;
+  wait(&st);
+  ASSERT_EQ(st, 0, "early-death child exit");
+
+  // Stale notify_pending must be cleared when last CAP_R closes so restarted server
+  // does not inherit stale notifications from the previous incarnation.
+  int srv_stale = ipc_cap_mint(sup, CAP_R, 0);
+  ASSERT_EQ(srv_stale >= 0, 1, "mint srv_stale");
+  ASSERT_EQ(ipc_notify(sup, 0xBEEFULL), EIPC_OK, "queue notification on live receiver");
+  ASSERT_EQ(ipc_close(srv_stale), EIPC_OK, "close last CAP_R clears notify_pending");
+
+  // Respawn fresh server on the same endpoint via supervisor CAP_W | CAP_GRANT_R | CAP_GRANT_W.
+  int srv2 = ipc_cap_mint(sup, CAP_R, 0);
+  ASSERT_EQ(srv2 >= 0, 1, "supervisor mints srv2 CAP_R");
+  int pid2 = fork();
+  if(pid2 == 0){
+    ipc_close(sup);
+    struct ipc_request_msg m;
+    struct ipc_reply_msg r;
+    memset(&m, 0, sizeof(m));
+    memset(&r, 0, sizeof(r));
+    ASSERT_EQ(ipc_recv(srv2, &m), EIPC_OK, "restarted srv2 recv");
+    ASSERT_EQ(m.tag, 0x777ULL, "no stale notify leaked across restart");
+    r.status = 42;
+    ASSERT_EQ(ipc_reply(m.rcvid, &r), EIPC_OK, "restarted srv2 reply");
+    ipc_close(srv2);
+    exit(0);
+  }
+  ASSERT_EQ(ipc_close(srv2), EIPC_OK, "parent closes srv2");
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = 0x777ULL;
+  ASSERT_EQ(ipc_call(sup, &req, &resp), EIPC_OK, "supervisor call to restarted server");
+  ASSERT_EQ(resp.status, 42, "restarted server reply status");
+  wait(&st);
+  ASSERT_EQ(st, 0, "srv2 exit");
+
+  ASSERT_EQ(ipc_call(sup, &req, &resp), EIPC_DEAD, "EIPC_DEAD again after srv2 exits");
+  ASSERT_EQ(ipc_close(sup), EIPC_OK, "close sup");
+  printf("OK\n");
+}
+
 int
 main(void)
 {
@@ -1110,6 +1233,7 @@ main(void)
   test_irq_routing_and_bench();
   test_call_grant_multi_slot_and_fs_pipeline();
   test_ipc_grant_safety_cow_lazy_and_kill();
+  test_cap_grant_rw_supervisor_isolation();
   printf("=== ALL IPC TESTS PASSED! ===\n");
   exit(0);
 }

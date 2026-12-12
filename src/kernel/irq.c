@@ -214,8 +214,8 @@ irq_teardown_locked(int irq)
 }
 
 // Called from kexit() with no locks held. Revokes p's delegated IRQ authority
-// and tears down any active route for those IRQs so a restarted service can
-// cleanly re-bind even when init retains a supervisor CAP_R on the endpoint.
+// and tears down any remaining active route for those IRQs as a safety net so
+// a restarted service can cleanly re-bind.
 void
 irq_proc_exit(struct proc *p)
 {
