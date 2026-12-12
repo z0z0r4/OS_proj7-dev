@@ -160,34 +160,107 @@ place_cap_at_slot(int grant_cap, uint32 rights, uint64 badge, int target_slot)
   return landed;
 }
 
-// Spawn a PFLAG_SERVICE process running path with integer argv[1..nargs],
-// retaining only capability slots in keep[0..nkeep-1] in the child.
+// Spawn a PFLAG_SERVICE process running path, delivering capabilities via
+// ipc_grant_cap() over a private 1-shot bootstrap endpoint so init NEVER holds
+// CAP_R on any service endpoint across fork_svc() -> do_fork() -> proc_notify_fork().
 #define SVC_MAX_KEEP   8
 #define SVC_MAX_ARGS   8
 #define SVC_INT_BUFSZ 12
 
+struct svc_cap_spec {
+  int    src_cap;
+  uint32 rights;
+  uint64 badge;
+};
+
 static int
 spawn_service(const char *path, const char *name,
-              const int *keep, int nkeep,
-              const int *args, int nargs)
+              const struct svc_cap_spec *caps, int ncaps,
+              const int *extra_args, int nextra)
 {
-  if(nargs < 0 || nargs > SVC_MAX_ARGS || nkeep < 0 || nkeep > SVC_MAX_KEEP)
+  if(ncaps < 0 || ncaps > SVC_MAX_KEEP ||
+     nextra < 0 || ncaps + nextra > SVC_MAX_ARGS)
     return -1;
+
+  int boot_raw = ipc_ep_create();
+  if(boot_raw < 0)
+    return -1;
+  int boot_srv = ipc_cap_mint(boot_raw, CAP_R, 0);
+  int boot_cli = ipc_cap_mint(boot_raw, CAP_W, 0);
+  ipc_close(boot_raw);
+  if(boot_srv < 0 || boot_cli < 0){
+    if(boot_srv >= 0) ipc_close(boot_srv);
+    if(boot_cli >= 0) ipc_close(boot_cli);
+    return -1;
+  }
+
   int pid = fork_svc();
-  if(pid < 0)
+  if(pid < 0){
+    ipc_close(boot_srv);
+    ipc_close(boot_cli);
     return -1;
+  }
   if(pid == 0){
-    close_all_except_list(keep, nkeep);
+    int keep_boot[1] = { boot_cli };
+    close_all_except_list(keep_boot, 1);
+
+    struct ipc_request_msg req;
+    struct ipc_reply_msg resp;
+    memset(&req, 0, sizeof(req));
+    memset(&resp, 0, sizeof(resp));
+    req.tag = 1;
+    if(ipc_call(boot_cli, &req, &resp) != EIPC_OK || resp.status != 0)
+      exit(1);
+    ipc_close(boot_cli);
+
     char bufs[SVC_MAX_ARGS][SVC_INT_BUFSZ];
     char *sargv[SVC_MAX_ARGS + 2];
     sargv[0] = (char *)name;
-    for(int i = 0; i < nargs; i++){
-      fmt_int(args[i], bufs[i]);
+    for(int i = 0; i < ncaps; i++){
+      int slot = (int)((resp.data[0] >> (i * 8)) & 0xffU);
+      fmt_int(slot, bufs[i]);
       sargv[i + 1] = bufs[i];
     }
-    sargv[nargs + 1] = 0;
+    for(int i = 0; i < nextra; i++){
+      fmt_int(extra_args[i], bufs[ncaps + i]);
+      sargv[ncaps + i + 1] = bufs[ncaps + i];
+    }
+    sargv[ncaps + nextra + 1] = 0;
     exec(path, sargv);
     exit(1);
+  }
+
+  ipc_close(boot_cli);
+
+  struct ipc_request_msg req;
+  struct ipc_reply_msg resp;
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  if(ipc_recv(boot_srv, &req) != EIPC_OK || req.rcvid == 0 || req.sender_pid != pid){
+    ipc_close(boot_srv);
+    kill(pid);
+    return -1;
+  }
+
+  uint64 packed_slots = 0;
+  int ok = 1;
+  for(int i = 0; i < ncaps; i++){
+    int slot = ipc_grant_cap(req.rcvid, caps[i].src_cap,
+                             (int)caps[i].rights, caps[i].badge);
+    if(slot < 0){
+      ok = 0;
+      break;
+    }
+    packed_slots |= ((uint64)(slot & 0xff) << (i * 8));
+  }
+
+  resp.status = ok ? 0 : -1;
+  resp.data[0] = packed_slots;
+  ipc_reply(req.rcvid, &resp);
+  ipc_close(boot_srv);
+  if(!ok){
+    kill(pid);
+    return -1;
   }
   return pid;
 }
@@ -198,18 +271,11 @@ launch_uartd(void)
   if(svc_eps[SVC_UART] < 0 || svc_eps[SVC_CONSOLE] < 0)
     return -1;
 
-  int uart_srv = ipc_cap_mint(svc_eps[SVC_UART], CAP_R, 0);
-  int console_notify = ipc_cap_mint(svc_eps[SVC_CONSOLE], CAP_W, 0);
-  if(uart_srv < 0 || console_notify < 0){
-    if(uart_srv >= 0) ipc_close(uart_srv);
-    if(console_notify >= 0) ipc_close(console_notify);
-    return -1;
-  }
-
-  int args[2] = { uart_srv, console_notify };
-  int pid = spawn_service("/boot/uartd", "uartd", args, 2, args, 2);
-  ipc_close(uart_srv);
-  ipc_close(console_notify);
+  struct svc_cap_spec caps[2] = {
+    { svc_eps[SVC_UART],    CAP_R, 0 },
+    { svc_eps[SVC_CONSOLE], CAP_W, 0 },
+  };
+  int pid = spawn_service("/boot/uartd", "uartd", caps, 2, 0, 0);
   if(pid < 0 || irq_grant(pid, uart_irq) < 0 ||
      wait_service_ping(svc_eps[SVC_UART], UART_OP_PING) < 0){
     if(pid > 0)
@@ -227,21 +293,12 @@ launch_consoled(void)
   if(svc_eps[SVC_CONSOLE] < 0 || svc_eps[SVC_UART] < 0 || svc_eps[SVC_VFS] < 0)
     return -1;
 
-  int console_srv = ipc_cap_mint(svc_eps[SVC_CONSOLE], CAP_R, 0);
-  int uart_cli = ipc_cap_mint(svc_eps[SVC_UART], CAP_W, 0);
-  int vfs_notify = ipc_cap_mint(svc_eps[SVC_VFS], CAP_W, 0);
-  if(console_srv < 0 || uart_cli < 0 || vfs_notify < 0){
-    if(console_srv >= 0) ipc_close(console_srv);
-    if(uart_cli >= 0) ipc_close(uart_cli);
-    if(vfs_notify >= 0) ipc_close(vfs_notify);
-    return -1;
-  }
-
-  int args[3] = { console_srv, uart_cli, vfs_notify };
-  int pid = spawn_service("/boot/consoled", "consoled", args, 3, args, 3);
-  ipc_close(console_srv);
-  ipc_close(uart_cli);
-  ipc_close(vfs_notify);
+  struct svc_cap_spec caps[3] = {
+    { svc_eps[SVC_CONSOLE], CAP_R, 0 },
+    { svc_eps[SVC_UART],    CAP_W, 0 },
+    { svc_eps[SVC_VFS],     CAP_W, 0 },
+  };
+  int pid = spawn_service("/boot/consoled", "consoled", caps, 3, 0, 0);
   if(pid < 0 || wait_service_ping(svc_eps[SVC_CONSOLE], CONSOLE_OP_PING) < 0){
     if(pid > 0)
       kill(pid);
@@ -258,15 +315,12 @@ launch_virtio_diskd(void)
   if(svc_eps[SVC_BLK] < 0)
     return -1;
 
-  int blk_srv = ipc_cap_mint(svc_eps[SVC_BLK], CAP_R, 0);
-  if(blk_srv < 0)
-    return -1;
-
-  int keep[1] = { blk_srv };
-  int args[2] = { blk_srv, DEV_ID_BLK0 };
+  struct svc_cap_spec caps[1] = {
+    { svc_eps[SVC_BLK], CAP_R, 0 },
+  };
+  int extra[1] = { DEV_ID_BLK0 };
   int pid = spawn_service("/boot/virtio_diskd", "virtio_diskd",
-                          keep, 1, args, 2);
-  ipc_close(blk_srv);
+                          caps, 1, extra, 1);
   if(pid < 0 || irq_grant(pid, blk_irq) < 0 ||
      wait_service_ping(svc_eps[SVC_BLK], BLK_OP_PING) < 0){
     if(pid > 0)
@@ -286,23 +340,13 @@ launch_fsd(enum svc_id id, const char *path, const char *name,
      (with_console && svc_eps[SVC_CONSOLE] < 0))
     return -1;
 
-  int fs_srv = ipc_cap_mint(svc_eps[id], CAP_R, 0);
-  int blk_cli = ipc_cap_mint(svc_eps[SVC_BLK], CAP_W, vol_badge);
-  int console_cli = with_console ? ipc_cap_mint(svc_eps[SVC_CONSOLE], CAP_W, 0) : -1;
-  if(fs_srv < 0 || blk_cli < 0 || (with_console && console_cli < 0)){
-    if(fs_srv >= 0) ipc_close(fs_srv);
-    if(blk_cli >= 0) ipc_close(blk_cli);
-    if(console_cli >= 0) ipc_close(console_cli);
-    return -1;
-  }
-
-  int args[3] = { fs_srv, blk_cli, console_cli };
-  int nargs = with_console ? 3 : 2;
-  int pid = spawn_service(path, name, args, nargs, args, nargs);
-  ipc_close(fs_srv);
-  ipc_close(blk_cli);
-  if(console_cli >= 0)
-    ipc_close(console_cli);
+  struct svc_cap_spec caps[3] = {
+    { svc_eps[id],          CAP_R, 0 },
+    { svc_eps[SVC_BLK],     CAP_W, vol_badge },
+    { svc_eps[SVC_CONSOLE], CAP_W, 0 },
+  };
+  int ncaps = with_console ? 3 : 2;
+  int pid = spawn_service(path, name, caps, ncaps, 0, 0);
   if(pid < 0 || wait_service_ping(svc_eps[id], FS_OP_PING) < 0){
     if(pid > 0)
       kill(pid);
@@ -321,31 +365,15 @@ launch_vfsd(void)
      svc_eps[SVC_FAT32] < 0)
     return -1;
 
-  int vfs_srv = ipc_cap_mint(svc_eps[SVC_VFS], CAP_R, 0);
-  int vfs_hook = ipc_cap_mint(svc_eps[SVC_VFS], CAP_W, 0);
-  int console_cli = ipc_cap_mint(svc_eps[SVC_CONSOLE], CAP_W, 0);
-  int xv6_cli = ipc_cap_mint(svc_eps[SVC_XV6FS], CAP_W, 0);
-  int ext2_cli = ipc_cap_mint(svc_eps[SVC_EXT2], CAP_W, 0);
-  int fat32_cli = ipc_cap_mint(svc_eps[SVC_FAT32], CAP_W, 0);
-  if(vfs_srv < 0 || vfs_hook < 0 || console_cli < 0 ||
-     xv6_cli < 0 || ext2_cli < 0 || fat32_cli < 0){
-    if(vfs_srv >= 0) ipc_close(vfs_srv);
-    if(vfs_hook >= 0) ipc_close(vfs_hook);
-    if(console_cli >= 0) ipc_close(console_cli);
-    if(xv6_cli >= 0) ipc_close(xv6_cli);
-    if(ext2_cli >= 0) ipc_close(ext2_cli);
-    if(fat32_cli >= 0) ipc_close(fat32_cli);
-    return -1;
-  }
-
-  int args[6] = { vfs_srv, vfs_hook, console_cli, xv6_cli, ext2_cli, fat32_cli };
-  int pid = spawn_service("/boot/vfsd", "vfsd", args, 6, args, 6);
-  ipc_close(vfs_srv);
-  ipc_close(vfs_hook);
-  ipc_close(console_cli);
-  ipc_close(xv6_cli);
-  ipc_close(ext2_cli);
-  ipc_close(fat32_cli);
+  struct svc_cap_spec caps[6] = {
+    { svc_eps[SVC_VFS],     CAP_R, 0 },
+    { svc_eps[SVC_VFS],     CAP_W, 0 },
+    { svc_eps[SVC_CONSOLE], CAP_W, 0 },
+    { svc_eps[SVC_XV6FS],   CAP_W, 0 },
+    { svc_eps[SVC_EXT2],    CAP_W, 0 },
+    { svc_eps[SVC_FAT32],   CAP_W, 0 },
+  };
+  int pid = spawn_service("/boot/vfsd", "vfsd", caps, 6, 0, 0);
   if(pid < 0 || wait_service_ping(svc_eps[SVC_VFS], VFS_OP_PING) < 0){
     if(pid > 0)
       kill(pid);

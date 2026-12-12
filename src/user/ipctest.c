@@ -17,7 +17,7 @@
 static void
 test_cap_permissions_and_badge(void)
 {
-  printf("[1/11] testing capability rights & unforgeable badges... ");
+  printf("[1/12] testing capability rights & unforgeable badges... ");
 
   int master = ipc_ep_create();
   if(master < 0){
@@ -80,7 +80,7 @@ test_cap_permissions_and_badge(void)
 static void
 test_sync_send_recv_eof(void)
 {
-  printf("[2/11] testing sync send/recv & no-sender EOF... ");
+  printf("[2/12] testing sync send/recv & no-sender EOF... ");
 
   int master = ipc_ep_create();
   int recv_only = ipc_cap_mint(master, CAP_R, 0);
@@ -134,7 +134,7 @@ test_sync_send_recv_eof(void)
 static void
 test_concurrent_rpc(void)
 {
-  printf("[3/11] testing 4-client concurrent RPC (ipc_call + ipc_reply_recv)... ");
+  printf("[3/12] testing 4-client concurrent RPC (ipc_call + ipc_reply_recv)... ");
 
   const int NCLIENTS = 4;
   const int NITER = 150;
@@ -230,7 +230,7 @@ test_concurrent_rpc(void)
 static void
 test_chained_three_tier_rpc(void)
 {
-  printf("[4/11] testing 3-tier chained RPC (App -> FS -> Disk)... ");
+  printf("[4/12] testing 3-tier chained RPC (App -> FS -> Disk)... ");
 
   int fs_ep = ipc_ep_create();
   int disk_ep = ipc_ep_create();
@@ -317,7 +317,7 @@ test_chained_three_tier_rpc(void)
 static void
 test_kill_and_crash_recovery(void)
 {
-  printf("[5/11] testing kill() queue unlink & server crash recovery... ");
+  printf("[5/12] testing kill() queue unlink & server crash recovery... ");
 
   // Part A: Kill a client blocked in BLOCKED_SEND, verify endpoint stays healthy
   int ep = ipc_ep_create();
@@ -387,7 +387,7 @@ test_kill_and_crash_recovery(void)
 static void
 test_async_notifications(void)
 {
-  printf("[6/11] testing async notifications (coalescing & wakeup)... ");
+  printf("[6/12] testing async notifications (coalescing & wakeup)... ");
 
   int ep = ipc_ep_create();
   int notify_cap = ipc_cap_mint(ep, CAP_W, 0);
@@ -430,7 +430,7 @@ test_async_notifications(void)
 static void
 test_deferred_multi_reply_and_aba(void)
 {
-  printf("[7/11] testing multi-caller rcvid (out-of-order, ABA & 18-caller fan-in)... ");
+  printf("[7/12] testing multi-caller rcvid (out-of-order, ABA & 18-caller fan-in)... ");
 
   // Part A: Receive 3 concurrent ipc_calls WITHOUT replying, then reply in reverse order
   int ep = ipc_ep_create();
@@ -589,7 +589,7 @@ test_deferred_multi_reply_and_aba(void)
 static void
 test_irq_routing_and_bench(void)
 {
-  printf("[8/11] testing IRQ bind/enable/ack/disable/unbind & RPC benchmark... ");
+  printf("[8/12] testing IRQ bind/enable/ack/disable/unbind & RPC benchmark... ");
 
   int ep = ipc_ep_create();
   const uint64 TIMER_BIT = (1ULL << 16);
@@ -741,7 +741,7 @@ test_irq_routing_and_bench(void)
 static void
 test_call_grant_multi_slot_and_fs_pipeline(void)
 {
-  printf("[9/11] testing ipc_call_grant multi-slot grants & nested FS read pipeline... ");
+  printf("[9/12] testing ipc_call_grant multi-slot grants & nested FS read pipeline... ");
 
   const uint LEN = 8192 + 373; // Spans 3 pages at unaligned offsets
   int ep = ipc_ep_create();
@@ -941,7 +941,7 @@ static char cow_shared_page[4096] __attribute__((aligned(4096)));
 static void
 test_ipc_grant_safety_cow_lazy_and_kill(void)
 {
-  printf("[10/11] testing ipc_grant guards, lazy sbrk, COW split & kill race... ");
+  printf("[10/12] testing ipc_grant guards, lazy sbrk, COW split & kill race... ");
 
   int ep = ipc_ep_create();
   int cli_cap = ipc_cap_mint(ep, CAP_W, 1);
@@ -1100,7 +1100,7 @@ test_ipc_grant_safety_cow_lazy_and_kill(void)
 static void
 test_cap_grant_rw_supervisor_isolation(void)
 {
-  printf("[11/11] testing CAP_GRANT_R/W zero-R/W refs, early crash EIPC_DEAD & notify reset... ");
+  printf("[11/12] testing CAP_GRANT_R/W zero-R/W refs, early crash EIPC_DEAD & notify reset... ");
 
   int raw = ipc_ep_create();
   if(raw < 0){
@@ -1219,6 +1219,116 @@ test_cap_grant_rw_supervisor_isolation(void)
   printf("OK\n");
 }
 
+static void
+test_ipc_grant_cap_zero_temp_cap_r(void)
+{
+  printf("[12/12] testing ipc_grant_cap direct delivery without temporary CAP_R... ");
+
+  // Target service endpoint held by supervisor as CAP_W | CAP_GRANT_R | CAP_GRANT_W (no CAP_R).
+  int raw = ipc_ep_create();
+  int sup = ipc_cap_mint(raw, CAP_W | CAP_GRANT_R | CAP_GRANT_W, 0);
+  int gr_only = ipc_cap_mint(raw, CAP_GRANT_R, 0);
+  int gw_only = ipc_cap_mint(raw, CAP_GRANT_W, 0);
+  ASSERT_EQ(ipc_close(raw), EIPC_OK, "close raw target ep");
+
+  // Private 1-shot bootstrap endpoint.
+  int boot_raw = ipc_ep_create();
+  int boot_srv = ipc_cap_mint(boot_raw, CAP_R, 0);
+  int boot_cli = ipc_cap_mint(boot_raw, CAP_W, 0);
+  ASSERT_EQ(ipc_close(boot_raw), EIPC_OK, "close raw boot ep");
+
+  // Target endpoint has recv_refs == 0 before fork and throughout child startup.
+  struct ipc_request_msg req;
+  struct ipc_reply_msg resp;
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = 0x555;
+  ASSERT_EQ(ipc_call(sup, &req, &resp), EIPC_DEAD, "target recv_refs==0 before fork");
+
+  int pid = fork();
+  if(pid == 0){
+    ipc_close(sup);
+    ipc_close(gr_only);
+    ipc_close(gw_only);
+    ipc_close(boot_srv);
+
+    struct ipc_request_msg hreq;
+    struct ipc_reply_msg hresp;
+    memset(&hreq, 0, sizeof(hreq));
+    memset(&hresp, 0, sizeof(hresp));
+    hreq.tag = 1;
+    ASSERT_EQ(ipc_call(boot_cli, &hreq, &hresp), EIPC_OK, "child handshake call");
+    ASSERT_EQ(hresp.status, 0, "child handshake status");
+    ipc_close(boot_cli);
+
+    int srv_slot = (int)hresp.data[0];
+    int cli_slot = (int)hresp.data[1];
+
+    // Verify granted badged CAP_W stamps the unforgeable badge on a loopback send?
+    // Test srv_slot receives parent's RPC, then send a badged ping back on cli_slot?
+    // Even cleaner: receive parent's call on srv_slot and reply with cli_slot check.
+    struct ipc_request_msg m;
+    struct ipc_reply_msg r;
+    memset(&m, 0, sizeof(m));
+    memset(&r, 0, sizeof(r));
+    ASSERT_EQ(ipc_recv(srv_slot, &m), EIPC_OK, "child recv on granted CAP_R");
+    ASSERT_EQ(m.tag, 0x777ULL, "child recv tag matches");
+    ASSERT_EQ(ipc_recv(cli_slot, &m), EIPC_PERM, "granted CAP_W cannot recv");
+    r.status = 99;
+    ASSERT_EQ(ipc_reply(m.rcvid, &r), EIPC_OK, "child reply via granted CAP_R");
+    ASSERT_EQ(ipc_close(cli_slot), EIPC_OK, "child close granted CAP_W");
+    ASSERT_EQ(ipc_close(srv_slot), EIPC_OK, "child close granted CAP_R");
+    exit(0);
+  }
+
+  ASSERT_EQ(ipc_close(boot_cli), EIPC_OK, "parent close boot_cli");
+
+  struct ipc_request_msg hreq;
+  memset(&hreq, 0, sizeof(hreq));
+  ASSERT_EQ(ipc_recv(boot_srv, &hreq), EIPC_OK, "parent recv handshake");
+  ASSERT_EQ(hreq.sender_pid, pid, "handshake sender_pid matches child");
+
+  // Target endpoint STILL has recv_refs == 0 right before ipc_grant_cap!
+  ASSERT_EQ(ipc_call(sup, &req, &resp), EIPC_DEAD, "target recv_refs==0 until ipc_grant_cap");
+
+  // Directional attenuation and validation on ipc_grant_cap().
+  ASSERT_EQ(ipc_grant_cap(0, sup, CAP_R, 0), EIPC_INVAL, "grant_cap rcvid=0 rejected");
+  ASSERT_EQ(ipc_grant_cap(hreq.rcvid, sup, 0, 0), EIPC_INVAL, "grant_cap rights=0 rejected");
+  ASSERT_EQ(ipc_grant_cap(hreq.rcvid, gw_only, CAP_R, 0), EIPC_PERM, "GRANT_W cannot grant_cap CAP_R");
+  ASSERT_EQ(ipc_grant_cap(hreq.rcvid, gr_only, CAP_W, 0), EIPC_PERM, "GRANT_R cannot grant_cap CAP_W");
+
+  int srv_slot = ipc_grant_cap(hreq.rcvid, sup, CAP_R, 0);
+  ASSERT_EQ(srv_slot >= 0, 1, "grant_cap installs CAP_R directly into child");
+  int cli_slot = ipc_grant_cap(hreq.rcvid, sup, CAP_W, 0xCAFEULL);
+  ASSERT_EQ(cli_slot >= 0, 1, "grant_cap installs badged CAP_W directly into child");
+
+  struct ipc_reply_msg hresp;
+  memset(&hresp, 0, sizeof(hresp));
+  hresp.status = 0;
+  hresp.data[0] = (uint64)srv_slot;
+  hresp.data[1] = (uint64)cli_slot;
+  ASSERT_EQ(ipc_reply(hreq.rcvid, &hresp), EIPC_OK, "parent reply handshake");
+  ASSERT_EQ(ipc_grant_cap(hreq.rcvid, sup, CAP_R, 0), EIPC_DEAD, "spent rcvid rejected by grant_cap");
+  ASSERT_EQ(ipc_close(boot_srv), EIPC_OK, "parent close boot_srv");
+
+  // Call the child directly on sup (parent never held CAP_R on target ep!).
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = 0x777ULL;
+  ASSERT_EQ(ipc_call(sup, &req, &resp), EIPC_OK, "RPC to child via granted CAP_R");
+  ASSERT_EQ(resp.status, 99, "child reply status");
+
+  int st = 0;
+  wait(&st);
+  ASSERT_EQ(st, 0, "child exit");
+  ASSERT_EQ(ipc_call(sup, &req, &resp), EIPC_DEAD, "target recv_refs==0 again after child exits");
+
+  ASSERT_EQ(ipc_close(gr_only), EIPC_OK, "close gr_only");
+  ASSERT_EQ(ipc_close(gw_only), EIPC_OK, "close gw_only");
+  ASSERT_EQ(ipc_close(sup), EIPC_OK, "close sup");
+  printf("OK\n");
+}
+
 int
 main(void)
 {
@@ -1234,6 +1344,7 @@ main(void)
   test_call_grant_multi_slot_and_fs_pipeline();
   test_ipc_grant_safety_cow_lazy_and_kill();
   test_cap_grant_rw_supervisor_isolation();
+  test_ipc_grant_cap_zero_temp_cap_r();
   printf("=== ALL IPC TESTS PASSED! ===\n");
   exit(0);
 }

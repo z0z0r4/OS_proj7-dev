@@ -41,6 +41,7 @@ int ipc_call(int cap, const struct ipc_request_msg *req, struct ipc_reply_msg *r
 int ipc_call_grant(int cap, const struct ipc_request_msg *req, struct ipc_reply_msg *resp,
                    const struct ipc_grant *grants, int ngrants);
 int ipc_grant_copy(uint64 rcvid, int slot, int dir, uint64 offset, void *srv_va, uint64 len);
+int ipc_grant_cap(uint64 rcvid, int src_cap, int rights, uint64 badge);
 int ipc_reply(uint64 rcvid, const struct ipc_reply_msg *reply);
 int ipc_reply_recv(int recv_cap, uint64 rcvid, const struct ipc_reply_msg *reply, struct ipc_request_msg *next_req);
 int ipc_notify(int cap, uint64 bits);

@@ -1071,6 +1071,19 @@ sys_ipc_ep_create(void)
   return slot;
 }
 
+static int
+check_cap_mint_rights(uint32 src_rights, uint32 new_rights)
+{
+  uint32 mintable = 0;
+  if(src_rights & CAP_GRANT_R)
+    mintable |= (CAP_R | CAP_GRANT_R);
+  if(src_rights & CAP_GRANT_W)
+    mintable |= (CAP_W | CAP_GRANT_W);
+  if((new_rights & ~mintable) != 0)
+    return EIPC_PERM;
+  return EIPC_OK;
+}
+
 uint64
 sys_ipc_cap_mint(void)
 {
@@ -1093,14 +1106,9 @@ sys_ipc_cap_mint(void)
   // Directional mint authorization: CAP_GRANT_R mints R-side rights without
   // holding CAP_R (zero recv_refs), and CAP_GRANT_W mints W-side rights
   // without holding CAP_W (zero send_refs).
-  uint32 src_rights = p->ipc_caps[src_cap].rights;
-  uint32 mintable = 0;
-  if(src_rights & CAP_GRANT_R)
-    mintable |= (CAP_R | CAP_GRANT_R);
-  if(src_rights & CAP_GRANT_W)
-    mintable |= (CAP_W | CAP_GRANT_W);
-  if((new_rights & ~mintable) != 0)
-    return EIPC_PERM;
+  rc = check_cap_mint_rights(p->ipc_caps[src_cap].rights, new_rights);
+  if(rc < 0)
+    return rc;
 
   int dst_slot = alloc_cap_slot(p);
   if(dst_slot < 0)
@@ -1308,6 +1316,82 @@ sys_ipc_grant_copy(void)
   argaddr(4, &srv_va);
   argaddr(5, &len);
   return do_ipc_grant_copy(myproc(), rcvid, gslot, dir, offset, srv_va, len);
+}
+
+// Mint a derived capability directly into a BLOCKED_REPLY caller identified by rcvid.
+// Returns the installed capability slot index in caller, or a negative EIPC_* error.
+// Because caller is proven BLOCKED_REPLY under lock_two_procs(self, caller), caller
+// cannot run or mutate its capability table concurrently, and self never needs to hold
+// the minted rights (e.g., CAP_R) in its own capability table.
+static int
+do_ipc_grant_cap(struct proc *self, uint64 rcvid, int src_cap,
+                 uint32 new_rights, uint64 badge)
+{
+  if(rcvid == 0 || new_rights == 0 || (new_rights & ~CAP_ALL) != 0)
+    return EIPC_INVAL;
+
+  struct ipc_endpoint *ep = 0;
+  int rc = lookup_cap(self, src_cap, 0, &ep, 0);
+  if(rc < 0)
+    return rc;
+
+  rc = check_cap_mint_rights(self->ipc_caps[src_cap].rights, new_rights);
+  if(rc < 0)
+    return rc;
+
+  struct proc *caller = 0;
+  uint64 gen = 0;
+  rc = decode_rcvid(rcvid, &caller, &gen);
+  if(rc != EIPC_OK)
+    return rc;
+  if(caller == self)
+    return EIPC_DEAD;
+
+  // Preserve IPC lock ordering: ep->lock -> lock_two_procs(self, caller).
+  acquire(&ep->lock);
+  lock_two_procs(self, caller);
+  if(caller->state != BLOCKED_REPLY ||
+     caller->ipc_replier != self ||
+     caller->ipc_caller_gen != gen ||
+     (!caller->ipc_nonintr && caller->killed)){
+    unlock_two_procs(self, caller);
+    release(&ep->lock);
+    return EIPC_DEAD;
+  }
+
+  int dst_slot = alloc_cap_slot(caller);
+  if(dst_slot < 0){
+    unlock_two_procs(self, caller);
+    release(&ep->lock);
+    return EIPC_NOSPACE;
+  }
+
+  ep->refcnt++;
+  if(new_rights & CAP_R)
+    ep->recv_refs++;
+  if(new_rights & CAP_W)
+    ep->send_refs++;
+
+  caller->ipc_caps[dst_slot].used = 1;
+  caller->ipc_caps[dst_slot].rights = new_rights;
+  caller->ipc_caps[dst_slot].badge = badge;
+  caller->ipc_caps[dst_slot].ep = ep;
+
+  unlock_two_procs(self, caller);
+  release(&ep->lock);
+  return dst_slot;
+}
+
+uint64
+sys_ipc_grant_cap(void)
+{
+  uint64 rcvid, badge;
+  int src_cap, rights_int;
+  argaddr(0, &rcvid);
+  argint(1, &src_cap);
+  argint(2, &rights_int);
+  argaddr(3, &badge);
+  return do_ipc_grant_cap(myproc(), rcvid, src_cap, (uint32)rights_int, badge);
 }
 
 uint64
