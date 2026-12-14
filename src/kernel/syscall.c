@@ -117,6 +117,8 @@ extern uint64 sys_pmem_alloc(void);
 extern uint64 sys_pmem_free(void);
 extern uint64 sys_exec_bind(void);
 extern uint64 sys_findpid(void);
+extern uint64 sys_ipc_grant_cap(void);
+extern uint64 sys_ipc_call_caps(void);
 
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
@@ -158,6 +160,8 @@ static uint64 (*syscalls[])(void) = {
 [SYS_pmem_free]            sys_pmem_free,
 [SYS_exec_bind]            sys_exec_bind,
 [SYS_findpid]              sys_findpid,
+[SYS_ipc_grant_cap]        sys_ipc_grant_cap,
+[SYS_ipc_call_caps]        sys_ipc_call_caps,
 };
 
 void

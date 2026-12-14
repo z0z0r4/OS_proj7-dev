@@ -254,7 +254,7 @@ $(MKFAT32): mkfs/mkfat32.c
 # that disk image changes after first build are persistent until clean.  More
 # details:
 # http://www.gnu.org/software/make/manual/html_node/Chained-Rules.html
-.PRECIOUS: $(BUILD)/%.o $(INITRAMFS_STAGE)/%
+.PRECIOUS: $(BUILD)/%.o $(BUILD)/$U/_% $(INITRAMFS_STAGE)/% $(FS_STAGE)/$U/%
 
 UPROGS=\
 	$(BUILD)/$U/_cat\
@@ -315,21 +315,28 @@ $(FAT32IMG): $(MKFAT32) include/fs_param.h
 	rm -f $(FAT32IMG)
 	$(MKFAT32) $(FAT32IMG)
 
-$(BUILD)/tests/test1: $(BUILD)/$U/_test1
-	@mkdir -p $(dir $@)
-	ln -sf ../user/_test1 $@
+FS_STAGE = $(BUILD)/fs_stage
+FS_UPROGS = $(patsubst $(BUILD)/$U/%,$(FS_STAGE)/$U/%,$(UPROGS))
 
-$(BUILD)/tests/test2: $(BUILD)/$U/_test2
+$(FS_STAGE)/$U/_%: $(BUILD)/$U/_%
 	@mkdir -p $(dir $@)
-	ln -sf ../user/_test2 $@
+	$(OBJCOPY) --strip-all $< $@
 
-$(BUILD)/tests/hello: $(BUILD)/$U/_hello
+$(BUILD)/tests/test1: $(FS_STAGE)/$U/_test1
 	@mkdir -p $(dir $@)
-	ln -sf ../user/_hello $@
+	ln -sf ../fs_stage/user/_test1 $@
 
-$(FSIMG): $(MKFS) README hello.c tests/cmds.sh tests/hello.c $(BUILD)/tests/test1 $(BUILD)/tests/test2 $(BUILD)/tests/hello $(UPROGS) $(EXT2IMG) $(FAT32IMG)
+$(BUILD)/tests/test2: $(FS_STAGE)/$U/_test2
 	@mkdir -p $(dir $@)
-	$(MKFS) $@ README hello.c tests/cmds.sh tests/hello.c $(BUILD)/tests/test1 $(BUILD)/tests/test2 $(BUILD)/tests/hello $(UPROGS)
+	ln -sf ../fs_stage/user/_test2 $@
+
+$(BUILD)/tests/hello: $(FS_STAGE)/$U/_hello
+	@mkdir -p $(dir $@)
+	ln -sf ../fs_stage/user/_hello $@
+
+$(FSIMG): $(MKFS) README hello.c tests/cmds.sh tests/hello.c $(BUILD)/tests/test1 $(BUILD)/tests/test2 $(BUILD)/tests/hello $(FS_UPROGS) $(EXT2IMG) $(FAT32IMG)
+	@mkdir -p $(dir $@)
+	$(MKFS) $@ README hello.c tests/cmds.sh tests/hello.c $(BUILD)/tests/test1 $(BUILD)/tests/test2 $(BUILD)/tests/hello $(FS_UPROGS)
 	cat $(EXT2IMG) >> $@
 	cat $(FAT32IMG) >> $@
 
