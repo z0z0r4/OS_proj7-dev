@@ -1231,11 +1231,13 @@ test_ipc_grant_cap_zero_temp_cap_r(void)
   int gw_only = ipc_cap_mint(raw, CAP_GRANT_W, 0);
   ASSERT_EQ(ipc_close(raw), EIPC_OK, "close raw target ep");
 
-  // Private 1-shot bootstrap endpoint.
+  // Private 1-shot bootstrap endpoint and an echo endpoint to verify badge stamping.
   int boot_raw = ipc_ep_create();
   int boot_srv = ipc_cap_mint(boot_raw, CAP_R, 0);
   int boot_cli = ipc_cap_mint(boot_raw, CAP_W, 0);
   ASSERT_EQ(ipc_close(boot_raw), EIPC_OK, "close raw boot ep");
+  int echo_ep = ipc_ep_create();
+  ASSERT_EQ(echo_ep >= 0, 1, "create echo_ep");
 
   // Target endpoint has recv_refs == 0 before fork and throughout child startup.
   struct ipc_request_msg req;
@@ -1244,6 +1246,8 @@ test_ipc_grant_cap_zero_temp_cap_r(void)
   memset(&resp, 0, sizeof(resp));
   req.tag = 0x555;
   ASSERT_EQ(ipc_call(sup, &req, &resp), EIPC_DEAD, "target recv_refs==0 before fork");
+  ASSERT_EQ(ipc_call_caps(sup, &req, &resp, -1), EIPC_INVAL, "negative max_caps rejected");
+  ASSERT_EQ(ipc_call_caps(sup, &req, &resp, NOIPC + 1), EIPC_INVAL, "excessive max_caps rejected");
 
   int pid = fork();
   if(pid == 0){
@@ -1251,22 +1255,27 @@ test_ipc_grant_cap_zero_temp_cap_r(void)
     ipc_close(gr_only);
     ipc_close(gw_only);
     ipc_close(boot_srv);
+    ipc_close(echo_ep);
 
     struct ipc_request_msg hreq;
     struct ipc_reply_msg hresp;
     memset(&hreq, 0, sizeof(hreq));
     memset(&hresp, 0, sizeof(hresp));
+
+    // Phase 1: plain ipc_call() does NOT opt in to receiving capabilities.
     hreq.tag = 1;
-    ASSERT_EQ(ipc_call(boot_cli, &hreq, &hresp), EIPC_OK, "child handshake call");
+    ASSERT_EQ(ipc_call(boot_cli, &hreq, &hresp), EIPC_OK, "plain ipc_call handshake");
+    ASSERT_EQ(hresp.status, 0, "plain ipc_call status");
+
+    // Phase 2: ipc_call_caps() opts in to receiving at most 2 capabilities.
+    hreq.tag = 2;
+    ASSERT_EQ(ipc_call_caps(boot_cli, &hreq, &hresp, 2), EIPC_OK, "child ipc_call_caps handshake");
     ASSERT_EQ(hresp.status, 0, "child handshake status");
     ipc_close(boot_cli);
 
     int srv_slot = (int)hresp.data[0];
     int cli_slot = (int)hresp.data[1];
 
-    // Verify granted badged CAP_W stamps the unforgeable badge on a loopback send?
-    // Test srv_slot receives parent's RPC, then send a badged ping back on cli_slot?
-    // Even cleaner: receive parent's call on srv_slot and reply with cli_slot check.
     struct ipc_request_msg m;
     struct ipc_reply_msg r;
     memset(&m, 0, sizeof(m));
@@ -1276,6 +1285,14 @@ test_ipc_grant_cap_zero_temp_cap_r(void)
     ASSERT_EQ(ipc_recv(cli_slot, &m), EIPC_PERM, "granted CAP_W cannot recv");
     r.status = 99;
     ASSERT_EQ(ipc_reply(m.rcvid, &r), EIPC_OK, "child reply via granted CAP_R");
+
+    // Send via granted badged CAP_W with a forged badge; kernel must stamp 0xCAFEULL.
+    struct ipc_request_msg ping;
+    memset(&ping, 0, sizeof(ping));
+    ping.tag = 0x888ULL;
+    ping.badge = 0xDEADULL;
+    ASSERT_EQ(ipc_send(cli_slot, &ping), EIPC_OK, "child send on granted badged CAP_W");
+
     ASSERT_EQ(ipc_close(cli_slot), EIPC_OK, "child close granted CAP_W");
     ASSERT_EQ(ipc_close(srv_slot), EIPC_OK, "child close granted CAP_R");
     exit(0);
@@ -1283,9 +1300,21 @@ test_ipc_grant_cap_zero_temp_cap_r(void)
 
   ASSERT_EQ(ipc_close(boot_cli), EIPC_OK, "parent close boot_cli");
 
+  // Phase 1: server cannot inject capabilities into an ordinary ipc_call() caller.
   struct ipc_request_msg hreq;
+  struct ipc_reply_msg hresp;
   memset(&hreq, 0, sizeof(hreq));
-  ASSERT_EQ(ipc_recv(boot_srv, &hreq), EIPC_OK, "parent recv handshake");
+  ASSERT_EQ(ipc_recv(boot_srv, &hreq), EIPC_OK, "parent recv plain call");
+  ASSERT_EQ(hreq.tag, 1ULL, "plain call tag");
+  ASSERT_EQ(ipc_grant_cap(hreq.rcvid, sup, CAP_R, 0), EIPC_PERM, "plain ipc_call rejects grant_cap");
+  memset(&hresp, 0, sizeof(hresp));
+  hresp.status = 0;
+  ASSERT_EQ(ipc_reply(hreq.rcvid, &hresp), EIPC_OK, "parent reply plain call");
+
+  // Phase 2: receive opt-in handshake from child (max_caps == 2).
+  memset(&hreq, 0, sizeof(hreq));
+  ASSERT_EQ(ipc_recv(boot_srv, &hreq), EIPC_OK, "parent recv opt-in handshake");
+  ASSERT_EQ(hreq.tag, 2ULL, "opt-in handshake tag");
   ASSERT_EQ(hreq.sender_pid, pid, "handshake sender_pid matches child");
 
   // Target endpoint STILL has recv_refs == 0 right before ipc_grant_cap!
@@ -1299,10 +1328,10 @@ test_ipc_grant_cap_zero_temp_cap_r(void)
 
   int srv_slot = ipc_grant_cap(hreq.rcvid, sup, CAP_R, 0);
   ASSERT_EQ(srv_slot >= 0, 1, "grant_cap installs CAP_R directly into child");
-  int cli_slot = ipc_grant_cap(hreq.rcvid, sup, CAP_W, 0xCAFEULL);
+  int cli_slot = ipc_grant_cap(hreq.rcvid, echo_ep, CAP_W, 0xCAFEULL);
   ASSERT_EQ(cli_slot >= 0, 1, "grant_cap installs badged CAP_W directly into child");
+  ASSERT_EQ(ipc_grant_cap(hreq.rcvid, sup, CAP_R, 0), EIPC_PERM, "grant_cap beyond max_caps rejected");
 
-  struct ipc_reply_msg hresp;
   memset(&hresp, 0, sizeof(hresp));
   hresp.status = 0;
   hresp.data[0] = (uint64)srv_slot;
@@ -1317,6 +1346,14 @@ test_ipc_grant_cap_zero_temp_cap_r(void)
   req.tag = 0x777ULL;
   ASSERT_EQ(ipc_call(sup, &req, &resp), EIPC_OK, "RPC to child via granted CAP_R");
   ASSERT_EQ(resp.status, 99, "child reply status");
+
+  // Verify the badged CAP_W granted via ipc_grant_cap stamped 0xCAFEULL.
+  struct ipc_request_msg em;
+  memset(&em, 0, sizeof(em));
+  ASSERT_EQ(ipc_recv(echo_ep, &em), EIPC_OK, "parent recv badged ping from child");
+  ASSERT_EQ(em.tag, 0x888ULL, "badged ping tag");
+  ASSERT_EQ(em.badge, 0xCAFEULL, "granted CAP_W unforgeable badge stamped");
+  ASSERT_EQ(ipc_close(echo_ep), EIPC_OK, "close echo_ep");
 
   int st = 0;
   wait(&st);

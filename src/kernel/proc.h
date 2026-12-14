@@ -200,6 +200,7 @@ struct proc {
   int ipc_ngrants;                    // Number of active grant slots (0..NIPC_GRANTS)
   int ipc_kgrant;                     // 1 if ipc_grants[0].va is a kernel buffer (ipc_kcall_grant)
   int ipc_grant_in_use;               // Active cross-space copies pinning pagetable
+  int ipc_cap_grant_rem;              // Remaining capability grants caller opted into for active call
 
   // User-space device MMIO mappings (above p->sz, below TRAPFRAME)
   struct devmap devmaps[NDEVMAP];

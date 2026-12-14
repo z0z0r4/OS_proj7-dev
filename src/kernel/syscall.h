@@ -37,3 +37,4 @@
 #define SYS_exec_bind            51
 #define SYS_findpid              52
 #define SYS_ipc_grant_cap        53
+#define SYS_ipc_call_caps        54

@@ -65,3 +65,4 @@ entry("pmem_free");
 entry("exec_bind");
 entry("findpid");
 entry("ipc_grant_cap");
+entry("ipc_call_caps");

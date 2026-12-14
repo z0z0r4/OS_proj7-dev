@@ -167,7 +167,7 @@ ipcinit(void)
   }
 }
 
-// Allocate a free capability slot in p (caller is p itself).
+// Allocate a free capability slot in p (caller is p itself or holds lock_two_procs).
 static int
 alloc_cap_slot(struct proc *p)
 {
@@ -495,6 +495,7 @@ ipc_kcall_grant_common(struct ipc_endpoint *ep, uint64 ep_gen, uint64 badge,
       self->ipc_kgrant = 0;
     }
     self->ipc_nonintr = 1;
+    self->ipc_cap_grant_rem = 0;
 
     kmsg.rcvid = rcvid;
     memmove(&srv->ipc_buf, &kmsg, sizeof(kmsg));
@@ -532,6 +533,7 @@ ipc_kcall_grant_common(struct ipc_endpoint *ep, uint64 ep_gen, uint64 badge,
     self->ipc_kgrant = 0;
   }
   self->ipc_nonintr = 1;
+  self->ipc_cap_grant_rem = 0;
   memmove(&self->ipc_buf, &kmsg, sizeof(kmsg));
   self->ipc_need_reply = 1;
   self->ipc_wait_ep = ep;
@@ -626,6 +628,7 @@ ipc_proc_init(struct proc *p)
   p->ipc_ngrants = 0;
   p->ipc_kgrant = 0;
   p->ipc_grant_in_use = 0;
+  p->ipc_cap_grant_rem = 0;
 }
 
 void
@@ -735,18 +738,21 @@ drain_and_clear_grants_locked(struct proc *self)
   }
   self->ipc_ngrants = 0;
   self->ipc_kgrant = 0;
+  self->ipc_cap_grant_rem = 0;
   memset(self->ipc_grants, 0, sizeof(self->ipc_grants));
 }
 
-// Core send / call / call_grant implementation.
+// Core send / call / call_caps / call_grant implementation.
 static int
 do_ipc_send(struct proc *self, struct ipc_endpoint *ep, uint64 badge,
             uint64 ureq_addr, int is_call, uint64 uresp_addr,
-            uint64 ugrants_addr, int ngrants)
+            uint64 ugrants_addr, int ngrants, int max_caps)
 {
   if(ngrants < 0 || ngrants > NIPC_GRANTS)
     return EIPC_INVAL;
-  if(!is_call && ngrants > 0)
+  if(max_caps < 0 || max_caps > NOIPC)
+    return EIPC_INVAL;
+  if(!is_call && (ngrants > 0 || max_caps > 0))
     return EIPC_INVAL;
   if(ngrants > 0 && ugrants_addr == 0)
     return EIPC_INVAL;
@@ -826,6 +832,7 @@ do_ipc_send(struct proc *self, struct ipc_endpoint *ep, uint64 badge,
     memmove(self->ipc_grants, kgrants, sizeof(kgrants));
     self->ipc_ngrants = ngrants;
     self->ipc_kgrant = 0;
+    self->ipc_cap_grant_rem = max_caps;
 
     kmsg.rcvid = rcvid;
     memmove(&srv->ipc_buf, &kmsg, sizeof(kmsg));
@@ -867,6 +874,7 @@ do_ipc_send(struct proc *self, struct ipc_endpoint *ep, uint64 badge,
     memmove(self->ipc_grants, kgrants, sizeof(kgrants));
     self->ipc_ngrants = ngrants;
     self->ipc_kgrant = 0;
+    self->ipc_cap_grant_rem = max_caps;
   }
   memmove(&self->ipc_buf, &kmsg, sizeof(kmsg));
   self->ipc_need_reply = is_call;
@@ -1152,7 +1160,7 @@ sys_ipc_send(void)
   if(rc < 0)
     return rc;
 
-  return do_ipc_send(p, ep, badge, umsg, 0, 0, 0, 0);
+  return do_ipc_send(p, ep, badge, umsg, 0, 0, 0, 0, 0);
 }
 
 uint64
@@ -1191,7 +1199,32 @@ sys_ipc_call(void)
   if(rc < 0)
     return rc;
 
-  return do_ipc_send(p, ep, badge, ureq, 1, uresp, 0, 0);
+  return do_ipc_send(p, ep, badge, ureq, 1, uresp, 0, 0, 0);
+}
+
+uint64
+sys_ipc_call_caps(void)
+{
+  int cap, max_caps;
+  uint64 ureq, uresp;
+  argint(0, &cap);
+  argaddr(1, &ureq);
+  argaddr(2, &uresp);
+  argint(3, &max_caps);
+
+  if(ureq == 0 || uresp == 0)
+    return EIPC_INVAL;
+  if(max_caps < 0 || max_caps > NOIPC)
+    return EIPC_INVAL;
+
+  struct proc *p = myproc();
+  struct ipc_endpoint *ep = 0;
+  uint64 badge = 0;
+  int rc = lookup_cap(p, cap, CAP_W, &ep, &badge);
+  if(rc < 0)
+    return rc;
+
+  return do_ipc_send(p, ep, badge, ureq, 1, uresp, 0, 0, max_caps);
 }
 
 uint64
@@ -1219,7 +1252,7 @@ sys_ipc_call_grant(void)
   if(rc < 0)
     return rc;
 
-  return do_ipc_send(p, ep, badge, ureq, 1, uresp, ugrants, ngrants);
+  return do_ipc_send(p, ep, badge, ureq, 1, uresp, ugrants, ngrants, 0);
 }
 
 static int
@@ -1358,6 +1391,11 @@ do_ipc_grant_cap(struct proc *self, uint64 rcvid, int src_cap,
     release(&ep->lock);
     return EIPC_DEAD;
   }
+  if(caller->ipc_nonintr || caller->ipc_cap_grant_rem <= 0){
+    unlock_two_procs(self, caller);
+    release(&ep->lock);
+    return EIPC_PERM;
+  }
 
   int dst_slot = alloc_cap_slot(caller);
   if(dst_slot < 0){
@@ -1366,6 +1404,7 @@ do_ipc_grant_cap(struct proc *self, uint64 rcvid, int src_cap,
     return EIPC_NOSPACE;
   }
 
+  caller->ipc_cap_grant_rem--;
   ep->refcnt++;
   if(new_rights & CAP_R)
     ep->recv_refs++;

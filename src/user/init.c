@@ -166,6 +166,7 @@ place_cap_at_slot(int grant_cap, uint32 rights, uint64 badge, int target_slot)
 #define SVC_MAX_KEEP   8
 #define SVC_MAX_ARGS   8
 #define SVC_INT_BUFSZ 12
+_Static_assert(SVC_MAX_KEEP <= 8, "packed_slots holds at most 8 cap slots");
 
 struct svc_cap_spec {
   int    src_cap;
@@ -209,7 +210,7 @@ spawn_service(const char *path, const char *name,
     memset(&req, 0, sizeof(req));
     memset(&resp, 0, sizeof(resp));
     req.tag = 1;
-    if(ipc_call(boot_cli, &req, &resp) != EIPC_OK || resp.status != 0)
+    if(ipc_call_caps(boot_cli, &req, &resp, ncaps) != EIPC_OK || resp.status != 0)
       exit(1);
     ipc_close(boot_cli);
 
@@ -246,7 +247,7 @@ spawn_service(const char *path, const char *name,
   int ok = 1;
   for(int i = 0; i < ncaps; i++){
     int slot = ipc_grant_cap(req.rcvid, caps[i].src_cap,
-                             (int)caps[i].rights, caps[i].badge);
+                             caps[i].rights, caps[i].badge);
     if(slot < 0){
       ok = 0;
       break;
