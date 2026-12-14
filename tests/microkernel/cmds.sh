@@ -4,6 +4,7 @@ ipctest
 fdtest
 constest
 bcachetest
+vfsrecovertest
 svcrecovertest
 svcrecovertest
 echo MICROKERNEL_DONE

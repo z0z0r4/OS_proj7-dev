@@ -901,6 +901,12 @@ kkill(int pid)
   for(p = proc; p < &proc[NPROC]; p++){
     acquire(&p->lock);
     if(p->state != UNUSED && p->pid == pid){
+      // init is the system supervisor; letting a user kill it would
+      // reach kexit() and panic("init exiting").
+      if(p == initproc){
+        release(&p->lock);
+        return -1;
+      }
       p->killed = 1;
       int ipc_blocked = (p->state == BLOCKED_SEND ||
                          p->state == BLOCKED_RECV ||

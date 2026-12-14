@@ -98,6 +98,39 @@ test_write_edge_cases(void)
 }
 
 static void
+test_init_kill_protection(void)
+{
+  if(findpid("init") != 1)
+    fail("init not found before kill test");
+
+  // Ordinary users must not be able to terminate the system supervisor.
+  if(kill(1) != -1)
+    fail("kill(1) should be rejected");
+
+  // Give init a scheduling window: if killed was wrongly set, its trap
+  // return path would call kexit() and panic before this check.
+  pause(2);
+  if(findpid("init") != 1)
+    fail("init disappeared after rejected kill(1)");
+
+  // Rejection must be idempotent and still leave no side effects.
+  if(kill(1) != -1)
+    fail("second kill(1) should be rejected");
+  pause(2);
+  if(findpid("init") != 1)
+    fail("init disappeared after second rejected kill(1)");
+
+  // The ordinary fork/wait path must remain usable afterwards.
+  int pid = fork();
+  if(pid < 0)
+    fail("fork after rejected kill(1) failed");
+  if(pid == 0)
+    exit(0);
+  if(wait(0) != pid)
+    fail("wait after rejected kill(1) failed");
+}
+
+static void
 test_read_edge_and_kill(void)
 {
   char buf[16];
@@ -153,6 +186,7 @@ main(void)
 {
   test_devinfo_and_security();
   test_write_edge_cases();
+  test_init_kill_protection();
   test_read_edge_and_kill();
   test_concurrent_writers();
 

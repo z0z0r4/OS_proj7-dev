@@ -264,7 +264,7 @@ init_uart_hw(void)
   if(irq_enable(uart_irq, recv_cap) != EIPC_OK)
     return -1;
 
-  reg_write(IER, IER_RX_ENABLE | IER_TX_ENABLE);
+  reg_write(IER, IER_RX_ENABLE);
   drain_hw_rx();
   hw_ready = 1;
   return 0;

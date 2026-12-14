@@ -47,6 +47,7 @@ static int blk_cap = -1;
 static int console_cap = -1;
 
 static int mounted;
+static int client_pid;            // PID of the VFS instance owning this mount
 static uint64 vol_blocks;
 static struct superblock sb;
 
@@ -606,9 +607,25 @@ xv6_ireclaim(void)
 static void
 handle_mount(const struct ipc_request_msg *req)
 {
-  if(mounted){
+  if(req->sender_pid <= 0){
     reply_status(req->rcvid, -1);
     return;
+  }
+
+  if(mounted){
+    if(req->sender_pid == client_pid){
+      // A single VFS instance mounts this volume at most once.
+      reply_status(req->rcvid, -1);
+      return;
+    }
+    // init reaps a dead vfsd before launching its replacement and the kernel
+    // stamps sender_pid; vfsd is the only sender of FS_OP_MOUNT (init keeps
+    // the master endpoint but only sends PING).  A different PID therefore
+    // identifies a new client session.  The normal mount path below rebuilds
+    // the cache, drops the old in-memory references, replays the WAL, and
+    // xv6_ireclaim() reclaims any orphaned disk inodes left by the old client.
+    mounted = 0;
+    client_pid = 0;
   }
 
   struct ipc_request_msg breq;
@@ -660,6 +677,7 @@ handle_mount(const struct ipc_request_msg *req)
   }
 
   mounted = 1;
+  client_pid = req->sender_pid;
   reply_node(req->rcvid, root);
 }
 
