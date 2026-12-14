@@ -4,14 +4,17 @@
 #include "kernel/irq.h"
 #include "user/user.h"
 
-#define ASSERT_EQ(actual, expected, msg) do { \
-  long _a = (long)(actual); \
-  long _e = (long)(expected); \
-  if(_a != _e) { \
-    printf("FAIL [%s:%d] %s: got %ld, expected %ld\n", __FILE__, __LINE__, msg, _a, _e); \
-    exit(1); \
-  } \
-} while(0)
+static void
+assert_eq(long actual, long expected, const char *file, int line, const char *msg)
+{
+  if(actual != expected) {
+    printf("FAIL [%s:%d] %s: got %ld, expected %ld\n", file, line, msg, actual, expected);
+    exit(1);
+  }
+}
+
+#define ASSERT_EQ(actual, expected, msg) \
+  assert_eq((long)(actual), (long)(expected), __FILE__, __LINE__, (msg))
 
 // 1. Test capability rights enforcement and unforgeable badge stamping
 static void
