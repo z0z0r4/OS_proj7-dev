@@ -390,7 +390,20 @@ test_async_notifications(void)
   printf("[6/12] testing async notifications (coalescing & wakeup)... ");
 
   int ep = ipc_ep_create();
-  int notify_cap = ipc_cap_mint(ep, CAP_W, 0);
+  int notify_cap = ipc_cap_mint(ep, CAP_N, 0);
+  int write_only = ipc_cap_mint(ep, CAP_W, 0);
+
+  // Strict orthogonality: CAP_N cannot send/call/recv; CAP_W cannot notify.
+  struct ipc_request_msg dummy_req;
+  struct ipc_reply_msg dummy_resp;
+  memset(&dummy_req, 0, sizeof(dummy_req));
+  memset(&dummy_resp, 0, sizeof(dummy_resp));
+  dummy_req.tag = 1;
+  ASSERT_EQ(ipc_send(notify_cap, &dummy_req), EIPC_PERM, "CAP_N cannot ipc_send");
+  ASSERT_EQ(ipc_call(notify_cap, &dummy_req, &dummy_resp), EIPC_PERM, "CAP_N cannot ipc_call");
+  ASSERT_EQ(ipc_recv(notify_cap, &dummy_req), EIPC_PERM, "CAP_N cannot ipc_recv");
+  ASSERT_EQ(ipc_notify(write_only, 1ULL), EIPC_PERM, "CAP_W cannot ipc_notify");
+  ASSERT_EQ(ipc_close(write_only), EIPC_OK, "close write_only");
 
   // Coalesce multiple non-blocking notifications before recv
   ASSERT_EQ(ipc_notify(notify_cap, (1ULL << 0)), EIPC_OK, "notify bit 0");
@@ -1121,6 +1134,7 @@ test_cap_grant_rw_supervisor_isolation(void)
   int gr_cap = ipc_cap_mint(raw, CAP_GRANT_R, 0);
   ASSERT_EQ(gr_cap >= 0, 1, "mint pure CAP_GRANT_R");
   ASSERT_EQ(ipc_cap_mint(gr_cap, CAP_W, 0), EIPC_PERM, "GRANT_R cannot mint CAP_W");
+  ASSERT_EQ(ipc_cap_mint(gr_cap, CAP_N, 0), EIPC_PERM, "GRANT_R cannot mint CAP_N");
   ASSERT_EQ(ipc_cap_mint(gr_cap, CAP_GRANT_W, 0), EIPC_PERM, "GRANT_R cannot mint CAP_GRANT_W");
   int gr_sub = ipc_cap_mint(gr_cap, CAP_R, 0);
   ASSERT_EQ(gr_sub >= 0, 1, "GRANT_R can mint CAP_R");
@@ -1144,18 +1158,53 @@ test_cap_grant_rw_supervisor_isolation(void)
   ASSERT_EQ(ipc_call(factory, &req, &resp), EIPC_PERM, "pure GRANT_R|GRANT_W cannot call");
   ASSERT_EQ(ipc_notify(factory, 1), EIPC_PERM, "pure GRANT_R|GRANT_W cannot notify");
 
-  // Minting CAP_W from factory fails fast with EIPC_DEAD while no CAP_R exists.
+  // Minting CAP_W / CAP_N from factory fails fast with EIPC_DEAD while no CAP_R exists.
   int cli = ipc_cap_mint(factory, CAP_W, 0x1234ULL);
   ASSERT_EQ(cli >= 0, 1, "factory mints CAP_W");
   ASSERT_EQ(ipc_send(cli, &req), EIPC_DEAD, "send EIPC_DEAD with only GRANT_R|GRANT_W");
   ASSERT_EQ(ipc_call(cli, &req, &resp), EIPC_DEAD, "call EIPC_DEAD with only GRANT_R|GRANT_W");
-  ASSERT_EQ(ipc_notify(cli, 0x1ULL), EIPC_DEAD, "notify EIPC_DEAD with only GRANT_R|GRANT_W");
+  ASSERT_EQ(ipc_notify(cli, 0x1ULL), EIPC_PERM, "CAP_W without CAP_N cannot notify");
   ASSERT_EQ(ipc_close(cli), EIPC_OK, "close cli");
 
-  // Minting CAP_R from factory sees EIPC_DEAD immediately while no CAP_W exists.
+  int ncap = ipc_cap_mint(factory, CAP_N, 0);
+  ASSERT_EQ(ncap >= 0, 1, "factory mints CAP_N");
+  ASSERT_EQ(ipc_notify(ncap, 0x1ULL), EIPC_DEAD, "notify EIPC_DEAD with only GRANT_R|GRANT_W");
+  ASSERT_EQ(ipc_send(ncap, &req), EIPC_PERM, "CAP_N cannot send");
+  ASSERT_EQ(ipc_call(ncap, &req, &resp), EIPC_PERM, "CAP_N cannot call");
+  ASSERT_EQ(ipc_close(ncap), EIPC_OK, "close ncap");
+
+  // Minting CAP_R from factory sees EIPC_DEAD immediately while no CAP_W/CAP_N exists.
   int srv_eof = ipc_cap_mint(factory, CAP_R, 0);
   ASSERT_EQ(srv_eof >= 0, 1, "factory mints CAP_R");
   ASSERT_EQ(ipc_recv(srv_eof, &msg), EIPC_DEAD, "recv EIPC_DEAD with only GRANT_R|GRANT_W");
+
+  // Combined CAP_W | CAP_N counts once toward send_refs; closing it returns send_refs to 0.
+  int wn_cap = ipc_cap_mint(factory, CAP_W | CAP_N, 0);
+  ASSERT_EQ(wn_cap >= 0, 1, "factory mints CAP_W|CAP_N");
+  ASSERT_EQ(ipc_close(wn_cap), EIPC_OK, "close CAP_W|CAP_N");
+  ASSERT_EQ(ipc_recv(srv_eof, &msg), EIPC_DEAD, "recv EIPC_DEAD after closing CAP_W|CAP_N");
+
+  // Pure CAP_N producer keeps send_refs == 1 while alive and triggers EIPC_DEAD on close.
+  int n_only = ipc_cap_mint(factory, CAP_N, 0);
+  ASSERT_EQ(n_only >= 0, 1, "factory mints CAP_N producer");
+  int pid_n = fork();
+  if(pid_n == 0){
+    ipc_close(factory);
+    ipc_close(srv_eof);
+    pause(2);
+    ASSERT_EQ(ipc_notify(n_only, 0x55ULL), EIPC_OK, "CAP_N-only child notify");
+    pause(2);
+    ipc_close(n_only);
+    exit(0);
+  }
+  ASSERT_EQ(ipc_close(n_only), EIPC_OK, "parent close n_only");
+  ASSERT_EQ(ipc_recv(srv_eof, &msg), EIPC_OK, "recv woken by CAP_N-only child");
+  ASSERT_EQ(msg.tag, IPC_TAG_NOTIFY, "CAP_N-only notify tag");
+  ASSERT_EQ(msg.notify, 0x55ULL, "CAP_N-only notify bits");
+  ASSERT_EQ(ipc_recv(srv_eof, &msg), EIPC_DEAD, "recv EIPC_DEAD when last CAP_N closes");
+  int st_n = 0;
+  wait(&st_n);
+  ASSERT_EQ(st_n, 0, "CAP_N-only child exit");
   ASSERT_EQ(ipc_close(srv_eof), EIPC_OK, "close srv_eof");
 
   // Supervisor pattern (CAP_W | CAP_GRANT_R | CAP_GRANT_W): recv_refs == 0 when no live server exists.
@@ -1184,8 +1233,11 @@ test_cap_grant_rw_supervisor_isolation(void)
   // Stale notify_pending must be cleared when last CAP_R closes so restarted server
   // does not inherit stale notifications from the previous incarnation.
   int srv_stale = ipc_cap_mint(sup, CAP_R, 0);
+  int n_stale = ipc_cap_mint(sup, CAP_N, 0);
   ASSERT_EQ(srv_stale >= 0, 1, "mint srv_stale");
-  ASSERT_EQ(ipc_notify(sup, 0xBEEFULL), EIPC_OK, "queue notification on live receiver");
+  ASSERT_EQ(n_stale >= 0, 1, "mint n_stale");
+  ASSERT_EQ(ipc_notify(n_stale, 0xBEEFULL), EIPC_OK, "queue notification on live receiver");
+  ASSERT_EQ(ipc_close(n_stale), EIPC_OK, "close n_stale");
   ASSERT_EQ(ipc_close(srv_stale), EIPC_OK, "close last CAP_R clears notify_pending");
 
   // Respawn fresh server on the same endpoint via supervisor CAP_W | CAP_GRANT_R | CAP_GRANT_W.

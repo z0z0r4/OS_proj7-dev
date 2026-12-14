@@ -24,7 +24,7 @@ struct ipc_endpoint {
   uint64 gen;                       // Monotonic allocation generation (prevents ABA)
   int refcnt;                       // Total references (caps + external kernel sources)
   int recv_refs;                    // Caps holding CAP_R
-  int send_refs;                    // Caps holding CAP_W + external kernel sources
+  int send_refs;                    // Caps holding CAP_W or CAP_N + external kernel sources
   int ext_sources;                  // Attached kernel notification sources (e.g. IRQs)
   struct proc *sendq_head;          // FIFO queue of BLOCKED_SEND procs
   struct proc *sendq_tail;
@@ -596,7 +596,7 @@ ipc_close_slot(struct proc *p, int cap)
       }
     }
   }
-  if(rights & CAP_W)
+  if(rights & (CAP_W | CAP_N))
     ep->send_refs--;
   ep->refcnt--;
   ep_wake_dead_queues(ep);
@@ -642,7 +642,7 @@ ipc_proc_fork(struct proc *parent, struct proc *child)
       ep->refcnt++;
       if(rights & CAP_R)
         ep->recv_refs++;
-      if(rights & CAP_W)
+      if(rights & (CAP_W | CAP_N))
         ep->send_refs++;
       release(&ep->lock);
       child->ipc_caps[i] = parent->ipc_caps[i];
@@ -1086,7 +1086,7 @@ check_cap_mint_rights(uint32 src_rights, uint32 new_rights)
   if(src_rights & CAP_GRANT_R)
     mintable |= (CAP_R | CAP_GRANT_R);
   if(src_rights & CAP_GRANT_W)
-    mintable |= (CAP_W | CAP_GRANT_W);
+    mintable |= (CAP_W | CAP_N | CAP_GRANT_W);
   if((new_rights & ~mintable) != 0)
     return EIPC_PERM;
   return EIPC_OK;
@@ -1126,7 +1126,7 @@ sys_ipc_cap_mint(void)
   ep->refcnt++;
   if(new_rights & CAP_R)
     ep->recv_refs++;
-  if(new_rights & CAP_W)
+  if(new_rights & (CAP_W | CAP_N))
     ep->send_refs++;
   release(&ep->lock);
 
@@ -1408,7 +1408,7 @@ do_ipc_grant_cap(struct proc *self, uint64 rcvid, int src_cap,
   ep->refcnt++;
   if(new_rights & CAP_R)
     ep->recv_refs++;
-  if(new_rights & CAP_W)
+  if(new_rights & (CAP_W | CAP_N))
     ep->send_refs++;
 
   caller->ipc_caps[dst_slot].used = 1;
@@ -1485,7 +1485,7 @@ sys_ipc_notify(void)
 
   struct proc *p = myproc();
   struct ipc_endpoint *ep = 0;
-  int rc = lookup_cap(p, cap, CAP_W, &ep, 0);
+  int rc = lookup_cap(p, cap, CAP_N, &ep, 0);
   if(rc < 0)
     return rc;
 

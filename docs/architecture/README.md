@@ -70,7 +70,7 @@ flowchart TB
 - **抽象 ELF 字节流装载（`exec.c` + `src/abi/exec_abi.h`）**：内核完全移除磁盘 inode、目录与 VFS 概念，`kexec` 通过统一的 `elf_source` 字节流接口构建新页表：对 `/boot/*` 直接读取只读 `initramfs`；对普通磁盘程序则通过受 `PFLAG_SERVICE` 门控注册的 `SYS_exec_bind` 端点（由 `vfsd` 承接），以内核盖戳 `sender_pid == 0` 的 `ipc_kcall` / `ipc_kcall_grant` 发送 `EXEC_OP_OPEN` / `EXEC_OP_READ` / `EXEC_OP_CLOSE`，按 4 KiB 页粒度流式装入新用户页表。
 
 ### 2. 纯内核 IPC、能力授权与数据面传输
-- **Endpoint + Capability 模型**：进程通过私有能力表持有端点权限（`CAP_R` / `CAP_W` / `CAP_GRANT_R` / `CAP_GRANT_W`）及不可伪造的 `badge`，仅支持按方向单调降权派生（`ipc_cap_mint`）；内核不维护任何静态业务服务端点表。
+- **Endpoint + Capability 模型**：进程通过私有能力表持有端点权限（`CAP_R` / `CAP_W` / `CAP_N` / `CAP_GRANT_R` / `CAP_GRANT_W`）及不可伪造的 `badge`，仅支持按方向单调降权派生（`ipc_cap_mint`）；其中 `CAP_W` 对应同步阻塞发送/调用，`CAP_N` 仅允许非阻塞 `ipc_notify`（用于下层向上层的异步事件通知，物理杜绝上行同步阻塞成环），内核不维护任何静态业务服务端点表。
 - **消息分离与无限制延迟应答**：请求与应答拆分为独立结构（无字段语义重载）；单线程或异步事件驱动服务（如 `vfsd`、`consoled`、`virtio_diskd`）借助基于调用方索引的 `rcvid` 支持任意并发调用方的乱序/延迟应答。
 - **数据面策略（明确不采用 `ipc_forward`）**：
   - 小标量与元数据结果直接走应答内联词返回；
