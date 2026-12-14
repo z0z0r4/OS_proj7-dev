@@ -4,8 +4,8 @@
 
 Run the narrowest verification tier that matches the change:
 
-- **Tier 0 (every code edit)**: Compile both targets via `make -C src ARCH=riscv kernel/kernel && make -C src ARCH=loongarch kernel/kernel`, and run `python3 .github/scripts/check_repo.py` (run `bash tests/check_env.sh` if toolchain setup changed).
-- **Tier 1 (subsystem or feature change)**: Run the matching focused QEMU suite on **both** architectures serially (`make <suite> && make run`, then `make loongarch_<suite> && make run`; note baseline targets are `test_baseline` and `loongarch_baseline`; other suites: `public_vfs`, `ext2`, `fat32`, `error`, `semantics`, `persist`, `smp`, `mount_lifecycle`, `remount_io`, `mount_storm`). For changes strictly confined to one architecture's HAL, you may iterate on that architecture first, then verify both before finishing.
+- **Tier 0 (every code edit)**: Compile both targets via `make -C src ARCH=riscv kernel/kernel && make -C src ARCH=loongarch kernel/kernel` (which also builds and embeds the 8 `/boot/*` core services into `initramfs`; add `fs.img` when modifying non-`/boot` user tools/tests), and run `python3 .github/scripts/check_repo.py` (run `bash tests/check_env.sh` if toolchain setup changed).
+- **Tier 1 (subsystem or feature change)**: Run the matching focused QEMU suite on **both** architectures serially (`make <suite> && make run`, then `make loongarch_<suite> && make run`; note baseline targets are `test_baseline` and `loongarch_baseline`; other suites: `microkernel`, `public_vfs`, `ext2`, `fat32`, `error`, `semantics`, `persist`, `smp`, `mount_lifecycle`, `remount_io`, `mount_storm`). Use `microkernel` for IPC, capability, FD/console, `bcache`, and service crash-recovery changes. For changes strictly confined to one architecture's HAL, you may iterate on that architecture first, then verify both before finishing.
 - **Tier 2 (pre-PR or milestone only)**: Full dual-architecture regression via `make verify-all`, plus `python3 test-xv6.py crash` inside `src/` when modifying logging or crash recovery.
 
 If only docs or comments changed, skip Tier 1 and Tier 2 unless requested. Build outputs are isolated per architecture under `build/<arch>/` (`build/riscv/`, `build/loongarch/`), while root `make <suite> && make run` shares `.last-test`/`.last-test-arch`, so run top-level test suites serially.
@@ -38,7 +38,8 @@ If only docs or comments changed, skip Tier 1 and Tier 2 unless requested. Build
 
 | File | Contains | When to Read |
 | :--- | :--- | :--- |
-| `docs/architecture/README.md` | Microkernel principles, current service topology, core mechanism boundaries, and migration direction | Before changing syscalls, IPC ABI, service boundaries, or recovery semantics |
-| `docs/baseline/README.md` | Verified baseline bugs (`bugs.md`), dual-arch QEMU/hardware landmines, and migration traps (`traps.md`) | Before debugging build/runtime failures or migrating subsystems to user space |
+| `docs/architecture/README.md` | Microkernel principles, service topology, IPC/capability/DMA isolation, `init` supervision & recovery contracts, and remaining evolution directions | Before changing syscalls, IPC ABI, device/DMA gates, service boundaries, or recovery semantics |
+| `docs/baseline/README.md` | Historical baseline audit (`bugs.md`), dual-arch QEMU/hardware landmines, and engineering traps (`traps.md`) | Before debugging dual-arch build/runtime/hardware failures or checking historical baseline constraints |
+| `docs/compliance.md` | Open-source license matrix and per-file third-party source inventory | When adding, removing, or importing source files or third-party tests |
 | `docs/AI_prompts/README.md` | Format and policy for recording engineering-significant AI prompts | When logging milestone prompts or adding a new prompt category |
-| `Makefile` | Top-level dual-arch test suite targets and `verify-all` pipeline | Before invoking unfamiliar QEMU suites or adding new test targets |
+| `Makefile` | Top-level dual-arch test suite targets (12 suites × 2 arches) and `verify-all` pipeline | Before invoking unfamiliar QEMU suites or adding new test targets |

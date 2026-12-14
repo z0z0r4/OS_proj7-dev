@@ -1,5 +1,7 @@
 # OS_proj7-dev 双架构与微内核重构工程陷阱手册（`traps.md`）
 
+> **历史锚点与现状说明**：本文档撰写于微内核拆分之前，锚定原始基线 `e5fcf65` / `4b1dda0`，文中出现的旧服务草拟名（如 `rs` / `blkdrvd` / `consdrvd`）在最终实现中已定型为 `/boot/init`、`virtio_diskd`、`uartd` + `consoled`。目前纯机制微内核、硬件级 DMA 静默与服务监管自愈已全部落地，本文档中的双架构硬件/并发陷阱仍作为长期工程红线保留，现行架构设计见 [微内核架构说明](../architecture/README.md)。
+
 本文档以仓库**原始未改动基线（`e5fcf65` / `4b1dda0`）**为审计对象，重构而成的**工程陷阱（Trap）专卷**。文档与姊妹篇 `bugs.md` 严格解耦：本卷不重复罗列单点代码缺陷，而是聚焦**双架构底层硬件差异、微内核化服务拆分（`rs` / `vfsd` / `xv6fsd` / `ext2d` / `fat32d` / `blkdrvd` / `consdrvd`）、并发与崩溃恢复语义耦合、极限压测资源预算以及构建测试流水线中的隐蔽工程红线**。
 
 ---
@@ -201,10 +203,10 @@
 
 ---
 
-## 七、微内核重构前架构红线 Checklist
+## 七、微内核重构架构红线 Checklist（已核验落实）
 
-* [ ] **地址空间与内存**：`vmfault_proc` 显式绑定目标 `proc` 且双架构统一返回纯物理地址；设备映射登记 `devmaps[]` 并以 `TRAPFRAME` 为锚点相对布局；修复 LoongArch64 `kfree()` 下界与 64 位 `PTE_NX`。
-* [ ] **中断与 DMA 安全**：内核 MMIO 改走 `DMWIN1`（SUC）；用户态中断采用 `Mask-on-Trap / Unmask-on-Ack` + 复检 + Watchdog；驱动退出先通过静态 PCI ECAM 清 `PCI_COMMAND_MASTER` 断 DMA 再归还 DMA 页。
-* [ ] **VFS 与 FS 拆分**：`vfsd` 独占挂载表、前置 `unlink` 挂载点校验并拦截挂载根 `..`；`mount_gen` 实现重启句柄失效（严禁路径重放）；`xv6fsd` 内部保留完整 WAL 落盘顺序。
-* [ ] **资源与并发隔离**：常驻服务总内存 < 8 MiB、热路径零动态分配、`rs` 预留独立进程槽并分离孤儿收养树；双架构开启 IPI 唤醒并消除 `ext2` 锁序反转与 `iput` 快路径竞态。
-* [ ] **验证链路可信**：扩大 `ext2.img` 解决 `tests/smp` 确定性失败；消除 `run_qemu_case.py` 与用户态工具的假阳性盲区；LoongArch64 运行时验收对齐 QEMU 8.2+。
+* [x] **地址空间与内存**：`vmfault_proc` 显式绑定目标 `proc` 且双架构统一返回纯物理地址（`src/kernel/uvm.c` 共享实现）；设备映射登记 `devmaps[]` / `pmem_maps[]` 并以 `TRAPFRAME` 为锚点相对布局；已修复 LoongArch64 `kfree()` 下界与 64 位 `PTE_NX`，并拦截 `DEV_MMIO_BASE+` 越界访问。
+* [x] **中断与 DMA 安全**：内核 MMIO 改走 `DMWIN1`（SUC）；用户态中断采用 `Mask-on-Trap / Unmask-on-Ack` + 复检 + 独占 `irq_grant`；`pmem_cleanup` / `sys_pmem_free` 已在双架构落实 `hal_dev_quiesce_dma()`（RISC-V VirtIO-MMIO 复位、LoongArch64 静态 PCI ECAM 清 `PCI_COMMAND_MASTER`），失败退化为 `do_free=0` 隔离。
+* [x] **VFS 与 FS 拆分**：`vfsd` 独占挂载表、前置 `unlink` 挂载点校验并拦截挂载根 `..`；严禁路径重放伪造一致性（重启后旧活跃挂载诚实失败，`xv6fsd` 支持随 `vfsd` 重启按 `client_pid` 重挂载与孤儿回收）；`xv6fsd` 内部保留完整 WAL 落盘顺序。
+* [x] **资源与并发隔离**：常驻服务热路径零动态分配、预留独立 `NPROC_SVC` 服务槽位、`/boot/init` 常驻监管与防 `kill(1)` 保护；双架构开启 IPI 唤醒并消除 `ext2` 锁序反转与 `iput` 快路径竞态。
+* [x] **验证链路可信**：已消除 `run_qemu_case.py` 与用户态工具的假阳性盲区，新增双架构 `microkernel` 套件，24 项双架构 QEMU 套件 + 全量 `usertests` + 双架构 `test-xv6.py crash` 持续对齐 QEMU 8.2+ 回归。

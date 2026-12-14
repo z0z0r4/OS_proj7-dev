@@ -1,18 +1,20 @@
 # xv6 Dual-Architecture Microkernel (`OS_proj7-dev`)
 
-面向 **RISC-V 64**（Sv39 / PLIC / VirtIO-MMIO）与 **LoongArch64**（4 级页表 / LS7A APIC + EXTIOI / VirtIO-PCI）双架构的 xv6 操作系统项目，在统一 HAL 与 VFS 之上支持 **xv6fs（含 WAL 日志）**、**ext2** 与 **FAT32（含 LFN）** 三种文件系统，并以微内核架构（用户态常驻文件系统/设备驱动服务、IPC 能力授权、服务故障隔离与自愈）为核心演进方向。
+面向 **RISC-V 64**（Sv39 / PLIC / VirtIO-MMIO）与 **LoongArch64**（4 级页表 / LS7A APIC + EXTIOI / VirtIO-PCI）双架构的 xv6 纯机制微内核操作系统项目，在用户态独立服务进程中支持 **xv6fs（含 WAL 日志）**、**ext2** 与 **FAT32（含 LFN）** 三种文件系统。内核已彻底清零文件系统、VFS、块缓存与常规外设驱动，由 7 个用户态常驻服务（`uartd` / `consoled` / `virtio_diskd` / `xv6fsd` / `ext2d` / `fat32d` / `vfsd`）配合能力化 IPC、双架构硬件级 DMA 静默与 `/boot/init` 运行期监管自愈提供完整 POSIX 文件系统语义与故障隔离能力。
 
 ## 目录结构
 
 ```text
 .
-├── src/                  # 操作系统核心源码、用户态程序、镜像制作工具与崩溃恢复脚本
-│   ├── kernel/           # 内核源码与双架构 HAL（含 arch/loongarch/）
-│   ├── user/             # 用户态基础工具、文件系统测试程序与 usertests
-│   ├── mkfs/             # xv6fs (mkfs) 与 FAT32 (mkfat32) 镜像生成工具
-│   ├── Makefile          # 双架构内核、用户程序与复合磁盘镜像构建脚本
+├── src/                  # 操作系统核心源码、用户态服务与工具、镜像制作工具与崩溃恢复脚本
+│   ├── kernel/           # 纯机制微内核源码与双架构 HAL（含 arch/loongarch/）
+│   ├── abi/              # 跨层平台无关协议头（blk/console/exec/fs/proc_hook/uart/vfs）
+│   ├── include/          # 共享文件系统/FD 类型与配额头文件
+│   ├── user/             # 核心常驻服务（init/vfsd/xv6fsd/ext2d/fat32d/virtio_diskd/consoled/uartd）、工具与测试程序
+│   ├── mkfs/             # xv6fs (mkfs)、FAT32 (mkfat32) 与 initramfs (mkcpio.py) 镜像生成工具
+│   ├── Makefile          # 双架构内核、initramfs、用户程序与复合磁盘镜像构建脚本
 │   └── test-xv6.py       # 自动化 QEMU 驱动与 WAL 崩溃恢复测试脚本
-├── tests/                # 11 套双架构自动化 QEMU 测试套件与通用判分器
+├── tests/                # 12 套双架构自动化 QEMU 测试套件与通用判分器
 │   ├── runner/           # 通用 QEMU 串口交互与断言运行器 (run_qemu_case.py)
 │   ├── check_env.sh      # 宿主工具链与 QEMU 环境自检脚本
 │   ├── run_all.sh        # 双架构常规测试套件串联回归脚本
@@ -99,6 +101,7 @@ python3 .github/scripts/check_repo.py
 | `mount_lifecycle` | `loongarch_mount_lifecycle` | 挂载/卸载生命周期边界 |
 | `remount_io` | `loongarch_remount_io` | 反复重挂载 I/O 一致性 |
 | `mount_storm` | `loongarch_mount_storm` | 高频挂载/卸载风暴压测 |
+| `microkernel` | `loongarch_microkernel` | IPC/能力、FD/终端、bcache 与服务崩溃自愈回归 |
 
 示例（准备镜像并运行单套测试）：
 
@@ -110,7 +113,7 @@ make loongarch_public_vfs && make run
 ### 3. 全量双架构回归与崩溃恢复
 
 ```bash
-# 全量双架构回归（环境检查 + 22 项 QEMU 套件 + 双架构完整 usertests）
+# 全量双架构回归（环境检查 + 24 项 QEMU 套件 + 双架构完整 usertests）
 make verify-all
 
 # WAL 日志与孤儿 inode 崩溃恢复测试
@@ -128,7 +131,7 @@ cd web && npm ci && npm test && npm run build
 
 ## 核心文档索引
 
-- **架构设计**：[`docs/architecture/README.md`](docs/architecture/README.md) — 双架构微内核服务拓扑、IPC/能力 ABI、用户态驱动与故障恢复契约
+- **架构设计**：[`docs/architecture/README.md`](docs/architecture/README.md) — 双架构纯机制微内核服务拓扑、IPC/能力与 DMA 隔离、运行期服务监管自愈及演进方向
 - **基线审计与工程陷阱**：[`docs/baseline/README.md`](docs/baseline/README.md) — 原始基线缺陷清单（[`bugs.md`](docs/baseline/bugs.md)）与重构陷阱手册（[`traps.md`](docs/baseline/traps.md)）
 - **开源合规与来源说明**：[`docs/compliance.md`](docs/compliance.md) — 开源协议体系、基线仓库锚点与逐文件第三方源码来源清单
 - **开发与验证规范**：[`AGENTS.md`](AGENTS.md) — 分层验证矩阵、仓库不变量与安全边界

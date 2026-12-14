@@ -34,9 +34,10 @@ Keep IPC transport clean, decoupled, and fault-isolated while enforcing strict s
 
 ## Verification
 
-Verify both kernel targets serially and run the repository static check (including kernel-IPC and shared-ABI purity):
+Verify both kernel targets serially, run the repository static check (including kernel-IPC and shared-ABI purity), and run the dual-architecture `microkernel` runtime suite (covering `ipctest`, `fdtest`, `constest`, `bcachetest`, `vfsrecovertest`, and 2× `svcrecovertest`):
 
 ```bash
 make -C src ARCH=riscv kernel/kernel && make -C src ARCH=loongarch kernel/kernel
 python3 .github/scripts/check_repo.py
+make microkernel && make run && make loongarch_microkernel && make run
 ```
