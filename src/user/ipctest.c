@@ -1173,10 +1173,38 @@ test_cap_grant_rw_supervisor_isolation(void)
   ASSERT_EQ(ipc_call(ncap, &req, &resp), EIPC_PERM, "CAP_N cannot call");
   ASSERT_EQ(ipc_close(ncap), EIPC_OK, "close ncap");
 
-  // Minting CAP_R from factory sees EIPC_DEAD immediately while no CAP_W exists.
+  // Minting CAP_R from factory sees EIPC_DEAD immediately while no CAP_W/CAP_N exists.
   int srv_eof = ipc_cap_mint(factory, CAP_R, 0);
   ASSERT_EQ(srv_eof >= 0, 1, "factory mints CAP_R");
   ASSERT_EQ(ipc_recv(srv_eof, &msg), EIPC_DEAD, "recv EIPC_DEAD with only GRANT_R|GRANT_W");
+
+  // Combined CAP_W | CAP_N counts once toward send_refs; closing it returns send_refs to 0.
+  int wn_cap = ipc_cap_mint(factory, CAP_W | CAP_N, 0);
+  ASSERT_EQ(wn_cap >= 0, 1, "factory mints CAP_W|CAP_N");
+  ASSERT_EQ(ipc_close(wn_cap), EIPC_OK, "close CAP_W|CAP_N");
+  ASSERT_EQ(ipc_recv(srv_eof, &msg), EIPC_DEAD, "recv EIPC_DEAD after closing CAP_W|CAP_N");
+
+  // Pure CAP_N producer keeps send_refs == 1 while alive and triggers EIPC_DEAD on close.
+  int n_only = ipc_cap_mint(factory, CAP_N, 0);
+  ASSERT_EQ(n_only >= 0, 1, "factory mints CAP_N producer");
+  int pid_n = fork();
+  if(pid_n == 0){
+    ipc_close(factory);
+    ipc_close(srv_eof);
+    pause(2);
+    ASSERT_EQ(ipc_notify(n_only, 0x55ULL), EIPC_OK, "CAP_N-only child notify");
+    pause(2);
+    ipc_close(n_only);
+    exit(0);
+  }
+  ASSERT_EQ(ipc_close(n_only), EIPC_OK, "parent close n_only");
+  ASSERT_EQ(ipc_recv(srv_eof, &msg), EIPC_OK, "recv woken by CAP_N-only child");
+  ASSERT_EQ(msg.tag, IPC_TAG_NOTIFY, "CAP_N-only notify tag");
+  ASSERT_EQ(msg.notify, 0x55ULL, "CAP_N-only notify bits");
+  ASSERT_EQ(ipc_recv(srv_eof, &msg), EIPC_DEAD, "recv EIPC_DEAD when last CAP_N closes");
+  int st_n = 0;
+  wait(&st_n);
+  ASSERT_EQ(st_n, 0, "CAP_N-only child exit");
   ASSERT_EQ(ipc_close(srv_eof), EIPC_OK, "close srv_eof");
 
   // Supervisor pattern (CAP_W | CAP_GRANT_R | CAP_GRANT_W): recv_refs == 0 when no live server exists.
