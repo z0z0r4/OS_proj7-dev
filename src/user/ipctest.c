@@ -17,7 +17,7 @@
 static void
 test_cap_permissions_and_badge(void)
 {
-  printf("[1/12] testing capability rights & unforgeable badges... ");
+  printf("[1/13] testing capability rights & unforgeable badges... ");
 
   int master = ipc_ep_create();
   if(master < 0){
@@ -80,7 +80,7 @@ test_cap_permissions_and_badge(void)
 static void
 test_sync_send_recv_eof(void)
 {
-  printf("[2/12] testing sync send/recv & no-sender EOF... ");
+  printf("[2/13] testing sync send/recv & no-sender EOF... ");
 
   int master = ipc_ep_create();
   int recv_only = ipc_cap_mint(master, CAP_R, 0);
@@ -134,7 +134,7 @@ test_sync_send_recv_eof(void)
 static void
 test_concurrent_rpc(void)
 {
-  printf("[3/12] testing 4-client concurrent RPC (ipc_call + ipc_reply_recv)... ");
+  printf("[3/13] testing 4-client concurrent RPC (ipc_call + ipc_reply_recv)... ");
 
   const int NCLIENTS = 4;
   const int NITER = 150;
@@ -230,7 +230,7 @@ test_concurrent_rpc(void)
 static void
 test_chained_three_tier_rpc(void)
 {
-  printf("[4/12] testing 3-tier chained RPC (App -> FS -> Disk)... ");
+  printf("[4/13] testing 3-tier chained RPC (App -> FS -> Disk)... ");
 
   int fs_ep = ipc_ep_create();
   int disk_ep = ipc_ep_create();
@@ -317,7 +317,7 @@ test_chained_three_tier_rpc(void)
 static void
 test_kill_and_crash_recovery(void)
 {
-  printf("[5/12] testing kill() queue unlink & server crash recovery... ");
+  printf("[5/13] testing kill() queue unlink & server crash recovery... ");
 
   // Part A: Kill a client blocked in BLOCKED_SEND, verify endpoint stays healthy
   int ep = ipc_ep_create();
@@ -387,7 +387,7 @@ test_kill_and_crash_recovery(void)
 static void
 test_async_notifications(void)
 {
-  printf("[6/12] testing async notifications (coalescing & wakeup)... ");
+  printf("[6/13] testing async notifications (coalescing & wakeup)... ");
 
   int ep = ipc_ep_create();
   int notify_cap = ipc_cap_mint(ep, CAP_N, 0);
@@ -443,7 +443,7 @@ test_async_notifications(void)
 static void
 test_deferred_multi_reply_and_aba(void)
 {
-  printf("[7/12] testing multi-caller rcvid (out-of-order, ABA & 18-caller fan-in)... ");
+  printf("[7/13] testing multi-caller rcvid (out-of-order, ABA & 18-caller fan-in)... ");
 
   // Part A: Receive 3 concurrent ipc_calls WITHOUT replying, then reply in reverse order
   int ep = ipc_ep_create();
@@ -602,7 +602,7 @@ test_deferred_multi_reply_and_aba(void)
 static void
 test_irq_routing_and_bench(void)
 {
-  printf("[8/12] testing IRQ bind/enable/ack/disable/unbind & RPC benchmark... ");
+  printf("[8/13] testing IRQ bind/enable/ack/disable/unbind & RPC benchmark... ");
 
   int ep = ipc_ep_create();
   const uint64 TIMER_BIT = (1ULL << 16);
@@ -754,7 +754,7 @@ test_irq_routing_and_bench(void)
 static void
 test_call_grant_multi_slot_and_fs_pipeline(void)
 {
-  printf("[9/12] testing ipc_call_grant multi-slot grants & nested FS read pipeline... ");
+  printf("[9/13] testing ipc_call_grant multi-slot grants & nested FS read pipeline... ");
 
   const uint LEN = 8192 + 373; // Spans 3 pages at unaligned offsets
   int ep = ipc_ep_create();
@@ -954,7 +954,7 @@ static char cow_shared_page[4096] __attribute__((aligned(4096)));
 static void
 test_ipc_grant_safety_cow_lazy_and_kill(void)
 {
-  printf("[10/12] testing ipc_grant guards, lazy sbrk, COW split & kill race... ");
+  printf("[10/13] testing ipc_grant guards, lazy sbrk, COW split & kill race... ");
 
   int ep = ipc_ep_create();
   int cli_cap = ipc_cap_mint(ep, CAP_W, 1);
@@ -1113,7 +1113,7 @@ test_ipc_grant_safety_cow_lazy_and_kill(void)
 static void
 test_cap_grant_rw_supervisor_isolation(void)
 {
-  printf("[11/12] testing CAP_GRANT_R/W zero-R/W refs, early crash EIPC_DEAD & notify reset... ");
+  printf("[11/13] testing CAP_GRANT_R/W zero-R/W refs, early crash EIPC_DEAD & notify reset... ");
 
   int raw = ipc_ep_create();
   if(raw < 0){
@@ -1274,7 +1274,7 @@ test_cap_grant_rw_supervisor_isolation(void)
 static void
 test_ipc_grant_cap_zero_temp_cap_r(void)
 {
-  printf("[12/12] testing ipc_grant_cap direct delivery without temporary CAP_R... ");
+  printf("[12/13] testing ipc_grant_cap direct delivery without temporary CAP_R... ");
 
   // Target service endpoint held by supervisor as CAP_W | CAP_GRANT_R | CAP_GRANT_W (no CAP_R).
   int raw = ipc_ep_create();
@@ -1418,9 +1418,217 @@ test_ipc_grant_cap_zero_temp_cap_r(void)
   printf("OK\n");
 }
 
-int
-main(void)
+static void
+fmt_u64_hex(uint64 v, char out[17])
 {
+  static const char hex[] = "0123456789abcdef";
+  for(int i = 0; i < 16; i++)
+    out[15 - i] = hex[(v >> (i * 4)) & 0xf];
+  out[16] = '\0';
+}
+
+static uint64
+parse_u64_hex(const char *s)
+{
+  uint64 v = 0;
+  for(int i = 0; s[i] != '\0'; i++){
+    char c = s[i];
+    uint d = 0;
+    if(c >= '0' && c <= '9')
+      d = (uint)(c - '0');
+    else if(c >= 'a' && c <= 'f')
+      d = (uint)(c - 'a' + 10);
+    else if(c >= 'A' && c <= 'F')
+      d = (uint)(c - 'A' + 10);
+    else
+      break;
+    v = (v << 4) | d;
+  }
+  return v;
+}
+
+static void
+fmt_int_dec(int val, char out[12])
+{
+  char tmp[12];
+  int n = 0;
+  if(val <= 0){
+    out[0] = '0';
+    out[1] = '\0';
+    return;
+  }
+  while(val > 0){
+    tmp[n++] = (char)('0' + (val % 10));
+    val /= 10;
+  }
+  for(int i = 0; i < n; i++)
+    out[i] = tmp[n - 1 - i];
+  out[n] = '\0';
+}
+
+static int
+run_kexec_helper(uint64 stale_rcvid, int srv_r, int grant_src)
+{
+  char leak[32];
+  memset(leak, 0, sizeof(leak));
+
+  // Every post-exec attempt to reuse a pre-exec rcvid must fail with EIPC_DEAD.
+  ASSERT_EQ(ipc_grant_read(stale_rcvid, 0, leak, 0, 19), EIPC_DEAD,
+            "post-exec stale rcvid grant_read rejected");
+  ASSERT_EQ(ipc_grant_write(stale_rcvid, 0, 0, "HIJACKED_POST_EXEC!", 19), EIPC_DEAD,
+            "post-exec stale rcvid grant_write rejected");
+  ASSERT_EQ(ipc_grant_cap(stale_rcvid, grant_src, CAP_W, 0), EIPC_DEAD,
+            "post-exec stale rcvid grant_cap rejected");
+
+  struct ipc_reply_msg srep;
+  memset(&srep, 0, sizeof(srep));
+  srep.status = 777;
+  ASSERT_EQ(ipc_reply(stale_rcvid, &srep), EIPC_DEAD,
+            "post-exec stale rcvid reply rejected");
+
+  // Pre-exec IRQ_TIMER route bound to srv_r must have been detached on commit.
+  ASSERT_EQ(irq_ack(IRQ_TIMER, srv_r), EIPC_INVAL,
+            "pre-exec IRQ_TIMER route detached across exec");
+  ASSERT_EQ(irq_bind(IRQ_TIMER, srv_r, 1ULL << 4), EIPC_OK,
+            "IRQ_TIMER re-bindable after exec teardown");
+  ASSERT_EQ(irq_unbind(IRQ_TIMER, srv_r), EIPC_OK,
+            "IRQ_TIMER clean unbind after rebind");
+
+  // Retained capability slots remain valid for fresh post-exec RPCs.
+  struct ipc_request_msg nreq;
+  memset(&nreq, 0, sizeof(nreq));
+  ASSERT_EQ(ipc_recv(srv_r, &nreq), EIPC_OK, "post-exec recv on retained CAP_R");
+  ASSERT_EQ(nreq.tag, 0xCAFE5AFEULL, "post-exec fresh RPC tag");
+  memset(&srep, 0, sizeof(srep));
+  srep.status = 0x5AFE;
+  ASSERT_EQ(ipc_reply(nreq.rcvid, &srep), EIPC_OK, "post-exec reply on fresh rcvid");
+
+  ASSERT_EQ(ipc_close(grant_src), EIPC_OK, "post-exec close grant_src");
+  ASSERT_EQ(ipc_close(srv_r), EIPC_OK, "post-exec close srv_r");
+  exit(0);
+}
+
+// 13. Test kexec() IPC state teardown: failed exec preserves pending RPC,
+//     committed exec fails BLOCKED_REPLY callers with EIPC_DEAD, invalidates
+//     smuggled rcvids/grants, and detaches pre-exec IRQ routes while keeping
+//     retained capability slots functional for the new image.
+static void
+test_kexec_ipc_teardown(void)
+{
+  printf("[13/13] testing kexec() BLOCKED_REPLY cancellation & stale-rcvid rejection... ");
+
+  int raw = ipc_ep_create();
+  ASSERT_EQ(raw >= 0, 1, "create kexec test ep");
+  int srv_r = ipc_cap_mint(raw, CAP_R, 0);
+  int cli_w = ipc_cap_mint(raw, CAP_W, 0x707ULL);
+  int grant_src = ipc_cap_mint(raw, CAP_GRANT_W, 0);
+  ASSERT_EQ(srv_r >= 0 && cli_w >= 0 && grant_src >= 0, 1, "mint kexec caps");
+  ASSERT_EQ(ipc_close(raw), EIPC_OK, "close raw kexec ep");
+
+  int pid = fork();
+  ASSERT_EQ(pid >= 0, 1, "fork kexec server");
+  if(pid == 0){
+    ipc_close(cli_w);
+
+    // Phase A: a failed exec() before commit must NOT disturb an active RPC.
+    struct ipc_request_msg req1;
+    memset(&req1, 0, sizeof(req1));
+    ASSERT_EQ(ipc_recv(srv_r, &req1), EIPC_OK, "recv before failed exec");
+    ASSERT_EQ(req1.tag, 1ULL, "phase A tag");
+
+    char *bad_argv[] = { "no_such_bin", 0 };
+    ASSERT_EQ(exec("/__no_such_kexec_target__", bad_argv), -1, "nonexistent exec fails");
+
+    char tmp[32];
+    memset(tmp, 0, sizeof(tmp));
+    ASSERT_EQ(ipc_grant_read(req1.rcvid, 0, tmp, 0, 19), EIPC_OK,
+              "grant_read survives failed exec");
+    ASSERT_EQ(strcmp(tmp, "BEFORE_FAILED_EXEC"), 0,
+              "grant_read payload intact after failed exec");
+    ASSERT_EQ(ipc_grant_write(req1.rcvid, 0, 0, "AFTER_FAILED_EXEC!", 19), EIPC_OK,
+              "grant_write survives failed exec");
+    struct ipc_reply_msg rep1;
+    memset(&rep1, 0, sizeof(rep1));
+    rep1.status = 111;
+    ASSERT_EQ(ipc_reply(req1.rcvid, &rep1), EIPC_OK, "reply survives failed exec");
+
+    // Phase B: bind IRQ_TIMER, accept a second RPC with memory grants, then
+    // exec("ipctest", ...) without replying or unbinding IRQ_TIMER.
+    ASSERT_EQ(irq_bind(IRQ_TIMER, srv_r, 1ULL << 3), EIPC_OK, "pre-exec bind IRQ_TIMER");
+    ASSERT_EQ(irq_enable(IRQ_TIMER, srv_r), EIPC_OK, "pre-exec enable IRQ_TIMER");
+
+    struct ipc_request_msg req2;
+    for(;;){
+      memset(&req2, 0, sizeof(req2));
+      ASSERT_EQ(ipc_recv(srv_r, &req2), EIPC_OK, "recv before committed exec");
+      if(req2.tag == IPC_TAG_NOTIFY)
+        continue;
+      break;
+    }
+    ASSERT_EQ(req2.tag, 2ULL, "phase B tag");
+
+    char rcvid_hex[17], srv_dec[12], grant_dec[12];
+    fmt_u64_hex(req2.rcvid, rcvid_hex);
+    fmt_int_dec(srv_r, srv_dec);
+    fmt_int_dec(grant_src, grant_dec);
+    char *eargv[] = { "ipctest", "--kexec-helper", rcvid_hex, srv_dec, grant_dec, 0 };
+    exec("ipctest", eargv);
+    printf("FAIL: exec ipctest unexpectedly failed\n");
+    exit(1);
+  }
+
+  ASSERT_EQ(ipc_close(srv_r), EIPC_OK, "parent close srv_r");
+  ASSERT_EQ(ipc_close(grant_src), EIPC_OK, "parent close grant_src");
+
+  struct ipc_request_msg req;
+  struct ipc_reply_msg resp;
+
+  // Phase A caller check.
+  char buf1[32] = "BEFORE_FAILED_EXEC";
+  struct ipc_grant g1 = { (uint64)buf1, 19, IPC_GRANT_R | IPC_GRANT_W };
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = 1;
+  ASSERT_EQ(ipc_call_grant(cli_w, &req, &resp, &g1, 1), EIPC_OK,
+            "RPC succeeds when server exec fails before commit");
+  ASSERT_EQ(resp.status, 111, "phase A reply status");
+  ASSERT_EQ(strcmp(buf1, "AFTER_FAILED_EXEC!"), 0, "phase A grant write visible");
+
+  // Phase B caller check: BLOCKED_REPLY must unblock with EIPC_DEAD on server
+  // exec(), and caller memory must remain strictly untouched.
+  char secret[32] = "SECRET_CALLER_DATA";
+  struct ipc_grant g2 = { (uint64)secret, 19, IPC_GRANT_R | IPC_GRANT_W };
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = 2;
+  ASSERT_EQ(ipc_call_grant(cli_w, &req, &resp, &g2, 1), EIPC_DEAD,
+            "BLOCKED_REPLY caller woken with EIPC_DEAD on server exec");
+  ASSERT_EQ(strcmp(secret, "SECRET_CALLER_DATA"), 0,
+            "caller grant buffer untouched across server exec");
+
+  // Post-exec server image still owns retained srv_r and serves fresh RPCs.
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = 0xCAFE5AFEULL;
+  ASSERT_EQ(ipc_call(cli_w, &req, &resp), EIPC_OK, "fresh RPC to post-exec server");
+  ASSERT_EQ(resp.status, 0x5AFE, "post-exec server reply status");
+
+  ASSERT_EQ(ipc_close(cli_w), EIPC_OK, "close cli_w");
+  int st = 0;
+  wait(&st);
+  ASSERT_EQ(st, 0, "kexec helper exit status");
+  printf("OK\n");
+}
+
+int
+main(int argc, char *argv[])
+{
+  if(argc == 5 && strcmp(argv[1], "--kexec-helper") == 0){
+    return run_kexec_helper(parse_u64_hex(argv[2]),
+                            atoi(argv[3]),
+                            atoi(argv[4]));
+  }
+
   printf("=== xv6 Microkernel IPC Test Suite ===\n");
   test_cap_permissions_and_badge();
   test_sync_send_recv_eof();
@@ -1434,6 +1642,7 @@ main(void)
   test_ipc_grant_safety_cow_lazy_and_kill();
   test_cap_grant_rw_supervisor_isolation();
   test_ipc_grant_cap_zero_temp_cap_r();
+  test_kexec_ipc_teardown();
   printf("=== ALL IPC TESTS PASSED! ===\n");
   exit(0);
 }

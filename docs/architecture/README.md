@@ -103,7 +103,7 @@ flowchart TB
 
 ### 7. `/boot/init` 运行期服务监管与诚实故障自愈
 - **PID 1 常驻监管与防杀保护**：内核 `kkill()` 显式拒绝用户态杀死 `initproc`（PID 1），保障系统监管者自身不被误杀；`/boot/init` 在常驻 `wait()` 主循环中按服务 PID 追踪全部 7 个常驻服务，监测到任一服务异常退出时从只读 `/boot/*` 原位重启，重新授予所需 IRQ 与最小权限能力，并等待 `PING` 握手成功后恢复服务。
-- **安全退出序与 Crash-Loop 退避熔断**：内核 `kexit()` 严格按 `do_proc_hook_unregister` / `exec_unbind_pid` → `ipc_proc_exit` → `proc_notify_exit` → `irq_proc_exit` → `pmem_cleanup` → `devmap_cleanup` 顺序回收资源，彻底消除崩溃服务与 `proc_hook` 订阅者之间的 AB-BA 死锁及硬件资源泄漏。`init` 内置快速崩溃窗口检测（`SVC_RAPID_WINDOW_TICKS = 50`、`SVC_MAX_RAPID_RESTARTS = 5`）与线性退避；若服务陷入崩溃循环或重启失败，`init` 关闭其监管端点句柄并输出诊断，防止无限自旋。
+- **统一镜像/退出清理序与 Crash-Loop 退避熔断**：内核将“当前执行镜像级 IPC 状态清理”与“进程级能力表销毁”正交拆分为 `proc_clear_ipc_image(p)`（依次执行 `do_proc_hook_unregister`、`exec_unbind_pid` 与 `ipc_proc_clear_image` 唤醒 `BLOCKED_REPLY` 调用方及解绑独占接收端 IRQ 路由）和 `ipc_proc_close_caps(p)`——`kexec()` 提交新镜像时仅调前者，`kexit()` 先后组合两者再按 `proc_notify_exit` → `irq_proc_exit` → `pmem_cleanup` → `devmap_cleanup` 回收进程级资源，彻底消除崩溃或 `exec` 替换服务与 `proc_hook` 订阅者之间的 AB-BA 死锁、悬空 `rcvid` 及硬件资源泄漏。`init` 内置快速崩溃窗口检测（`SVC_RAPID_WINDOW_TICKS = 50`、`SVC_MAX_RAPID_RESTARTS = 5`）与线性退避；若服务陷入崩溃循环或重启失败，`init` 关闭其监管端点句柄并输出诊断，防止无限自旋。
 - **诚实故障恢复边界（绝不静默重放半截写操作）**：
   - 无持久会话状态的底层服务（`uartd`、`consoled`、`virtio_diskd`）在既有端点上透明自愈，内核保证重启前完成 IRQ 回收与硬件 DMA 静默；
   - 独立文件系统后端（`xv6fsd`、`ext2d`、`fat32d`）崩溃隔离互不影响（例如 `fat32d` 崩溃期间 `xv6fsd` 与 `ext2d` 保持正常服务）；对已挂载期间崩溃的非根卷后端，旧挂载句柄诚实失败而不伪造一致性，执行 `umount` + 重新 `mount` 即可恢复；
