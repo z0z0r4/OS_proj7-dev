@@ -59,7 +59,7 @@ flowchart TB
 ```
 
 - **严格单向依赖（DAG）**：上层服务通过同步 `ipc_call` / `ipc_call_grant` 调用下层（`vfsd` → `xv6fsd` / `ext2d` / `fat32d` → `virtio_diskd`，以及 `vfsd` / `xv6fsd` → `consoled` → `uartd`），下层仅通过持有正交 `CAP_N` 权限的非阻塞 `ipc_notify` 向上层投递异步就绪事件；文件系统后端绝不持有 `CAP_VFSD` 或反向回调 `vfsd`，从根源上消除跨服务循环调用死锁。
-- **最小权限能力装配与监管端点保活**：`/boot/init` 创建 7 个服务端点后，立即降权保留私有的监管句柄（`CAP_W | CAP_GRANT_R | CAP_GRANT_W`，**绝不保留 `CAP_R`**）并关闭原始 `CAP_ALL` 句柄——既保证服务崩溃瞬间 `ep->recv_refs` 立刻归零（唤醒阻塞调用方快速返回 `EIPC_DEAD`），又使重启后的新实例无缝复用既有端点。拉起或重启每个服务时，`init` 通过一次性引导端点配合 `ipc_call_caps` + `ipc_grant_cap` 向子服务注入最小权限与分区 `badge`（跨 `fork_svc()` 零临时 `CAP_R`）；拉起 `sh` 前会剥离全部监管句柄，普通用户进程仅继承连接 `vfsd` 的发送能力（槽位 15 `CAP_VFSD`），无法绕过 `vfsd` 直接访问任何文件系统后端、块驱动或硬件资源。
+- **最小权限能力装配与监管端点保活**：`/boot/init` 通过 `ipc_ep_create()` 创建 7 个纯控制面工厂端点（`CAP_GRANT_R | CAP_GRANT_W`），派生并私自保留监管句柄（`CAP_W | CAP_GRANT_R | CAP_GRANT_W`，**绝不持有 `CAP_R`**）——既保证服务崩溃关闭唯一 `CAP_R` 的瞬间 `ep->receiver` 立刻清空、`ep->receiver_epoch` 归零（唤醒阻塞调用方快速返回 `EIPC_DEAD` 并使旧内核绑定失效），又依靠 `ep->refcnt > 0` 使重启后的新实例无缝接管既有端点并推进新代次。拉起或重启每个服务时，`init` 通过一次性引导端点配合 `ipc_call_caps` + `ipc_grant_cap` 向子服务直接注入唯一的 `CAP_R` 与下游最小权限 `CAP_W` / `CAP_N`（跨 `fork` / `fork_svc` 零 `CAP_R` 与 `CAP_GRANT_*` 继承）；普通用户进程跨 `fork()` 天然只继承连接 `vfsd` 的纯发送能力（槽位 15 `CAP_VFSD`），无法绕过 `vfsd` 直接访问任何文件系统后端、块驱动或硬件资源。
 
 ---
 
@@ -67,13 +67,13 @@ flowchart TB
 
 ### 1. 只读内存引导（`initramfs`）与内核零文件抽象 ELF 流装载
 - **只读 `initramfs` 自举**：采用标准 SVR4 `cpio (newc)` 归档嵌入内核 `.rodata`，常驻对应 `/boot/*`（打包 `init`、`uartd`、`consoled`、`virtio_diskd`、`xv6fsd`、`ext2d`、`fat32d`、`vfsd` 共 8 个核心 ELF），不依赖任何磁盘驱动即可完成全部核心服务自举，并为运行期服务崩溃重启提供不可篡改的内存镜像源。
-- **抽象 ELF 字节流装载（`exec.c` + `src/abi/exec_abi.h`）**：内核完全移除磁盘 inode、目录与 VFS 概念，`kexec` 通过统一的 `elf_source` 字节流接口构建新页表：对 `/boot/*` 直接读取只读 `initramfs`；对普通磁盘程序则通过受 `PFLAG_SERVICE` 门控注册的 `SYS_exec_bind` 端点（由 `vfsd` 承接），以内核盖戳 `sender_pid == 0` 的 `ipc_kcall` / `ipc_kcall_grant` 发送 `EXEC_OP_OPEN` / `EXEC_OP_READ` / `EXEC_OP_CLOSE`，按 4 KiB 页粒度流式装入新用户页表；`vfsd` 退出时由 `exec_unbind_pid()` 自动解绑，重启后的新 `vfsd` 重新绑定。
+- **抽象 ELF 字节流装载（`exec.c` + `src/abi/exec_abi.h`）**：内核完全移除磁盘 inode、目录与 VFS 概念，`kexec` 通过统一的 `elf_source` 字节流接口构建新页表：对 `/boot/*` 直接读取只读 `initramfs`；对普通磁盘程序则通过受 `PFLAG_SERVICE` 门控注册的 `SYS_exec_bind` 端点（由 `vfsd` 承接并绑定其当前 `receiver_epoch`），以内核盖戳 `sender_pid == 0` 的 `ipc_kcall` / `ipc_kcall_grant` 发送 `EXEC_OP_OPEN` / `EXEC_OP_READ` / `EXEC_OP_CLOSE`，按 4 KiB 页粒度流式装入新用户页表；`vfsd` 退出或执行 `kexec` 时自动解绑并推进代次，确保跨重启在途流装载立即以 `EIPC_DEAD` 中止而不串文件，重启后的新 `vfsd` 重新绑定。
 
 ### 2. 纯内核 IPC、能力授权与数据面传输
-- **Endpoint + Capability 正交分权模型**：进程通过私有能力表持有端点权限（`CAP_R` / `CAP_W` / `CAP_N` / `CAP_GRANT_R` / `CAP_GRANT_W`）及不可伪造的 `badge`，仅支持按方向单调降权派生（`ipc_cap_mint`）：
-  - `CAP_GRANT_R` 与 `CAP_GRANT_W` 拆分，使监管者保留派生能力时不抬高端点 `recv_refs`；
-  - `CAP_W` 对应同步阻塞发送/调用，`CAP_N` 仅允许非阻塞 `ipc_notify`（独立计入 `send_refs`，用于下层向上层的异步事件通知，物理杜绝上行同步阻塞成环）；
-  - 跨进程能力注入采用调用方显式 opt-in 机制（`ipc_call_caps` 声明接收配额 + 服务端 `ipc_grant_cap` 派生注入，并显式拒绝非可中断 `ipc_kcall`），内核不维护任何静态业务服务端点表。
+- **Endpoint + Capability 正交分权与唯一接收权模型**：进程通过私有能力表持有端点权限（数据面 `CAP_R` / `CAP_W` / `CAP_N` 与控制面 `CAP_GRANT_R` / `CAP_GRANT_W`）及不可伪造的 `badge`：
+  - **纯控制面工厂与唯一 `CAP_R`**：`ipc_ep_create()` 返回纯控制面句柄 `CAP_GRANT_R | CAP_GRANT_W`（仅计入 `ep->refcnt` 保住端点槽位跨重启不释放，不占用接收者或 `send_refs`）；每个端点全系统同一时刻最多只允许存在 **1 个** `CAP_R`（绑定唯一 `ep->receiver` 与全局单调递增的 `ep->receiver_epoch`，有剩余 `CAP_R` 时重复签发返回 `EIPC_BUSY`），在唯一 `CAP_R` 关闭或接收进程执行 `kexec()` 切换镜像时立即推进/清空 `receiver_epoch` 并清理旧 `BLOCKED_REPLY`、定向 `ipc_kcall` 与中断路由，彻底杜绝跨服务重启的 ABA 串台；
+  - **数据面正交与 Badge 单调性**：`CAP_W` 对应同步阻塞发送/调用，`CAP_N` 仅允许非阻塞 `ipc_notify`（均计入 `send_refs`，下层向上层仅持 `CAP_N` 物理杜绝上行同步阻塞成环）；`CAP_R` 与 `CAP_GRANT_R` 强制 `badge == 0`，仅 `badge == 0` 的 `CAP_GRANT_W` 可盖上新身份戳，已带非零 `badge` 的句柄严禁改戳；
+  - **`fork()` 最小权限继承与显式 `ipc_grant_cap` 注入**：`fork()` 仅复制纯数据面发送/通知能力（`CAP_W` / `CAP_N`），`CAP_R` 与 `CAP_GRANT_R` / `CAP_GRANT_W` 一律不跨 `fork()` 继承；跨进程能力授予采用调用方显式 opt-in 机制（`ipc_call_caps` 声明接收配额 + 服务端 `ipc_grant_cap` 派生注入，并显式拒绝非可中断 `ipc_kcall`），内核不维护任何静态业务服务端点表。
 - **消息分离、无限制延迟应答与循环合并**：请求与应答拆分为独立固定宽度结构（无字段语义重载）；单线程或异步事件驱动服务（如 `vfsd`、`consoled`、`virtio_diskd`）借助基于调用方索引的 `rcvid` 支持任意并发调用方的乱序/延迟应答；全部常驻服务通过共享头文件 `src/user/ipc_loop.h` 将同步/异步应答与下次接收合并为单次 `ipc_reply_recv` 陷入，压缩高频多跳 IPC 陷入开销。
 - **数据面策略（明确不采用 `ipc_forward`）**：
   - 小标量与元数据结果直接走应答内联词返回；
@@ -103,7 +103,7 @@ flowchart TB
 
 ### 7. `/boot/init` 运行期服务监管与诚实故障自愈
 - **PID 1 常驻监管与防杀保护**：内核 `kkill()` 显式拒绝用户态杀死 `initproc`（PID 1），保障系统监管者自身不被误杀；`/boot/init` 在常驻 `wait()` 主循环中按服务 PID 追踪全部 7 个常驻服务，监测到任一服务异常退出时从只读 `/boot/*` 原位重启，重新授予所需 IRQ 与最小权限能力，并等待 `PING` 握手成功后恢复服务。
-- **统一镜像/退出清理序与 Crash-Loop 退避熔断**：内核将“当前执行镜像级 IPC 状态清理”与“进程级能力表销毁”正交拆分为 `proc_clear_ipc_image(p)`（依次执行 `do_proc_hook_unregister`、`exec_unbind_pid` 与 `ipc_proc_clear_image` 唤醒 `BLOCKED_REPLY` 调用方及解绑独占接收端 IRQ 路由）和 `ipc_proc_close_caps(p)`——`kexec()` 提交新镜像时仅调前者，`kexit()` 先后组合两者再按 `proc_notify_exit` → `irq_proc_exit` → `pmem_cleanup` → `devmap_cleanup` 回收进程级资源，彻底消除崩溃或 `exec` 替换服务与 `proc_hook` 订阅者之间的 AB-BA 死锁、悬空 `rcvid` 及硬件资源泄漏。`init` 内置快速崩溃窗口检测（`SVC_RAPID_WINDOW_TICKS = 50`、`SVC_MAX_RAPID_RESTARTS = 5`）与线性退避；若服务陷入崩溃循环或重启失败，`init` 关闭其监管端点句柄并输出诊断，防止无限自旋。
+- **统一镜像/退出清理序与 Crash-Loop 退避熔断**：内核将“当前执行镜像级 IPC 状态清理”与“进程级能力表销毁”正交拆分为 `proc_clear_ipc_image(p)`（依次执行 `do_proc_hook_unregister`、`exec_unbind_pid` 与 `ipc_proc_clear_image` 唤醒 `BLOCKED_REPLY` 调用方、推进保留 `CAP_R` 的 `receiver_epoch` 及解绑旧代次 IRQ 路由）和 `ipc_proc_close_caps(p)`——`kexec()` 提交新镜像时仅调前者，`kexit()` 先后组合两者再按 `proc_notify_exit` → `irq_proc_exit` → `pmem_cleanup` → `devmap_cleanup` 回收进程级资源，彻底消除崩溃或 `exec` 替换服务与 `proc_hook` 订阅者之间的 AB-BA 死锁、悬空 `rcvid` 及硬件资源泄漏。`init` 内置快速崩溃窗口检测（`SVC_RAPID_WINDOW_TICKS = 50`、`SVC_MAX_RAPID_RESTARTS = 5`）与线性退避；若服务陷入崩溃循环或重启失败，`init` 关闭其监管端点句柄并输出诊断，防止无限自旋。
 - **诚实故障恢复边界（绝不静默重放半截写操作）**：
   - 无持久会话状态的底层服务（`uartd`、`consoled`、`virtio_diskd`）在既有端点上透明自愈，内核保证重启前完成 IRQ 回收与硬件 DMA 静默；
   - 独立文件系统后端（`xv6fsd`、`ext2d`、`fat32d`）崩溃隔离互不影响（例如 `fat32d` 崩溃期间 `xv6fsd` 与 `ext2d` 保持正常服务）；对已挂载期间崩溃的非根卷后端，旧挂载句柄诚实失败而不伪造一致性，执行 `umount` + 重新 `mount` 即可恢复；

@@ -38,9 +38,9 @@ static const char *svc_names[SVC_COUNT] = {
 // Crash-loop protection: if a service restarts more than SVC_MAX_RAPID_RESTARTS
 // times within SVC_RAPID_WINDOW_TICKS, stop restarting and close init's
 // supervisor capability (CAP_W | CAP_GRANT_R | CAP_GRANT_W) on its endpoint.
-// Because init never holds CAP_R on service endpoints, ep->recv_refs already
-// drops to 0 immediately whenever a service exits, failing callers fast with
-// EIPC_DEAD instead of hanging in sendq.
+// Because CAP_R is globally unique to the live service process (never held by
+// init), ep->receiver clears immediately whenever a service exits, failing
+// callers fast with EIPC_DEAD instead of hanging in sendq.
 #define SVC_RAPID_WINDOW_TICKS 50
 #define SVC_MAX_RAPID_RESTARTS 5
 
@@ -416,9 +416,9 @@ launch_service_by_id(enum svc_id id)
 //   init's own console stdio and future shells, while pre-existing FDs held
 //   by already-running user processes are invalidated by design.
 // - Because init retains only CAP_W | CAP_GRANT_R | CAP_GRANT_W (never CAP_R)
-//   on svc_eps[], ep->recv_refs drops to 0 immediately when a service exits,
-//   waking queued senders and wait_service_ping() with EIPC_DEAD instead of
-//   blocking in sendq.
+//   on svc_eps[], ep->receiver clears immediately when a service exits and
+//   ep->receiver_epoch advances on restart, waking queued senders with
+//   EIPC_DEAD and invalidating stale kernel bindings without freeing ep.
 // - If a service crash-loops or fails to respawn, init closes its retained
 //   supervisor capability so no further restarts occur.
 static void
@@ -484,8 +484,8 @@ bootstrap_core_services(void)
     svc_crash_streak[i] = 0;
     if(raw < 0)
       return -1;
-    // Drop CAP_R before retaining the supervisor handle so ep->recv_refs tracks
-    // live service receivers only; keep CAP_W so resident daemons keep send_refs > 0
+    // ipc_ep_create() returns pure CAP_GRANT_R | CAP_GRANT_W (ep->receiver == 0);
+    // mint CAP_W | CAP_GRANT_R | CAP_GRANT_W so resident daemons keep send_refs > 0
     // across boot / upstream restarts and init can ping them directly.
     svc_eps[i] = ipc_cap_mint(raw, CAP_W | CAP_GRANT_R | CAP_GRANT_W, 0);
     ipc_close(raw);

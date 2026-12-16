@@ -524,22 +524,52 @@ test_ipc_backend(void)
   int ep = ipc_ep_create();
   if(ep < 0)
     fail("ipc_ep_create failed");
-  int srv_cap = ipc_cap_mint(ep, CAP_R, 0);
   int cli_cap = ipc_cap_mint(ep, CAP_W, BLK_VOL_RAW);
-  ipc_close(ep);
-  if(srv_cap < 0 || cli_cap < 0)
-    fail("ipc_cap_mint failed");
+  if(cli_cap < 0)
+    fail("ipc_cap_mint cli_cap failed");
+
+  int boot_raw = ipc_ep_create();
+  if(boot_raw < 0)
+    fail("ipc_ep_create boot_raw failed");
+  int boot_srv = ipc_cap_mint(boot_raw, CAP_R, 0);
+  int boot_cli = ipc_cap_mint(boot_raw, CAP_W, 0);
+  ipc_close(boot_raw);
+  if(boot_srv < 0 || boot_cli < 0)
+    fail("ipc_cap_mint boot caps failed");
 
   int pid = fork();
   if(pid < 0)
     fail("fork failed");
   if(pid == 0){
     ipc_close(cli_cap);
-    mock_blk_server(srv_cap);
+    struct ipc_request_msg hreq;
+    struct ipc_reply_msg hrep;
+    memset(&hreq, 0, sizeof(hreq));
+    memset(&hrep, 0, sizeof(hrep));
+    hreq.tag = 1;
+    if(ipc_call_caps(boot_cli, &hreq, &hrep, 1) != EIPC_OK || hrep.status < 0)
+      exit(1);
+    ipc_close(boot_cli);
+    mock_blk_server(hrep.status);
   }
 
+  ipc_close(boot_cli);
+  struct ipc_request_msg hreq;
+  struct ipc_reply_msg hrep;
+  memset(&hreq, 0, sizeof(hreq));
+  memset(&hrep, 0, sizeof(hrep));
+  if(ipc_recv(boot_srv, &hreq) != EIPC_OK || hreq.rcvid == 0)
+    fail("boot_srv handshake recv failed");
+  int granted_srv = ipc_grant_cap(hreq.rcvid, ep, CAP_R, 0);
+  ipc_close(ep);
+  if(granted_srv < 0)
+    fail("ipc_grant_cap CAP_R failed");
+  hrep.status = granted_srv;
+  if(ipc_reply(hreq.rcvid, &hrep) != EIPC_OK)
+    fail("boot_srv handshake reply failed");
+  ipc_close(boot_srv);
+
   // Parent acts as FS service using bcache_init(..., cli_cap).
-  ipc_close(srv_cap);
 
   struct bcache bc;
   if(bcache_init(&bc, g_bufs, CACHE_SLOTS, cli_cap) != 0)

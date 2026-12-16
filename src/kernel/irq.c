@@ -354,8 +354,13 @@ sys_irq_bind(void)
 
   acquire(&irq_lock);
   if(irq_routes[irq].active){
-    release(&irq_lock);
-    return EIPC_BUSY;
+    if(ipc_ep_epoch_alive(irq_routes[irq].ep, irq_routes[irq].ep_gen)){
+      release(&irq_lock);
+      return EIPC_BUSY;
+    }
+    // Reap zombie route whose receiver already closed CAP_R / exited before
+    // its delayed irq_unbind_ep() acquired irq_lock.
+    irq_teardown_locked(irq);
   }
 
   // Authority gate for delegated IRQs (currently UART0_IRQ). Existing route
