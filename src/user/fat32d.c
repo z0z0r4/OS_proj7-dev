@@ -1077,9 +1077,13 @@ fat32_parse_bpb(const uchar *boot, uint64 vol_blocks, struct fat32_fs *fs)
 // ---- FS_OP_* RPC handlers ----
 
 static int
-active_session_ok(const struct ipc_request_msg *req)
+check_session(const struct ipc_request_msg *req)
 {
-  return fat32fs.used && req->badge != 0 && req->badge == client_badge;
+  if(!fat32fs.used)
+    return FS_ERR_UNMOUNTED;
+  if(req->badge == 0 || req->badge != client_badge)
+    return -1;
+  return 0;
 }
 
 static void
@@ -1166,10 +1170,6 @@ handle_mount(const struct ipc_request_msg *req)
 static void
 handle_unmount(const struct ipc_request_msg *req)
 {
-  if(!active_session_ok(req)){
-    reply_status(req->rcvid, -1);
-    return;
-  }
   for(int i = 0; i < NINODE; i++){
     if(ntable[i].used && ntable[i].vfs_refs > 0){
       reply_status(req->rcvid, -1);
@@ -1183,11 +1183,6 @@ handle_unmount(const struct ipc_request_msg *req)
 static void
 handle_lookup(const struct ipc_request_msg *req)
 {
-  if(!active_session_ok(req)){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-
   struct fat32_node *dp = fn_find_pinned((uint)req->data[0]);
   if(dp == 0 || dp->type != T_DIR){
     reply_status(req->rcvid, -1);
@@ -1255,11 +1250,6 @@ handle_lookup(const struct ipc_request_msg *req)
 static void
 handle_create(const struct ipc_request_msg *req)
 {
-  if(!active_session_ok(req)){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-
   struct fat32_node *dp = fn_find_pinned((uint)req->data[0]);
   short type = (short)req->data[1];
   int open_existing = (int)req->data[2];
@@ -1357,11 +1347,6 @@ handle_create(const struct ipc_request_msg *req)
 static void
 handle_unlink(const struct ipc_request_msg *req)
 {
-  if(!active_session_ok(req)){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-
   struct fat32_node *dp = fn_find_pinned((uint)req->data[0]);
   if(dp == 0 || dp->type != T_DIR){
     reply_status(req->rcvid, -1);
@@ -1488,11 +1473,6 @@ fat32_readdir_to_grant(struct fat32_node *fn, uint64 rcvid, uint *off, uint n)
 static void
 handle_read_common(const struct ipc_request_msg *req, int is_readdir)
 {
-  if(!active_session_ok(req)){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-
   struct fat32_node *fn = fn_find_pinned((uint)req->data[0]);
   if(fn == 0 || (is_readdir && fn->type != T_DIR)){
     reply_status(req->rcvid, -1);
@@ -1562,11 +1542,6 @@ handle_read_common(const struct ipc_request_msg *req, int is_readdir)
 static void
 handle_write(const struct ipc_request_msg *req)
 {
-  if(!active_session_ok(req)){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-
   struct fat32_node *fn = fn_find_pinned((uint)req->data[0]);
   if(fn == 0 || fn->type != T_FILE){
     reply_status(req->rcvid, -1);
@@ -1646,11 +1621,6 @@ handle_write(const struct ipc_request_msg *req)
 static void
 handle_stat(const struct ipc_request_msg *req)
 {
-  if(!active_session_ok(req)){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-
   struct fat32_node *fn = fn_find_pinned((uint)req->data[0]);
   if(fn == 0){
     reply_status(req->rcvid, -1);
@@ -1669,11 +1639,6 @@ handle_stat(const struct ipc_request_msg *req)
 static void
 handle_trunc(const struct ipc_request_msg *req)
 {
-  if(!active_session_ok(req)){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-
   struct fat32_node *fn = fn_find_pinned((uint)req->data[0]);
   if(fn == 0 || fn->type != T_FILE){
     reply_status(req->rcvid, -1);
@@ -1694,11 +1659,6 @@ handle_trunc(const struct ipc_request_msg *req)
 static void
 handle_forget(const struct ipc_request_msg *req)
 {
-  if(!active_session_ok(req)){
-    reply_status(req->rcvid, 0);
-    return;
-  }
-
   uint inum = (uint)req->data[0];
   uint64 nlookup = req->data[1];
   struct fat32_node *fn = fn_find(inum);
@@ -1734,13 +1694,26 @@ main(int argc, char *argv[])
     if(req.rcvid == 0)
       continue;
 
-    switch(req.tag){
-    case FS_OP_PING:
+    if(req.tag == FS_OP_PING){
       reply_status(req.rcvid, 0);
-      break;
-    case FS_OP_MOUNT:
+      continue;
+    }
+    if(req.tag == FS_OP_MOUNT){
       handle_mount(&req);
-      break;
+      continue;
+    }
+    if(req.tag < FS_OP_UNMOUNT || req.tag > FS_OP_FORGET){
+      reply_status(req.rcvid, EIPC_INVAL);
+      continue;
+    }
+
+    int src = check_session(&req);
+    if(src < 0){
+      reply_status(req.rcvid, (req.tag == FS_OP_FORGET) ? 0 : src);
+      continue;
+    }
+
+    switch(req.tag){
     case FS_OP_UNMOUNT:
       handle_unmount(&req);
       break;

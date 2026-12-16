@@ -75,4 +75,10 @@
 #define FS_OP_TRUNC       13
 #define FS_OP_FORGET      14
 
+// Backend reply status when a volume operation arrives before FS_OP_MOUNT
+// (e.g., after the filesystem daemon crashed and was restarted by init).
+// Allows vfsd to distinguish an unmounted restarted root daemon from ordinary
+// ENOENT/EINVAL (-1) without extra steady-state ping RPCs.
+#define FS_ERR_UNMOUNTED  (-20)
+
 #endif // _ABI_FS_ABI_H_

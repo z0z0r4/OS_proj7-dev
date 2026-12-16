@@ -42,6 +42,7 @@ python3 "$ROOT_DIR/tests/runner/run_qemu_case.py" \
   --expect-count "init: restarted consoled" 2 \
   --expect-count "init: restarted uartd" 2 \
   --expect-count "init: restarted virtio_diskd" 2 \
+  --expect-count "init: restarted xv6fsd" 2 \
   --expect-count "svcrecovertest: ALL_OK" 2 \
   --expect-count "MICROKERNEL_DONE" 2 \
   --reject "panic:" \

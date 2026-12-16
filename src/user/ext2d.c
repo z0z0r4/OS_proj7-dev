@@ -1042,9 +1042,13 @@ ext2_validate_group(const struct ext2_super *sb,
 // ---- FS_OP_* RPC handlers ----
 
 static int
-active_session_ok(const struct ipc_request_msg *req)
+check_session(const struct ipc_request_msg *req)
 {
-  return ext2fs.used && req->badge != 0 && req->badge == client_badge;
+  if(!ext2fs.used)
+    return FS_ERR_UNMOUNTED;
+  if(req->badge == 0 || req->badge != client_badge)
+    return -1;
+  return 0;
 }
 
 static void
@@ -1145,10 +1149,6 @@ handle_mount(const struct ipc_request_msg *req)
 static void
 handle_unmount(const struct ipc_request_msg *req)
 {
-  if(!active_session_ok(req)){
-    reply_status(req->rcvid, -1);
-    return;
-  }
   for(int i = 0; i < NINODE; i++){
     if(itable[i].used && itable[i].vfs_refs > 0){
       reply_status(req->rcvid, -1);
@@ -1162,11 +1162,6 @@ handle_unmount(const struct ipc_request_msg *req)
 static void
 handle_lookup(const struct ipc_request_msg *req)
 {
-  if(!active_session_ok(req)){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-
   struct ext2_inode *dp = ei_find_pinned((uint)req->data[0]);
   if(dp == 0 || dp->type != T_DIR){
     reply_status(req->rcvid, -1);
@@ -1197,11 +1192,6 @@ handle_lookup(const struct ipc_request_msg *req)
 static void
 handle_create(const struct ipc_request_msg *req)
 {
-  if(!active_session_ok(req)){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-
   struct ext2_inode *dp = ei_find_pinned((uint)req->data[0]);
   short type = (short)req->data[1];
   int open_existing = (int)req->data[2];
@@ -1320,11 +1310,6 @@ handle_create(const struct ipc_request_msg *req)
 static void
 handle_unlink(const struct ipc_request_msg *req)
 {
-  if(!active_session_ok(req)){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-
   struct ext2_inode *dp = ei_find_pinned((uint)req->data[0]);
   if(dp == 0 || dp->type != T_DIR){
     reply_status(req->rcvid, -1);
@@ -1400,11 +1385,6 @@ handle_unlink(const struct ipc_request_msg *req)
 static void
 handle_link(const struct ipc_request_msg *req)
 {
-  if(!active_session_ok(req)){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-
   struct ext2_inode *target = ei_find_pinned((uint)req->data[0]);
   struct ext2_inode *dp = ei_find_pinned((uint)req->data[1]);
   if(target == 0 || dp == 0 ||
@@ -1492,11 +1472,6 @@ ext2_readdir_to_grant(struct ext2_inode *ei, uint64 rcvid, uint *off, uint n)
 static void
 handle_read_common(const struct ipc_request_msg *req, int is_readdir)
 {
-  if(!active_session_ok(req)){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-
   struct ext2_inode *ei = ei_find_pinned((uint)req->data[0]);
   if(ei == 0 || (is_readdir && ei->type != T_DIR)){
     reply_status(req->rcvid, -1);
@@ -1564,11 +1539,6 @@ handle_read_common(const struct ipc_request_msg *req, int is_readdir)
 static void
 handle_write(const struct ipc_request_msg *req)
 {
-  if(!active_session_ok(req)){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-
   struct ext2_inode *ei = ei_find_pinned((uint)req->data[0]);
   if(ei == 0 || ei->type != T_FILE){
     reply_status(req->rcvid, -1);
@@ -1642,11 +1612,6 @@ handle_write(const struct ipc_request_msg *req)
 static void
 handle_stat(const struct ipc_request_msg *req)
 {
-  if(!active_session_ok(req)){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-
   struct ext2_inode *ei = ei_find_pinned((uint)req->data[0]);
   if(ei == 0){
     reply_status(req->rcvid, -1);
@@ -1665,11 +1630,6 @@ handle_stat(const struct ipc_request_msg *req)
 static void
 handle_trunc(const struct ipc_request_msg *req)
 {
-  if(!active_session_ok(req)){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-
   struct ext2_inode *ei = ei_find_pinned((uint)req->data[0]);
   if(ei == 0){
     reply_status(req->rcvid, -1);
@@ -1682,11 +1642,6 @@ handle_trunc(const struct ipc_request_msg *req)
 static void
 handle_forget(const struct ipc_request_msg *req)
 {
-  if(!active_session_ok(req)){
-    reply_status(req->rcvid, 0);
-    return;
-  }
-
   uint inum = (uint)req->data[0];
   uint64 nlookup = req->data[1];
   struct ext2_inode *ei = ei_find(inum);
@@ -1722,13 +1677,26 @@ main(int argc, char *argv[])
     if(req.rcvid == 0)
       continue;
 
-    switch(req.tag){
-    case FS_OP_PING:
+    if(req.tag == FS_OP_PING){
       reply_status(req.rcvid, 0);
-      break;
-    case FS_OP_MOUNT:
+      continue;
+    }
+    if(req.tag == FS_OP_MOUNT){
       handle_mount(&req);
-      break;
+      continue;
+    }
+    if(req.tag < FS_OP_UNMOUNT || req.tag > FS_OP_FORGET){
+      reply_status(req.rcvid, EIPC_INVAL);
+      continue;
+    }
+
+    int src = check_session(&req);
+    if(src < 0){
+      reply_status(req.rcvid, (req.tag == FS_OP_FORGET) ? 0 : src);
+      continue;
+    }
+
+    switch(req.tag){
     case FS_OP_UNMOUNT:
       handle_unmount(&req);
       break;
