@@ -190,8 +190,9 @@ struct proc {
   struct ipc_reply_msg ipc_reply_buf; // Kernel staging reply message slot
   int ipc_ret;                        // Wakeup status code (0 or EIPC_*)
   int ipc_need_reply;                 // 1 if blocked via ipc_call
-  struct proc *ipc_qnext;             // Intrusive ep->sendq / ep->recvq link
+  struct proc *ipc_qnext;             // Intrusive ep->sendq link
   struct ipc_endpoint *ipc_wait_ep;   // Endpoint currently blocked on
+  uint64 ipc_wait_gen;                // Target receiver_epoch for queued ipc_kcall (0 for user send)
   uint64 ipc_reply_gen;               // Monotonic server generation for rcvid minting
   struct proc *ipc_replier;           // Server we are waiting on in BLOCKED_REPLY
   uint64 ipc_caller_gen;              // Minted rcvid generation for our active ipc_call

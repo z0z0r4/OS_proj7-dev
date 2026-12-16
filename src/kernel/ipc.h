@@ -20,10 +20,10 @@
 #define IPC_TAG_NOTIFY  (1ULL << 63)
 
 // Capability access rights
-#define CAP_R           (1U << 0)   // Can receive messages / notifications
+#define CAP_R           (1U << 0)   // Exclusive receive right (at most 1 per endpoint; non-inheritable)
 #define CAP_W           (1U << 1)   // Can perform synchronous send / call / call_grant
-#define CAP_GRANT_R     (1U << 2)   // Can mint CAP_R / CAP_GRANT_R (no recv_refs)
-#define CAP_GRANT_W     (1U << 3)   // Can mint CAP_W / CAP_N / CAP_GRANT_W (no send_refs)
+#define CAP_GRANT_R     (1U << 2)   // Control-plane: mint/grant CAP_R / CAP_GRANT_R (non-inheritable)
+#define CAP_GRANT_W     (1U << 3)   // Control-plane: mint/grant CAP_W / CAP_N / CAP_GRANT_W (non-inheritable)
 #define CAP_N           (1U << 4)   // Can send non-blocking async ipc_notify only
 #define CAP_ALL         (CAP_R | CAP_W | CAP_N | CAP_GRANT_R | CAP_GRANT_W)
 
