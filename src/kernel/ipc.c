@@ -650,16 +650,51 @@ ipc_proc_fork(struct proc *parent, struct proc *child)
   }
 }
 
+// Detach external notification sources (IRQ routes) on ep when the sole CAP_R
+// holder replaces or terminates its current execution image.
+static void
+ep_detach_sole_receiver_sources(struct ipc_endpoint *ep)
+{
+  int detach_ext = 0;
+  uint64 ep_gen = 0;
+
+  acquire(&ep->lock);
+  if(ep->recv_refs == 1 && ep->ext_sources > 0){
+    detach_ext = 1;
+    ep_gen = ep->gen;
+  }
+  release(&ep->lock);
+
+  if(!detach_ext)
+    return;
+
+  irq_unbind_ep(ep, ep_gen);
+  acquire(&ep->lock);
+  if(ep->recv_refs == 1)
+    ep->notify_pending = 0;
+  release(&ep->lock);
+}
+
+// Clear IPC state bound to p's current user image (in-flight BLOCKED_REPLY
+// callers and active IRQ routes), leaving p->ipc_caps[] intact.
 void
-ipc_proc_exit(struct proc *p)
+ipc_proc_clear_image(struct proc *p)
 {
   if(p->ipc_grant_in_use != 0)
-    panic("ipc_proc_exit: grant in use");
+    panic("ipc_proc_clear_image: grant in use");
 
-  // Wake all clients waiting in BLOCKED_REPLY for this server.
   cancel_all_pending_callers(p, EIPC_DEAD);
 
-  // Close all open capabilities.
+  for(int i = 0; i < NOIPC; i++){
+    if(p->ipc_caps[i].used && (p->ipc_caps[i].rights & CAP_R))
+      ep_detach_sole_receiver_sources(p->ipc_caps[i].ep);
+  }
+}
+
+// Close all capabilities held by p on process destruction or fork rollback.
+void
+ipc_proc_close_caps(struct proc *p)
+{
   for(int i = 0; i < NOIPC; i++){
     if(p->ipc_caps[i].used)
       ipc_close_slot(p, i);

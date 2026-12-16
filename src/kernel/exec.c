@@ -358,6 +358,8 @@ kexec(char *path, char **argv)
   safestrcpy(p->name, last, sizeof(p->name));
 
   // Commit to the user image.
+  proc_clear_ipc_image(p);
+
   oldpagetable = p->pagetable;
   p->pagetable = pagetable;
   p->sz = sz;
