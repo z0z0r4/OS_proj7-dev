@@ -318,6 +318,92 @@ test_pipe_eof_crash_and_streaming(void)
   if(wst != 0 || recvd != TOTAL)
     fail("stream total mismatch");
 
+  // Part D: Single write > 2*PIPESIZE and > 4*PIPESIZE with >= 2 pre-parked
+  // readers must drain all parked readers without parking writer on an empty pipe.
+  if(pipe(p) < 0)
+    fail("pipe D1");
+  static uchar bigw[2305];
+  for(int i = 0; i < (int)sizeof(bigw); i++)
+    bigw[i] = (uchar)(i * 73 + 19);
+
+  for(int r = 0; r < 2; r++){
+    int rpid = fork();
+    if(rpid < 0)
+      fail("fork pipe D1 reader");
+    if(rpid == 0){
+      close(p[1]);
+      uchar sub[PIPESIZE];
+      int got = read(p[0], sub, PIPESIZE);
+      close(p[0]);
+      exit(got == PIPESIZE ? 0 : 1);
+    }
+  }
+  // Let both readers park in WAIT_PIPE_READ inside vfsd before writing 1025B.
+  pause(2);
+  if(write(p[1], bigw, 2 * PIPESIZE + 1) != 2 * PIPESIZE + 1)
+    fail("single write(2*PIPESIZE+1) with 2 parked readers failed");
+  for(int r = 0; r < 2; r++){
+    int rst = -1;
+    wait(&rst);
+    if(rst != 0)
+      fail("parked reader in D1 did not get full PIPESIZE");
+  }
+  uchar tail = 0;
+  if(read(p[0], &tail, 1) != 1 || tail != bigw[2 * PIPESIZE])
+    fail("trailing byte after 2*PIPESIZE+1 write mismatch");
+  close(p[1]);
+  if(read(p[0], &tail, 1) != 0)
+    fail("expected EOF after D1 close");
+  close(p[0]);
+
+  // 3 pre-parked readers + delayed reader draining tail of a single 2305B write.
+  if(pipe(p) < 0)
+    fail("pipe D2");
+  for(int r = 0; r < 3; r++){
+    int rpid = fork();
+    if(rpid < 0)
+      fail("fork pipe D2 pre-reader");
+    if(rpid == 0){
+      close(p[1]);
+      uchar sub[PIPESIZE];
+      int got = read(p[0], sub, PIPESIZE);
+      close(p[0]);
+      exit(got == PIPESIZE ? 0 : 1);
+    }
+  }
+  int drainer = fork();
+  if(drainer < 0)
+    fail("fork pipe D2 drainer");
+  if(drainer == 0){
+    close(p[1]);
+    pause(4);
+    uchar sub[PIPESIZE];
+    int tot = 0;
+    while(tot < (int)sizeof(bigw) - 3 * PIPESIZE){
+      int got = read(p[0], sub, sizeof(sub));
+      if(got <= 0)
+        exit(2);
+      for(int i = 0; i < got; i++){
+        if(sub[i] != bigw[3 * PIPESIZE + tot + i])
+          exit(3);
+      }
+      tot += got;
+    }
+    close(p[0]);
+    exit(0);
+  }
+  pause(2);
+  if(write(p[1], bigw, sizeof(bigw)) != (int)sizeof(bigw))
+    fail("single write(2305) across 3 parked readers + drainer failed");
+  close(p[1]);
+  close(p[0]);
+  for(int r = 0; r < 4; r++){
+    int rst = -1;
+    wait(&rst);
+    if(rst != 0)
+      fail("pipe D2 reader/drainer failed");
+  }
+
   printf("OK\n");
 }
 

@@ -1588,6 +1588,7 @@ handle_read(const struct ipc_request_msg *req)
     if(park_waiter(WAIT_PIPE_READ, req->sender_pid, vf->pipe_id,
                    req->rcvid, (uint32)n, 0) < 0)
       return -1;
+    pump_pipe(vf->pipe_id);
     return VFS_DEFERRED;
   }
 
@@ -1659,18 +1660,23 @@ handle_write(const struct ipc_request_msg *req)
     struct vfs_pipe *pi = &pipes[pid_slot];
     uint32 off = 0;
     if(oldest_waiter(WAIT_PIPE_WRITE, pid_slot) == 0){
-      int done = pipe_step_write(pi, req->rcvid, (uint32)n, &off);
-      pump_pipe(pid_slot);
-      if(done)
-        return VFS_DEFERRED;
-      done = pipe_step_write(pi, req->rcvid, (uint32)n, &off);
-      pump_pipe(pid_slot);
-      if(done)
-        return VFS_DEFERRED;
+      for(;;){
+        if(pipe_step_write(pi, req->rcvid, (uint32)n, &off)){
+          pump_pipe(pid_slot);
+          return VFS_DEFERRED;
+        }
+        uint32 used_before = pi->nwrite - pi->nread;
+        int ropen_before = pi->readopen;
+        pump_pipe(pid_slot);
+        if((pi->nwrite - pi->nread) >= used_before &&
+           pi->readopen == ropen_before)
+          break;
+      }
     }
     if(park_waiter(WAIT_PIPE_WRITE, req->sender_pid, pid_slot,
                    req->rcvid, (uint32)n, off) < 0)
-      return -1;
+      return (off > 0) ? (int)off : -1;
+    pump_pipe(pid_slot);
     return VFS_DEFERRED;
   }
 
