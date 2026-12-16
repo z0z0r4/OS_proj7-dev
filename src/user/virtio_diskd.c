@@ -577,7 +577,9 @@ init_pci_transport(const struct dev_info *info)
   if(!pci_common || !pci_notify || !pci_isr || !pci_devcfg)
     return -1;
 
-  pci_w16(pci_devno, PCI_COMMAND, PCI_CMD_IO | PCI_CMD_MEMORY | PCI_CMD_MASTER);
+  // Enable target BAR decoding only; keep PCI_CMD_MASTER disabled until VirtIO
+  // reset completes and fresh DMA ring addresses are programmed.
+  pci_w16(pci_devno, PCI_COMMAND, PCI_CMD_IO | PCI_CMD_MEMORY);
   __sync_synchronize();
   return 0;
 }
@@ -841,6 +843,13 @@ init_blk_hw(void)
     return -1;
   }
 
+  // Reset VirtIO device immediately (while PCI_CMD_MASTER is still gated off
+  // on PCI) so stale queue state from a previous driver instance is cleared
+  // before allocating or programming fresh DMA buffers.
+  vt_set_status(0);
+  while(vt_get_status() != 0)
+    ;
+
   // Allocate pinned DMA pages (each queue ring = 1 page; iobuf pool = 8 pages,
   // physically non-contiguous across pages and tracked per-page in iobuf_pas[]).
   uint64 va;
@@ -868,11 +877,6 @@ init_blk_hw(void)
   if(va == MAP_FAILED)
     return -1;
   iobuf_va = (uchar *)va;
-
-  // Reset VirtIO device and wait for reset completion.
-  vt_set_status(0);
-  while(vt_get_status() != 0)
-    ;
 
   uint8 status = VIRTIO_S_ACKNOWLEDGE;
   vt_set_status(status);
@@ -907,6 +911,11 @@ init_blk_hw(void)
     return -1;
   if(irq_enable(blk_irq, recv_cap) != EIPC_OK)
     return -1;
+
+  if(bus_type == DEV_BUS_PCI){
+    pci_w16(pci_devno, PCI_COMMAND, PCI_CMD_IO | PCI_CMD_MEMORY | PCI_CMD_MASTER);
+    __sync_synchronize();
+  }
 
   status |= VIRTIO_S_DRIVER_OK;
   vt_set_status(status);
