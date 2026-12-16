@@ -88,7 +88,7 @@ flowchart TB
 ### 4. 三大独立文件系统服务与私有 `bcache` 库
 - **三进程故障与地址空间隔离**：`xv6fs`、`ext2`、`FAT32` 分别运行在独立的非特权服务进程 `xv6fsd`、`ext2d`、`fat32d` 中，各自静态链接同一份用户态 LRU 块缓存库（`src/user/bcache.c`），运行时地址空间与缓存实例完全隔离，不设全局共享 `bcache` 服务瓶颈；`xv6fsd` 在用户态完整保留物理重做日志（`xv6fs_log.c` WAL）与启动/重挂载崩溃恢复语义。
 - **统一后端协议与精确 `nlookup` 契约（`src/abi/fs_abi.h`）**：`vfsd` 与三套后端通过统一的 14 个 `FS_OP_*` 操作码通信；采用类 FUSE 的精确 `nlookup` 引用计数模型（`FS_OP_MOUNT` / `LOOKUP` / `CREATE` / `MKNOD` 递增后端 `vfs_refs`，`vfsd` 淘汰 `vnode` 时批量发送 `FS_OP_FORGET(inum, nlookup)`），既严格保留 POSIX “打开后 `unlink` 仍可读写、最后关闭后再回收磁盘块”与孤儿回收语义，又避免了每次路径查找引发分布式引用计数抖动。
-- **跨 `vfsd` 重启的根卷会话重建与孤儿回收**：`xv6fsd` 记录当前持有根卷挂载的 `client_pid`；当 `vfsd` 异常退出并由 `init` 重启后，新 `vfsd` 以不同 `sender_pid` 发起 `FS_OP_MOUNT` 时，`xv6fsd` 自动丢弃旧会话的内存引用与缓存、重放 WAL 并执行 `xv6_ireclaim()`，完整回收原 `vfsd` 崩溃前持有的“已 `unlink` 但未关闭”孤儿 inode 与数据块（由 `vfsrecovertest` 验证）。
+- **基于能力 `badge` 的跨 `vfsd` 重启会话重建与孤儿回收**：`init` 每次启动或重启 `vfsd` 时，为其访问 `xv6fsd`、`ext2d`、`fat32d` 的 `CAP_W` 能力盖上严格单调递增的非零 64 位会话代次 `badge`（`init` 自身的 `PING` 句柄保持 `badge == 0`），三套后端统一按 `client_badge` 执行请求门控与同代重复挂载拒绝；当 `vfsd` 异常退出并由 `init` 重启后，新 `vfsd` 以更大的 `req.badge` 发起 `FS_OP_MOUNT` 时，`xv6fsd` 重放 WAL 并执行 `xv6_ireclaim()`，`ext2d` 与 `fat32d` 则在重建缓存前主动遍历旧内存表回收原 `vfsd` 崩溃前持有的“已 `unlink` 但未关闭（`nlink == 0`）”孤儿 inode/数据块与 FAT 簇链（由 `vfsrecovertest` 验证）。
 
 ### 5. 用户态块驱动（`virtio_diskd`）、固定物理内存、确定性 DMA 静默与权限收紧
 - **固定物理内存原语（`pmem_alloc` / `pmem_free`）与特权收紧**：内核 `pmem.c` 为用户态驱动分配清零且钉住的 4 KiB 物理 RAM 页，映射至独立高位虚拟窗口 `[DEV_DMA_BASE, DEV_DMA_TOP)`（每段映射后带未映射保护页，位于 `p->sz` 之上、`DEV_MMIO_BASE` 之下），与 `fork`（`uvmcopy`）、COW 及 `sbrk` 堆彻底隔离；显式向用户态返回剥离直接映射掩码后的每页纯总线物理地址（`hal_kva_to_bus_pa`），不假设跨页物理连续，由驱动显式构造 Scatter-Gather 描述符链。`dvmmap`（`devmap_check_perm`）与 `pmem_alloc`（`pmem_check_perm`）均已收紧至仅允许 `PFLAG_SERVICE` 常驻服务与 `initproc` 调用，普通用户进程调用直接拒绝（由 `dvmmaptest` / `pmemtest` 验证）。
@@ -106,9 +106,9 @@ flowchart TB
 - **统一镜像/退出清理序与 Crash-Loop 退避熔断**：内核将“当前执行镜像级 IPC 状态清理”与“进程级能力表销毁”正交拆分为 `proc_clear_ipc_image(p)`（依次执行 `do_proc_hook_unregister`、`exec_unbind_pid` 与 `ipc_proc_clear_image` 唤醒 `BLOCKED_REPLY` 调用方、推进保留 `CAP_R` 的 `receiver_epoch` 及解绑旧代次 IRQ 路由）和 `ipc_proc_close_caps(p)`——`kexec()` 提交新镜像时仅调前者，`kexit()` 先后组合两者再按 `proc_notify_exit` → `irq_proc_exit` → `pmem_cleanup` → `devmap_cleanup` 回收进程级资源，彻底消除崩溃或 `exec` 替换服务与 `proc_hook` 订阅者之间的 AB-BA 死锁、悬空 `rcvid` 及硬件资源泄漏。`init` 内置快速崩溃窗口检测（`SVC_RAPID_WINDOW_TICKS = 50`、`SVC_MAX_RAPID_RESTARTS = 5`）与线性退避；若服务陷入崩溃循环或重启失败，`init` 关闭其监管端点句柄并输出诊断，防止无限自旋。
 - **诚实故障恢复边界（绝不静默重放半截写操作）**：
   - 无持久会话状态的底层服务（`uartd`、`consoled`、`virtio_diskd`）在既有端点上透明自愈，内核保证重启前完成 IRQ 回收与硬件 DMA 静默；
-  - 独立文件系统后端（`xv6fsd`、`ext2d`、`fat32d`）崩溃隔离互不影响（例如 `fat32d` 崩溃期间 `xv6fsd` 与 `ext2d` 保持正常服务）；对已挂载期间崩溃的非根卷后端，旧挂载句柄诚实失败而不伪造一致性，执行 `umount` + 重新 `mount` 即可恢复；
-  - `vfsd` 作为核心有状态 FD/命名空间服务，重启后由内核自动解绑旧 `exec_bind` 与 `proc_hook`、新 `vfsd` 接管并向 `xv6fsd` 触发根卷重挂载与孤儿回收，`init` 重建自身 `stdio` 并继续服务后续 `sh`，而已运行进程的旧 FD 按设计诚实失效。
-- **双架构自动化故障注入回归**：已将 `microkernel` / `loongarch_microkernel` 套件纳入顶层 `Makefile`、`tests/run_all.sh` 与 CI，串行覆盖 `ipctest`、`fdtest`、`constest`、`bcachetest`、`vfsrecovertest` 及连续两轮幂等 `svcrecovertest`（基于 `SYS_findpid` 动态定位服务 PID 并反复注入崩溃，验证 `ext2d` / `fat32d` / `consoled` / `uartd` / `virtio_diskd` / `vfsd` 全链路隔离与自愈）。
+  - 独立文件系统后端（`xv6fsd`、`ext2d`、`fat32d`）崩溃隔离互不影响（例如 `fat32d` 或 `xv6fsd` 崩溃期间其余已挂载卷保持正常服务）；当根卷后端 `xv6fsd` 自身崩溃并由 `init` 重启时，`vfsd` 通过挂载代次（`mnt->gen` / `vp->mnt_gen` / `vf->mnt_gen`）与后端 `FS_ERR_UNMOUNTED` 状态码按需原地重挂载 `/`（触发 WAL 重放与 `xv6_ireclaim()`，位于 `/` 的进程 `cwd` 与子挂载点父引用天然保持有效），同时将崩溃前的旧文件句柄、读到半截的旧目录句柄（`vf->off > 0`）与非根子目录 `cwd` 诚实置为失效并抑制跨代 `FS_OP_FORGET`；对已挂载期间崩溃的非根卷后端（`ext2d` / `fat32d`），旧挂载句柄诚实失败而不伪造一致性，执行 `umount` + 重新 `mount` 即可恢复；
+  - `vfsd` 作为核心有状态 FD/命名空间服务，重启后由内核自动解绑旧 `exec_bind` 与 `proc_hook`、新 `vfsd` 凭 `init` 新派生的递增 `CAP_W` `badge` 接管并触发根卷（`xv6fsd`）及后续重新挂载卷（`ext2d` / `fat32d`）的会话重置与孤儿空间回收，`init` 重建自身 `stdio` 并继续服务后续 `sh`，而已运行进程的旧 FD 按设计诚实失效。
+- **双架构自动化故障注入回归**：已将 `microkernel` / `loongarch_microkernel` 套件纳入顶层 `Makefile`、`tests/run_all.sh` 与 CI，串行覆盖 `ipctest`、`fdtest`、`constest`、`bcachetest`、`vfsrecovertest` 及连续两轮幂等 `svcrecovertest`（基于 `SYS_findpid` 动态定位服务 PID 并反复注入崩溃，验证全部 7 个核心常驻服务 `ext2d` / `fat32d` / `consoled` / `uartd` / `virtio_diskd` / `xv6fsd` / `vfsd` 的全链路隔离与自愈）。
 
 ### 8. 双架构底层基线、头文件分层与静态洁净门禁
 - **清晰的源码与参数边界**：跨层协议头统一归位至 `src/abi/*_abi.h`（严禁架构条件编译与硬件物理地址字面量），用户态文件系统类型与配额统一归位至 `src/include/`（`fs_param.h`、`fs.h`、`file.h`、`stat.h`、`fcntl.h`），内核自身资源配额收敛于 `src/kernel/param.h`；`src/Makefile` 在打包 `fs.img` 与 `initramfs` 前自动对用户态 ELF 执行 `strip` 以控制磁盘与引导镜像体积。
@@ -123,8 +123,8 @@ flowchart TB
 
 1. **服务物理内存保底配额与更细粒度设备能力令牌**
    - 当前已通过 `NPROC_SVC` 预留服务进程槽位，并将 `dvmmap` / `pmem_alloc` 收紧至 `PFLAG_SERVICE` / `initproc`（叠加架构 MMIO 白名单与默认拒绝 `irq_grant`）；后续可在物理页分配器（`kalloc.c`）中增设服务重启保底物理内存池以抵御极端内存耗尽场景，并按需将 `dvmmap` / `pmem_alloc` 权限从服务身份进一步细化到单设备（`DEV_ID_UART0` / `DEV_ID_BLK0`）能力令牌。
-2. **非根卷跨 `vfsd` 重启会话重置与显式卷代次统一**
-   - 目前 `xv6fsd` 已支持依据 `client_pid` 识别重启后的 `vfsd` 并完成根卷重挂载、WAL 重放与孤儿回收；若需在 `ext2` / `FAT32` 活跃挂载期间实现 `vfsd` 重启后的免重启恢复，可为 `ext2d` / `fat32d` 补齐同等的 `client_pid` 重挂载会话重置，或在所有文件系统后端统一引入显式 `mount_gen` 卷代次校验。
+2. **非根卷后端跨重启的显式端到端卷代次扩展**
+   - 目前 `xv6fsd`、`ext2d`、`fat32d` 均已基于 `init` 派生的单调递增 `CAP_W` `badge` 实现跨 `vfsd` 重启的会话重置与孤儿回收，且 `vfsd` 已在内部维护挂载代次（`mnt->gen` / `vp->mnt_gen`）支撑根卷 `xv6fsd` 崩溃后的按需自动重挂载与旧句柄失效；对于已挂载的非根卷后端自身重启，当前由新后端按 `FS_ERR_UNMOUNTED` 诚实拒绝旧句柄直至 `umount` + `mount`，后续如支持非根卷热重挂可在协议层进一步传递显式卷代次标签。
 3. **数据面按需加速与宏/微内核量化性能对比**
    - 已有 `ipc_reply_recv` 循环合并、64 位字宽内核 `memset`/`memmove` 与 `ulib` `gets()` 缓存等优化；后续如大块文件吞吐成为瓶颈，可在 `vfsd`、文件系统服务与 `virtio_diskd` 之间按需评估预映射共享内存缓冲池，并开展与宏内核基线的关键负载（`vfsbench`、全量 `usertests` 等）双架构量化性能对比。
 4. **Web 教学控制台微内核观测增强**

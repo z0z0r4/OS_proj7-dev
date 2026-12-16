@@ -3,9 +3,9 @@
 // Idempotent fault-injection and service crash-recovery verification suite.
 // Discovers live service PIDs dynamically via findpid() (no hardcoded PIDs),
 // so it can be run repeatedly within the same QEMU session. Verifies that
-// killing non-core resident services (ext2d, fat32d, consoled, uartd,
-// virtio_diskd) does not crash the kernel or unrelated services, and that
-// init restarts each crashed service with a new PID to full functionality.
+// killing resident services (ext2d, fat32d, consoled, uartd, virtio_diskd,
+// xv6fsd) does not crash the kernel or unrelated services, and that init
+// restarts each crashed service with a new PID to full functionality.
 //
 
 #include "kernel/types.h"
@@ -82,7 +82,7 @@ verify_read_exact(const char *path, const char *expected)
 static void
 test_ext2d_recovery(void)
 {
-  printf("[1/5] testing ext2d crash isolation & restart... ");
+  printf("[1/6] testing ext2d crash isolation & restart... ");
   mkdir("/mnt");
   if(mount("ext2", "/mnt", 2) < 0)
     fail("initial mount ext2 failed");
@@ -115,7 +115,7 @@ test_ext2d_recovery(void)
 static void
 test_fat32d_active_mount_recovery(void)
 {
-  printf("[2/5] testing fat32d crash while mounted & honest remount... ");
+  printf("[2/6] testing fat32d crash while mounted & honest remount... ");
   mkdir("/fat");
   if(mount("fat32", "/fat", 3) < 0)
     fail("initial mount fat32 failed");
@@ -154,7 +154,7 @@ test_fat32d_active_mount_recovery(void)
 static void
 test_consoled_recovery(void)
 {
-  printf("[3/5] testing consoled crash & restart... ");
+  printf("[3/6] testing consoled crash & restart... ");
   int old_pid = must_findpid("consoled");
   if(kill(old_pid) < 0)
     fail("kill consoled failed");
@@ -166,7 +166,7 @@ test_consoled_recovery(void)
 static void
 test_uartd_recovery(void)
 {
-  printf("[4/5] testing uartd crash, IRQ release & restart... ");
+  printf("[4/6] testing uartd crash, IRQ release & restart... ");
   int old_pid = must_findpid("uartd");
   if(kill(old_pid) < 0)
     fail("kill uartd failed");
@@ -178,7 +178,7 @@ test_uartd_recovery(void)
 static void
 test_virtio_diskd_recovery(void)
 {
-  printf("[5/5] testing virtio_diskd crash, DMA quiesce & restart... ");
+  printf("[5/6] testing virtio_diskd crash, DMA quiesce & restart... ");
   int old_pid = must_findpid("virtio_diskd");
   if(kill(old_pid) < 0)
     fail("kill virtio_diskd failed");
@@ -196,6 +196,193 @@ test_virtio_diskd_recovery(void)
   printf("OK\n");
 }
 
+static void
+test_xv6fsd_recovery(void)
+{
+  printf("[6/6] testing xv6fsd crash, root auto-remount, stale-FD invalidation & orphan reclaim... ");
+
+  mkdir("/mnt");
+  unlink("/rec_xv6_pre");
+  unlink("/rec_xv6_post");
+  unlink("/rec_xv6_orphan");
+  unlink("/rec_xv6_sub");
+
+  write_and_verify("/rec_xv6_pre", "XV6_PRE_CRASH_OK");
+  if(mkdir("/rec_xv6_sub") < 0)
+    fail("mkdir /rec_xv6_sub failed");
+
+  int stale_fd = open("/rec_xv6_pre", O_RDWR);
+  if(stale_fd < 0)
+    fail("open stale_fd failed");
+
+  // Mid-stream root directory FD (vf->off > 0) must also fail across crash.
+  int half_root_fd = open("/", O_RDONLY);
+  char dbuf[16];
+  if(half_root_fd < 0 || read(half_root_fd, dbuf, sizeof(dbuf)) != sizeof(dbuf))
+    fail("open/partial-read half_root_fd failed");
+
+  // Open-unlinked file on "/" whose disk inode is pinned solely in xv6fsd RAM.
+  int orphan_fd = open("/rec_xv6_orphan", O_CREATE | O_RDWR | O_TRUNC);
+  if(orphan_fd < 0)
+    fail("open /rec_xv6_orphan failed");
+  if(write(orphan_fd, "XV6_ORPHAN_DATA", 15) != 15)
+    fail("write /rec_xv6_orphan failed");
+  struct stat ost;
+  if(fstat(orphan_fd, &ost) < 0 || ost.ino == 0)
+    fail("fstat /rec_xv6_orphan failed");
+  if(unlink("/rec_xv6_orphan") < 0)
+    fail("unlink /rec_xv6_orphan while open failed");
+
+  // Park a child with cwd in a non-root subdirectory (/rec_xv6_sub) across crash.
+  int p2c[2], c2p[2];
+  if(pipe(p2c) < 0 || pipe(c2p) < 0)
+    fail("pipe for subdir cwd child failed");
+  int sub_pid = fork();
+  if(sub_pid < 0)
+    fail("fork subdir cwd child failed");
+  if(sub_pid == 0){
+    close(p2c[1]);
+    close(c2p[0]);
+    close(stale_fd);
+    close(half_root_fd);
+    close(orphan_fd);
+    if(chdir("/rec_xv6_sub") < 0)
+      exit(10);
+    char ch = 'R';
+    if(write(c2p[1], &ch, 1) != 1)
+      exit(11);
+    if(read(p2c[0], &ch, 1) != 1)
+      exit(12);
+    // Stale non-root cwd must reject relative lookups after xv6fsd restart.
+    if(open("probe", O_CREATE | O_RDWR) >= 0)
+      exit(13);
+    if(open(".", O_RDONLY) >= 0)
+      exit(14);
+    // Explicit chdir("/") heals the process working directory.
+    if(chdir("/") < 0)
+      exit(15);
+    int rfd = open("README", O_RDONLY);
+    if(rfd < 0)
+      exit(16);
+    close(rfd);
+    ch = 'K';
+    if(write(c2p[1], &ch, 1) != 1)
+      exit(17);
+    close(p2c[0]);
+    close(c2p[1]);
+    exit(0);
+  }
+  close(p2c[0]);
+  close(c2p[1]);
+  char sync = 0;
+  if(read(c2p[0], &sync, 1) != 1 || sync != 'R')
+    fail("subdir cwd child did not reach barrier");
+
+  // Mount ext2 on /mnt before crashing xv6fsd to verify child-mount continuity.
+  if(mount("ext2", "/mnt", 2) < 0)
+    fail("mount ext2 before xv6fsd crash failed");
+  int ext2_fd = open("/mnt/ext2_during_xv6_crash", O_CREATE | O_RDWR | O_TRUNC);
+  if(ext2_fd < 0)
+    fail("open ext2 file before xv6fsd crash failed");
+
+  int old_pid = must_findpid("xv6fsd");
+  if(kill(old_pid) < 0)
+    fail("kill xv6fsd failed");
+
+  // Open FD on ext2 continues working independently of xv6fsd.
+  if(write(ext2_fd, "EXT2_ISOLATED_OK", 16) != 16)
+    fail("ext2 write during xv6fsd crash failed");
+  close(ext2_fd);
+
+  wait_restart("xv6fsd", old_pid);
+
+  // First touch after restart via pre-crash non-root FD must fail honestly (-1)
+  // while triggering root auto-remount and WAL/orphan reclamation on xv6fsd.
+  char sbuf[16];
+  struct stat cst;
+  if(read(stale_fd, sbuf, sizeof(sbuf)) >= 0)
+    fail("pre-crash stale_fd read unexpectedly succeeded");
+  if(write(stale_fd, "X", 1) >= 0 || fstat(stale_fd, &cst) >= 0)
+    fail("pre-crash stale_fd write/fstat unexpectedly succeeded");
+  if(read(orphan_fd, sbuf, sizeof(sbuf)) >= 0 ||
+     write(orphan_fd, "X", 1) >= 0 ||
+     fstat(orphan_fd, &cst) >= 0)
+    fail("pre-crash orphan_fd I/O unexpectedly succeeded");
+  if(read(half_root_fd, sbuf, sizeof(sbuf)) >= 0 ||
+     fstat(half_root_fd, &cst) >= 0 ||
+     close(half_root_fd) < 0)
+    fail("pre-crash mid-stream root directory FD unexpectedly resurrected");
+
+  // Console stdio fstat(0) must stay healthy across xv6fsd restart.
+  if(fstat(0, &cst) < 0 || cst.type != T_DEVICE)
+    fail("fstat(0) failed after xv6fsd restart");
+
+  // Let subdir-cwd child verify stale relative path rejection and chdir("/") heal.
+  sync = 'G';
+  if(write(p2c[1], &sync, 1) != 1)
+    fail("wake subdir cwd child failed");
+  if(read(c2p[0], &sync, 1) != 1 || sync != 'K')
+    fail("subdir cwd child check failed");
+  close(p2c[1]);
+  close(c2p[0]);
+  int wstatus = -1;
+  if(wait(&wstatus) != sub_pid || wstatus != 0)
+    fail("subdir cwd child exited with error");
+
+  // Root cwd ("/") of this process auto-migrated; relative & "/" reads succeed.
+  int readme_fd = open("README", O_RDONLY);
+  if(readme_fd < 0)
+    fail("relative open from root cwd failed after xv6fsd restart");
+  close(readme_fd);
+
+  int root_dir_fd = open("/", O_RDONLY);
+  if(root_dir_fd < 0 || fstat(root_dir_fd, &cst) < 0 ||
+     cst.type != T_DIR || read(root_dir_fd, sbuf, sizeof(sbuf)) <= 0)
+    fail("open/fstat/read on / failed after xv6fsd restart");
+  close(root_dir_fd);
+
+  if(open("/rec_xv6_orphan", O_RDONLY) >= 0)
+    fail("unlinked orphan file reappeared after xv6fsd restart");
+  verify_read_exact("/rec_xv6_pre", "XV6_PRE_CRASH_OK");
+
+  // Allocate a new file while orphan_fd (holding ost.ino in old mount generation)
+  // is still open: xv6_ireclaim() must have freed ost.ino for reuse, and neither
+  // write(orphan_fd) nor close(orphan_fd) may corrupt or FS_OP_FORGET the new file.
+  int post_fd = open("/rec_xv6_post", O_CREATE | O_RDWR | O_TRUNC);
+  if(post_fd < 0)
+    fail("create /rec_xv6_post failed");
+  struct stat pst;
+  if(fstat(post_fd, &pst) < 0)
+    fail("fstat /rec_xv6_post failed");
+  if(pst.ino != ost.ino)
+    fail("open-unlinked xv6 inode was not reclaimed on root auto-remount");
+  if(write(post_fd, "XV6_POST_ABA_SAFE", 17) != 17)
+    fail("write /rec_xv6_post failed");
+
+  if(write(orphan_fd, "CORRUPT!", 8) >= 0)
+    fail("stale orphan_fd write succeeded after ino reuse");
+  if(close(orphan_fd) < 0 || close(stale_fd) < 0)
+    fail("closing invalidated pre-crash FDs failed");
+  close(post_fd);
+
+  verify_read_exact("/rec_xv6_post", "XV6_POST_ABA_SAFE");
+
+  // Active child mount (/mnt) and cross-mount ".." back to "/" remain intact.
+  verify_read_exact("/mnt/ext2_during_xv6_crash", "EXT2_ISOLATED_OK");
+  verify_read_exact("/mnt/../rec_xv6_pre", "XV6_PRE_CRASH_OK");
+  if(unlink("/mnt/ext2_during_xv6_crash") < 0)
+    fail("unlink ext2 probe after xv6fsd restart failed");
+  if(umount("/mnt") < 0)
+    fail("umount /mnt after xv6fsd restart failed");
+
+  if(unlink("/rec_xv6_pre") < 0 ||
+     unlink("/rec_xv6_post") < 0 ||
+     unlink("/rec_xv6_sub") < 0)
+    fail("cleanup xv6 probes failed");
+
+  printf("OK\n");
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -205,6 +392,7 @@ main(int argc, char *argv[])
   test_consoled_recovery();
   test_uartd_recovery();
   test_virtio_diskd_recovery();
+  test_xv6fsd_recovery();
   printf("svcrecovertest: ALL_OK\n");
   exit(0);
 }

@@ -50,6 +50,7 @@ static int svc_eps[SVC_COUNT];
 static int svc_pids[SVC_COUNT];
 static uint svc_last_restart[SVC_COUNT];
 static int svc_crash_streak[SVC_COUNT];
+static uint64 vfs_client_epoch;
 static int uart_irq;
 static int blk_irq;
 
@@ -366,13 +367,17 @@ launch_vfsd(void)
      svc_eps[SVC_FAT32] < 0)
     return -1;
 
+  uint64 vfs_epoch = ++vfs_client_epoch;
+  if(vfs_epoch == 0)
+    return -1;
+
   struct svc_cap_spec caps[6] = {
     { svc_eps[SVC_VFS],     CAP_R, 0 },
     { svc_eps[SVC_VFS],     CAP_W, 0 },
     { svc_eps[SVC_CONSOLE], CAP_W, 0 },
-    { svc_eps[SVC_XV6FS],   CAP_W, 0 },
-    { svc_eps[SVC_EXT2],    CAP_W, 0 },
-    { svc_eps[SVC_FAT32],   CAP_W, 0 },
+    { svc_eps[SVC_XV6FS],   CAP_W, vfs_epoch },
+    { svc_eps[SVC_EXT2],    CAP_W, vfs_epoch },
+    { svc_eps[SVC_FAT32],   CAP_W, vfs_epoch },
   };
   int pid = spawn_service("/boot/vfsd", "vfsd", caps, 6, 0, 0);
   if(pid < 0 || wait_service_ping(svc_eps[SVC_VFS], VFS_OP_PING) < 0){
