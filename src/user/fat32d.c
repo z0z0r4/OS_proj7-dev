@@ -126,6 +126,7 @@ struct fat32_entry_loc {
 
 static int recv_cap = -1;
 static int blk_cap = -1;
+static uint64 client_badge;       // Capability badge of the VFS session owning this mount
 
 static struct bbuf bbufs[NBUF];
 static struct bcache bc;
@@ -1075,12 +1076,43 @@ fat32_parse_bpb(const uchar *boot, uint64 vol_blocks, struct fat32_fs *fs)
 
 // ---- FS_OP_* RPC handlers ----
 
+static int
+active_session_ok(const struct ipc_request_msg *req)
+{
+  return fat32fs.used && req->badge != 0 && req->badge == client_badge;
+}
+
+static void
+fat32_teardown_session(uint64 next_badge)
+{
+  if(fat32fs.used){
+    for(int i = 0; i < NINODE; i++){
+      if(ntable[i].used && ntable[i].nlink == 0)
+        fat32_free_chain(ntable[i].first_clus);
+    }
+    bcache_invalidate(&bc);
+    memset(&fat32fs, 0, sizeof(fat32fs));
+    memset(ntable, 0, sizeof(ntable));
+  }
+  client_badge = next_badge;
+}
+
 static void
 handle_mount(const struct ipc_request_msg *req)
 {
-  if(fat32fs.used){
+  if(req->badge == 0 || req->badge < client_badge){
     reply_status(req->rcvid, -1);
     return;
+  }
+  if(fat32fs.used){
+    if(req->badge == client_badge){
+      reply_status(req->rcvid, -1);
+      return;
+    }
+    // Replacement vfsd session (strictly newer CAP_W badge minted by init):
+    // reclaim FAT cluster chains of any open-but-unlinked (nlink == 0) nodes
+    // pinned by the dead VFS instance before resetting mount state.
+    fat32_teardown_session(req->badge);
   }
 
   struct ipc_request_msg breq;
@@ -1127,13 +1159,14 @@ handle_mount(const struct ipc_request_msg *req)
   root->first_clus = fat32fs.root_clus;
   root->dirent_off = 0;
 
+  client_badge = req->badge;
   reply_node(req->rcvid, root);
 }
 
 static void
 handle_unmount(const struct ipc_request_msg *req)
 {
-  if(!fat32fs.used){
+  if(!active_session_ok(req)){
     reply_status(req->rcvid, -1);
     return;
   }
@@ -1143,16 +1176,14 @@ handle_unmount(const struct ipc_request_msg *req)
       return;
     }
   }
-  bcache_invalidate(&bc);
-  memset(&fat32fs, 0, sizeof(fat32fs));
-  memset(ntable, 0, sizeof(ntable));
+  fat32_teardown_session(client_badge);
   reply_status(req->rcvid, 0);
 }
 
 static void
 handle_lookup(const struct ipc_request_msg *req)
 {
-  if(!fat32fs.used){
+  if(!active_session_ok(req)){
     reply_status(req->rcvid, -1);
     return;
   }
@@ -1224,7 +1255,7 @@ handle_lookup(const struct ipc_request_msg *req)
 static void
 handle_create(const struct ipc_request_msg *req)
 {
-  if(!fat32fs.used){
+  if(!active_session_ok(req)){
     reply_status(req->rcvid, -1);
     return;
   }
@@ -1326,7 +1357,7 @@ handle_create(const struct ipc_request_msg *req)
 static void
 handle_unlink(const struct ipc_request_msg *req)
 {
-  if(!fat32fs.used){
+  if(!active_session_ok(req)){
     reply_status(req->rcvid, -1);
     return;
   }
@@ -1457,7 +1488,7 @@ fat32_readdir_to_grant(struct fat32_node *fn, uint64 rcvid, uint *off, uint n)
 static void
 handle_read_common(const struct ipc_request_msg *req, int is_readdir)
 {
-  if(!fat32fs.used){
+  if(!active_session_ok(req)){
     reply_status(req->rcvid, -1);
     return;
   }
@@ -1531,7 +1562,7 @@ handle_read_common(const struct ipc_request_msg *req, int is_readdir)
 static void
 handle_write(const struct ipc_request_msg *req)
 {
-  if(!fat32fs.used){
+  if(!active_session_ok(req)){
     reply_status(req->rcvid, -1);
     return;
   }
@@ -1615,7 +1646,7 @@ handle_write(const struct ipc_request_msg *req)
 static void
 handle_stat(const struct ipc_request_msg *req)
 {
-  if(!fat32fs.used){
+  if(!active_session_ok(req)){
     reply_status(req->rcvid, -1);
     return;
   }
@@ -1638,7 +1669,7 @@ handle_stat(const struct ipc_request_msg *req)
 static void
 handle_trunc(const struct ipc_request_msg *req)
 {
-  if(!fat32fs.used){
+  if(!active_session_ok(req)){
     reply_status(req->rcvid, -1);
     return;
   }
@@ -1663,7 +1694,7 @@ handle_trunc(const struct ipc_request_msg *req)
 static void
 handle_forget(const struct ipc_request_msg *req)
 {
-  if(!fat32fs.used){
+  if(!active_session_ok(req)){
     reply_status(req->rcvid, 0);
     return;
   }

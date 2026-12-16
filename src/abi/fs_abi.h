@@ -7,7 +7,15 @@
 
 // Filesystem backend IPC opcodes (vfsd -> xv6fsd / ext2d / fat32d).
 //
-// Reference-counting contract (exact nlookup model):
+// Reference-counting & session-epoch contract:
+//   - init mints each vfsd incarnation's CAP_W capabilities to xv6fsd, ext2d,
+//     and fat32d with a strictly monotonic non-zero 64-bit badge (client_badge;
+//     init's own ping capability uses badge == 0).
+//   - A mounted backend rejects non-PING requests whose req.badge does not
+//     match its active client_badge, rejects duplicate FS_OP_MOUNT from the
+//     same badge, and treats FS_OP_MOUNT with req.badge > client_badge as a
+//     replacement vfsd session (reclaiming any unlinked nlink == 0 orphans left
+//     pinned by the dead session before rebuilding mount state).
 //   - FS_OP_MOUNT (for root_inum), FS_OP_LOOKUP, FS_OP_CREATE, and
 //     FS_OP_MKNOD increment the backend's in-memory pin count (vfs_refs++)
 //     by 1 whenever they return status == 0.

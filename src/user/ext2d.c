@@ -129,6 +129,7 @@ struct ext2_inode {
 
 static int recv_cap = -1;
 static int blk_cap = -1;
+static uint64 client_badge;       // Capability badge of the VFS session owning this mount
 
 static struct bbuf bbufs[NBUF];
 static struct bcache bc;
@@ -1040,12 +1041,43 @@ ext2_validate_group(const struct ext2_super *sb,
 
 // ---- FS_OP_* RPC handlers ----
 
+static int
+active_session_ok(const struct ipc_request_msg *req)
+{
+  return ext2fs.used && req->badge != 0 && req->badge == client_badge;
+}
+
+static void
+ext2_teardown_session(uint64 next_badge)
+{
+  if(ext2fs.used){
+    for(int i = 0; i < NINODE; i++){
+      if(itable[i].used && itable[i].nlink == 0)
+        ext2_reclaim_inode(&itable[i]);
+    }
+    bcache_invalidate(&bc);
+    memset(&ext2fs, 0, sizeof(ext2fs));
+    memset(itable, 0, sizeof(itable));
+  }
+  client_badge = next_badge;
+}
+
 static void
 handle_mount(const struct ipc_request_msg *req)
 {
-  if(ext2fs.used){
+  if(req->badge == 0 || req->badge < client_badge){
     reply_status(req->rcvid, -1);
     return;
+  }
+  if(ext2fs.used){
+    if(req->badge == client_badge){
+      reply_status(req->rcvid, -1);
+      return;
+    }
+    // Replacement vfsd session (strictly newer CAP_W badge minted by init):
+    // reclaim any open-but-unlinked (nlink == 0) inodes pinned by the dead
+    // VFS instance before resetting in-memory mount state.
+    ext2_teardown_session(req->badge);
   }
 
   struct ipc_request_msg breq;
@@ -1106,13 +1138,14 @@ handle_mount(const struct ipc_request_msg *req)
     return;
   }
 
+  client_badge = req->badge;
   reply_node(req->rcvid, root);
 }
 
 static void
 handle_unmount(const struct ipc_request_msg *req)
 {
-  if(!ext2fs.used){
+  if(!active_session_ok(req)){
     reply_status(req->rcvid, -1);
     return;
   }
@@ -1122,16 +1155,14 @@ handle_unmount(const struct ipc_request_msg *req)
       return;
     }
   }
-  bcache_invalidate(&bc);
-  memset(&ext2fs, 0, sizeof(ext2fs));
-  memset(itable, 0, sizeof(itable));
+  ext2_teardown_session(client_badge);
   reply_status(req->rcvid, 0);
 }
 
 static void
 handle_lookup(const struct ipc_request_msg *req)
 {
-  if(!ext2fs.used){
+  if(!active_session_ok(req)){
     reply_status(req->rcvid, -1);
     return;
   }
@@ -1166,7 +1197,7 @@ handle_lookup(const struct ipc_request_msg *req)
 static void
 handle_create(const struct ipc_request_msg *req)
 {
-  if(!ext2fs.used){
+  if(!active_session_ok(req)){
     reply_status(req->rcvid, -1);
     return;
   }
@@ -1289,7 +1320,7 @@ handle_create(const struct ipc_request_msg *req)
 static void
 handle_unlink(const struct ipc_request_msg *req)
 {
-  if(!ext2fs.used){
+  if(!active_session_ok(req)){
     reply_status(req->rcvid, -1);
     return;
   }
@@ -1369,7 +1400,7 @@ handle_unlink(const struct ipc_request_msg *req)
 static void
 handle_link(const struct ipc_request_msg *req)
 {
-  if(!ext2fs.used){
+  if(!active_session_ok(req)){
     reply_status(req->rcvid, -1);
     return;
   }
@@ -1461,7 +1492,7 @@ ext2_readdir_to_grant(struct ext2_inode *ei, uint64 rcvid, uint *off, uint n)
 static void
 handle_read_common(const struct ipc_request_msg *req, int is_readdir)
 {
-  if(!ext2fs.used){
+  if(!active_session_ok(req)){
     reply_status(req->rcvid, -1);
     return;
   }
@@ -1533,7 +1564,7 @@ handle_read_common(const struct ipc_request_msg *req, int is_readdir)
 static void
 handle_write(const struct ipc_request_msg *req)
 {
-  if(!ext2fs.used){
+  if(!active_session_ok(req)){
     reply_status(req->rcvid, -1);
     return;
   }
@@ -1611,7 +1642,7 @@ handle_write(const struct ipc_request_msg *req)
 static void
 handle_stat(const struct ipc_request_msg *req)
 {
-  if(!ext2fs.used){
+  if(!active_session_ok(req)){
     reply_status(req->rcvid, -1);
     return;
   }
@@ -1634,7 +1665,7 @@ handle_stat(const struct ipc_request_msg *req)
 static void
 handle_trunc(const struct ipc_request_msg *req)
 {
-  if(!ext2fs.used){
+  if(!active_session_ok(req)){
     reply_status(req->rcvid, -1);
     return;
   }
@@ -1651,7 +1682,7 @@ handle_trunc(const struct ipc_request_msg *req)
 static void
 handle_forget(const struct ipc_request_msg *req)
 {
-  if(!ext2fs.used){
+  if(!active_session_ok(req)){
     reply_status(req->rcvid, 0);
     return;
   }

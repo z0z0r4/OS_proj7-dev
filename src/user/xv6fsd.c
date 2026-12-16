@@ -47,7 +47,7 @@ static int blk_cap = -1;
 static int console_cap = -1;
 
 static int mounted;
-static int client_pid;            // PID of the VFS instance owning this mount
+static uint64 client_badge;       // Capability badge of the VFS session owning this mount
 static uint64 vol_blocks;
 static struct superblock sb;
 
@@ -604,28 +604,34 @@ xv6_ireclaim(void)
 
 // ---- FS_OP_* RPC handlers ----
 
+static int
+active_session_ok(const struct ipc_request_msg *req)
+{
+  return mounted && req->badge != 0 && req->badge == client_badge;
+}
+
 static void
 handle_mount(const struct ipc_request_msg *req)
 {
-  if(req->sender_pid <= 0){
+  if(req->badge == 0 || req->badge < client_badge){
     reply_status(req->rcvid, -1);
     return;
   }
 
   if(mounted){
-    if(req->sender_pid == client_pid){
+    if(req->badge == client_badge){
       // A single VFS instance mounts this volume at most once.
       reply_status(req->rcvid, -1);
       return;
     }
-    // init reaps a dead vfsd before launching its replacement and the kernel
-    // stamps sender_pid; vfsd is the only sender of FS_OP_MOUNT (init keeps
-    // the master endpoint but only sends PING).  A different PID therefore
-    // identifies a new client session.  The normal mount path below rebuilds
-    // the cache, drops the old in-memory references, replays the WAL, and
-    // xv6_ireclaim() reclaims any orphaned disk inodes left by the old client.
+    // init mints a strictly monotonic non-zero CAP_W badge for each vfsd
+    // incarnation (init's own PING handle uses badge == 0).  req->badge >
+    // client_badge therefore identifies a replacement VFS session after the
+    // previous vfsd died.  The mount path below rebuilds the cache, drops old
+    // in-memory pins, replays the WAL, and runs xv6_ireclaim() to free any
+    // orphaned disk inodes left behind by the dead client.
     mounted = 0;
-    client_pid = 0;
+    client_badge = req->badge;
   }
 
   struct ipc_request_msg breq;
@@ -677,14 +683,14 @@ handle_mount(const struct ipc_request_msg *req)
   }
 
   mounted = 1;
-  client_pid = req->sender_pid;
+  client_badge = req->badge;
   reply_node(req->rcvid, root);
 }
 
 static void
 handle_lookup(const struct ipc_request_msg *req)
 {
-  if(!mounted){
+  if(!active_session_ok(req)){
     reply_status(req->rcvid, -1);
     return;
   }
@@ -719,7 +725,7 @@ static void
 handle_create_common(const struct ipc_request_msg *req,
                      short type, short major, short minor, int open_existing)
 {
-  if(!mounted){
+  if(!active_session_ok(req)){
     reply_status(req->rcvid, -1);
     return;
   }
@@ -860,7 +866,7 @@ fail:
 static void
 handle_unlink(const struct ipc_request_msg *req)
 {
-  if(!mounted){
+  if(!active_session_ok(req)){
     reply_status(req->rcvid, -1);
     return;
   }
@@ -955,7 +961,7 @@ handle_unlink(const struct ipc_request_msg *req)
 static void
 handle_link(const struct ipc_request_msg *req)
 {
-  if(!mounted){
+  if(!active_session_ok(req)){
     reply_status(req->rcvid, -1);
     return;
   }
@@ -1008,7 +1014,7 @@ handle_link(const struct ipc_request_msg *req)
 static void
 handle_read_common(const struct ipc_request_msg *req, int is_readdir)
 {
-  if(!mounted){
+  if(!active_session_ok(req)){
     reply_status(req->rcvid, -1);
     return;
   }
@@ -1073,7 +1079,7 @@ handle_read_common(const struct ipc_request_msg *req, int is_readdir)
 static void
 handle_write(const struct ipc_request_msg *req)
 {
-  if(!mounted){
+  if(!active_session_ok(req)){
     reply_status(req->rcvid, -1);
     return;
   }
@@ -1164,7 +1170,7 @@ handle_write(const struct ipc_request_msg *req)
 static void
 handle_stat(const struct ipc_request_msg *req)
 {
-  if(!mounted){
+  if(!active_session_ok(req)){
     reply_status(req->rcvid, -1);
     return;
   }
@@ -1187,7 +1193,7 @@ handle_stat(const struct ipc_request_msg *req)
 static void
 handle_trunc(const struct ipc_request_msg *req)
 {
-  if(!mounted){
+  if(!active_session_ok(req)){
     reply_status(req->rcvid, -1);
     return;
   }
@@ -1213,7 +1219,7 @@ handle_trunc(const struct ipc_request_msg *req)
 static void
 handle_forget(const struct ipc_request_msg *req)
 {
-  if(!mounted){
+  if(!active_session_ok(req)){
     reply_status(req->rcvid, 0);
     return;
   }
