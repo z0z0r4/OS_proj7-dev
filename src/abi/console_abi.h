@@ -2,9 +2,10 @@
 #define _ABI_CONSOLE_ABI_H_
 
 // Line-disciplined console IPC protocol (vfsd -> consoled)
-#define CONSOLE_OP_PING       1
-#define CONSOLE_OP_WRITE      2   // grant[0] (R): console output bytes
-#define CONSOLE_OP_READ_POLL  3   // grant[0] (W): non-blocking line read (returns CONSOLE_AGAIN if empty)
+#define CONSOLE_OP_PING         1
+#define CONSOLE_OP_WRITE        2   // grant[0] (R): console output bytes
+#define CONSOLE_OP_READ_POLL    3   // data[0]=1 peeks without advancing; grant[0] (W): line read
+#define CONSOLE_OP_READ_CONSUME 4   // data[0]=raw bytes to consume after caller copy succeeds
 
 #define CONSOLE_AGAIN        (-2)
 

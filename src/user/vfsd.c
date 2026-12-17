@@ -1489,6 +1489,15 @@ console_step_read(uint64 rcvid, uint32 len)
     return 1;
   }
 
+  // Probe caller liveness before polling consoled so a killed waiter never drops input.
+  int probe = ipc_grant_write(rcvid, 0, 0, fs_stage, 0);
+  if(probe == EIPC_DEAD)
+    return 1;
+  if(probe != EIPC_OK){
+    reply_status(rcvid, -1, 0);
+    return 1;
+  }
+
   uint32 ask = len < STAGE_SZ ? len : STAGE_SZ;
   struct ipc_request_msg creq;
   struct ipc_reply_msg cresp;
@@ -1497,6 +1506,7 @@ console_step_read(uint64 rcvid, uint32 len)
   memset(&creq, 0, sizeof(creq));
   memset(&cresp, 0, sizeof(cresp));
   creq.tag = CONSOLE_OP_READ_POLL;
+  creq.data[0] = 1; // peek first; consume only after caller copy succeeds
   cgrant.va = (uint64)fs_stage;
   cgrant.len = ask;
   cgrant.flags = IPC_GRANT_W;
@@ -1511,19 +1521,29 @@ console_step_read(uint64 rcvid, uint32 len)
     reply_status(rcvid, -1, 0);
     return 1;
   }
-  if(cresp.status == 0){
-    reply_status(rcvid, 0, 0);
-    return 1;
-  }
 
   uint32 got = (uint32)cresp.status;
-  int rc = ipc_grant_write(rcvid, 0, 0, fs_stage, got);
-  if(rc == EIPC_DEAD)
-    return 1;
-  if(rc != EIPC_OK){
-    reply_status(rcvid, -1, 0);
-    return 1;
+  uint64 raw_consumed = cresp.data[0];
+  if(got > 0){
+    int rc = ipc_grant_write(rcvid, 0, 0, fs_stage, got);
+    if(rc == EIPC_DEAD)
+      return 1;
+    if(rc != EIPC_OK){
+      reply_status(rcvid, -1, 0);
+      return 1;
+    }
   }
+
+  if(raw_consumed > 0){
+    struct ipc_request_msg ack_req;
+    struct ipc_reply_msg ack_rep;
+    memset(&ack_req, 0, sizeof(ack_req));
+    memset(&ack_rep, 0, sizeof(ack_rep));
+    ack_req.tag = CONSOLE_OP_READ_CONSUME;
+    ack_req.data[0] = raw_consumed;
+    (void)ipc_call(console_cap, &ack_req, &ack_rep);
+  }
+
   reply_status(rcvid, (int)got, 0);
   return 1;
 }
@@ -2210,9 +2230,13 @@ handle_hook_exit(const struct ipc_request_msg *req)
 
   int pid = (int)req->data[0];
 
+  int had_console_waiter = 0;
   for(int i = 0; i < NPROC; i++){
-    if(waiters[i].kind != WAIT_NONE && waiters[i].pid == pid)
+    if(waiters[i].kind != WAIT_NONE && waiters[i].pid == pid){
+      if(waiters[i].kind == WAIT_CONSOLE_READ)
+        had_console_waiter = 1;
       memset(&waiters[i], 0, sizeof(waiters[i]));
+    }
   }
 
   struct vfs_proc *vp = find_proc(pid);
@@ -2231,6 +2255,9 @@ handle_hook_exit(const struct ipc_request_msg *req)
     vp->used = 0;
     vp->pid = 0;
   }
+
+  if(had_console_waiter)
+    pump_console_waiters();
 
   return 0;
 }

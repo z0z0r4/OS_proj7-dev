@@ -93,12 +93,26 @@ close_all_except_list(const int *keep, int nkeep)
 }
 
 static void
+notify_vfs_console_change(void)
+{
+  if(svc_eps[SVC_VFS] < 0)
+    return;
+  int ncap = ipc_cap_mint(svc_eps[SVC_VFS], CAP_N, 0);
+  if(ncap >= 0){
+    ipc_notify(ncap, VFS_NOTIFY_CONSOLE_RX);
+    ipc_close(ncap);
+  }
+}
+
+static void
 close_svc_endpoint(enum svc_id id)
 {
   if(svc_eps[id] >= 0){
     ipc_close(svc_eps[id]);
     svc_eps[id] = -1;
   }
+  if(id == SVC_UART || id == SVC_CONSOLE)
+    notify_vfs_console_change();
 }
 
 static int
@@ -432,6 +446,8 @@ handle_service_exit(int wpid)
   for(int i = 0; i < SVC_COUNT; i++){
     if(svc_pids[i] > 0 && svc_pids[i] == wpid){
       svc_pids[i] = -1;
+      if(i == SVC_UART || i == SVC_CONSOLE)
+        notify_vfs_console_change();
 
       uint now = uptime();
       if(svc_crash_streak[i] > 0 &&
@@ -522,6 +538,13 @@ main(void)
   reopen_init_stdio();
 
   for(;;){
+    while(!console_alive()){
+      wpid = wait((int *) 0);
+      if(wpid > 0)
+        handle_service_exit(wpid);
+      else
+        pause(10);
+    }
     printf("init: starting sh\n");
     pid = fork();
     if(pid < 0){
