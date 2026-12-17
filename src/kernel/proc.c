@@ -35,8 +35,6 @@ struct spinlock wait_lock;
 struct proc_hook_entry {
   struct ipc_endpoint *ep;
   uint64 ep_gen;
-  uint64 badge;
-  int owner_pid;
 };
 
 static struct {
@@ -330,6 +328,21 @@ growproc(int n)
   return 0;
 }
 
+static void
+proc_hook_reap_dead(struct ipc_endpoint *ep, uint64 ep_gen)
+{
+  if(ep == 0 || ep_gen == 0)
+    return;
+  acquire(&proc_hooks.lock);
+  for(int i = 0; i < NPROC_HOOK; i++){
+    if(proc_hooks.slots[i].ep == ep && proc_hooks.slots[i].ep_gen == ep_gen){
+      memset(&proc_hooks.slots[i], 0, sizeof(proc_hooks.slots[i]));
+      break;
+    }
+  }
+  release(&proc_hooks.lock);
+}
+
 int
 proc_hook_register(int cap)
 {
@@ -341,65 +354,65 @@ proc_hook_register(int cap)
 
   struct ipc_endpoint *ep = 0;
   uint64 ep_gen = 0;
-  uint64 badge = 0;
-  if(ipc_cap_resolve(p, cap, CAP_W, &ep, &ep_gen, &badge) != EIPC_OK)
+  if(ipc_cap_resolve(p, cap, CAP_R, &ep, &ep_gen, 0) != EIPC_OK)
     return -1;
 
-  acquire(&proc_hooks.lock);
   int free_idx = -1;
+  int dup = 0;
+
+  acquire(&proc_hooks.lock);
   for(int i = 0; i < NPROC_HOOK; i++){
-    if(proc_hooks.slots[i].ep != 0){
-      if(proc_hooks.slots[i].owner_pid == p->pid){
-        release(&proc_hooks.lock);
-        return -1;
-      }
+    struct proc_hook_entry *s = &proc_hooks.slots[i];
+    if(s->ep != 0 && !ipc_ep_epoch_alive(s->ep, s->ep_gen))
+      memset(s, 0, sizeof(*s));
+    if(s->ep != 0){
+      if(s->ep == ep)
+        dup = 1;
     } else if(free_idx < 0){
       free_idx = i;
     }
   }
-  if(free_idx < 0){
-    release(&proc_hooks.lock);
-    return -1;
-  }
-  if(ipc_ep_retain_send(ep, ep_gen) != EIPC_OK){
-    release(&proc_hooks.lock);
-    return -1;
-  }
 
-  proc_hooks.slots[free_idx].ep = ep;
-  proc_hooks.slots[free_idx].ep_gen = ep_gen;
-  proc_hooks.slots[free_idx].badge = badge;
-  proc_hooks.slots[free_idx].owner_pid = p->pid;
-  release(&proc_hooks.lock);
-
-  return 0;
-}
-
-static int
-do_proc_hook_unregister(int pid)
-{
-  struct ipc_endpoint *old_ep = 0;
-
-  acquire(&proc_hooks.lock);
-  for(int i = 0; i < NPROC_HOOK; i++){
-    if(proc_hooks.slots[i].ep != 0 && proc_hooks.slots[i].owner_pid == pid){
-      old_ep = proc_hooks.slots[i].ep;
-      memset(&proc_hooks.slots[i], 0, sizeof(proc_hooks.slots[i]));
-      break;
-    }
+  int ok = 0;
+  if(!dup && free_idx >= 0 && ipc_ep_attach_ksource(ep, ep_gen) == EIPC_OK){
+    proc_hooks.slots[free_idx].ep = ep;
+    proc_hooks.slots[free_idx].ep_gen = ep_gen;
+    ok = 1;
   }
   release(&proc_hooks.lock);
 
-  if(old_ep == 0)
-    return -1;
-  ipc_ep_release_send(old_ep);
-  return 0;
+  return ok ? 0 : -1;
 }
 
 int
 proc_hook_unregister(void)
 {
-  return do_proc_hook_unregister(myproc()->pid);
+  struct proc *p = myproc();
+  if(!(p->flags & PFLAG_SERVICE) && p != initproc)
+    return -1;
+
+  struct proc_hook_entry rel[NPROC_HOOK];
+  int nrel = 0;
+
+  for(int c = 0; c < NOIPC; c++){
+    struct ipc_endpoint *ep = 0;
+    uint64 ep_gen = 0;
+    if(ipc_cap_resolve(p, c, CAP_R, &ep, &ep_gen, 0) != EIPC_OK)
+      continue;
+    acquire(&proc_hooks.lock);
+    for(int i = 0; i < NPROC_HOOK; i++){
+      if(proc_hooks.slots[i].ep == ep && proc_hooks.slots[i].ep_gen == ep_gen){
+        rel[nrel++] = proc_hooks.slots[i];
+        memset(&proc_hooks.slots[i], 0, sizeof(proc_hooks.slots[i]));
+        break;
+      }
+    }
+    release(&proc_hooks.lock);
+  }
+
+  for(int i = 0; i < nrel; i++)
+    ipc_ep_detach_ksource(rel[i].ep, rel[i].ep_gen);
+  return (nrel > 0) ? 0 : -1;
 }
 
 // Release kernel bindings and in-flight IPC state tied to p's current user
@@ -408,7 +421,6 @@ proc_hook_unregister(void)
 void
 proc_clear_ipc_image(struct proc *p)
 {
-  do_proc_hook_unregister(p->pid);
   exec_unbind_pid(p->pid);
   ipc_proc_clear_image(p);
 }
@@ -423,8 +435,7 @@ proc_notify_fork(int ppid, int cpid)
   acquire(&proc_hooks.lock);
   for(int i = 0; i < NPROC_HOOK; i++){
     struct proc_hook_entry *h = &proc_hooks.slots[i];
-    if(h->ep != 0 && h->owner_pid != ppid &&
-       ipc_ep_retain_send(h->ep, h->ep_gen) == EIPC_OK){
+    if(h->ep != 0){
       active[n] = *h;
       committed[n] = 0;
       n++;
@@ -445,9 +456,13 @@ proc_notify_fork(int ppid, int cpid)
     req.data[0] = (uint64)ppid;
     req.data[1] = (uint64)cpid;
 
-    int rc = ipc_kcall(active[i].ep, active[i].ep_gen, active[i].badge, &req, &resp);
-    if(rc == EIPC_DEAD)
+    int rc = ipc_kcall(active[i].ep, active[i].ep_gen, 0, &req, &resp);
+    if(rc == EIPC_BUSY)
       continue;
+    if(rc == EIPC_DEAD){
+      proc_hook_reap_dead(active[i].ep, active[i].ep_gen);
+      continue;
+    }
     if(rc != EIPC_OK || resp.status < 0){
       status = -1;
       for(int j = 0; j < i; j++){
@@ -457,15 +472,14 @@ proc_notify_fork(int ppid, int cpid)
         memset(&resp, 0, sizeof(resp));
         req.tag = PROC_HOOK_EXIT;
         req.data[0] = (uint64)cpid;
-        ipc_kcall(active[j].ep, active[j].ep_gen, active[j].badge, &req, &resp);
+        if(ipc_kcall(active[j].ep, active[j].ep_gen, 0, &req, &resp) == EIPC_DEAD)
+          proc_hook_reap_dead(active[j].ep, active[j].ep_gen);
       }
       break;
     }
     committed[i] = 1;
   }
 
-  for(int i = 0; i < n; i++)
-    ipc_ep_release_send(active[i].ep);
   return status;
 }
 
@@ -478,10 +492,8 @@ proc_notify_exit(int pid)
   acquire(&proc_hooks.lock);
   for(int i = 0; i < NPROC_HOOK; i++){
     struct proc_hook_entry *h = &proc_hooks.slots[i];
-    if(h->ep != 0 && h->owner_pid != pid &&
-       ipc_ep_retain_send(h->ep, h->ep_gen) == EIPC_OK){
+    if(h->ep != 0)
       active[n++] = *h;
-    }
   }
   release(&proc_hooks.lock);
 
@@ -493,8 +505,8 @@ proc_notify_exit(int pid)
     req.tag = PROC_HOOK_EXIT;
     req.data[0] = (uint64)pid;
 
-    ipc_kcall(active[i].ep, active[i].ep_gen, active[i].badge, &req, &resp);
-    ipc_ep_release_send(active[i].ep);
+    if(ipc_kcall(active[i].ep, active[i].ep_gen, 0, &req, &resp) == EIPC_DEAD)
+      proc_hook_reap_dead(active[i].ep, active[i].ep_gen);
   }
 }
 

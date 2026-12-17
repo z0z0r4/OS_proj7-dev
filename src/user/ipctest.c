@@ -735,8 +735,15 @@ test_irq_routing_and_bench(void)
   int ep2_raw = ipc_ep_create();
   int ep2 = ipc_cap_mint(ep2_raw, CAP_R, 0);
   ipc_close(ep2_raw);
+  ASSERT_EQ(ipc_recv(ep2, &msg), EIPC_DEAD, "isolated CAP_R EOF before ksource attach");
   ASSERT_EQ(irq_bind(IRQ_TIMER, ep2, TIMER_BIT), EIPC_OK, "re-bind timer IRQ after close");
+  ASSERT_EQ(irq_enable(IRQ_TIMER, ep2), EIPC_OK, "enable timer IRQ on isolated CAP_R");
+  ASSERT_EQ(ipc_recv(ep2, &msg), EIPC_OK, "isolated zero-CAP_W CAP_R blocks & receives via ksources_refs");
+  ASSERT_EQ(msg.tag, IPC_TAG_NOTIFY, "isolated CAP_R timer notify tag");
+  ASSERT_EQ(msg.notify, TIMER_BIT, "isolated CAP_R timer notify bit");
+  ASSERT_EQ(irq_ack(IRQ_TIMER, ep2), EIPC_OK, "ack timer IRQ on isolated CAP_R");
   ASSERT_EQ(irq_unbind(IRQ_TIMER, ep2), EIPC_OK, "unbind timer IRQ");
+  ASSERT_EQ(ipc_recv(ep2, &msg), EIPC_DEAD, "isolated CAP_R EOF once ksources_refs drops to 0");
   ipc_close(ep2);
   printf("OK\n");
 

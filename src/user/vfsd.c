@@ -2256,7 +2256,7 @@ main(int argc, char *argv[])
   if(find_or_alloc_proc(1) == 0)
     exit(1);
 
-  if(proc_hook_register(hook_cap) < 0)
+  if(proc_hook_register(recv_cap) < 0)
     exit(1);
   if(exec_bind(hook_cap) < 0)
     exit(1);

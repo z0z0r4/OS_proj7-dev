@@ -201,6 +201,7 @@ static void
 irq_teardown_locked(int irq)
 {
   struct ipc_endpoint *ep = irq_routes[irq].ep;
+  uint64 ep_gen = irq_routes[irq].ep_gen;
 
   irq_disable_locked(irq);
 
@@ -210,7 +211,7 @@ irq_teardown_locked(int irq)
   irq_routes[irq].ep_gen = 0;
 
   if(ep)
-    ipc_ep_detach_source(ep);
+    ipc_ep_detach_ksource(ep, ep_gen);
 }
 
 // Called from kexit() with no locks held. Revokes p's delegated IRQ authority
@@ -372,7 +373,7 @@ sys_irq_bind(void)
     return EIPC_PERM;
   }
 
-  rc = ipc_ep_attach_source(ep, ep_gen);
+  rc = ipc_ep_attach_ksource(ep, ep_gen);
   if(rc < 0){
     release(&irq_lock);
     return rc;
