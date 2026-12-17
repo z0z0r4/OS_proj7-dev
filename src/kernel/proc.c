@@ -415,16 +415,6 @@ proc_hook_unregister(void)
   return (nrel > 0) ? 0 : -1;
 }
 
-// Release kernel bindings and in-flight IPC state tied to p's current user
-// execution image. Shared by kexec() (image replacement) and kexit() (before
-// closing capabilities and notifying exit subscribers).
-void
-proc_clear_ipc_image(struct proc *p)
-{
-  exec_unbind_pid(p->pid);
-  ipc_proc_clear_image(p);
-}
-
 static int
 proc_notify_fork(int ppid, int cpid)
 {
@@ -606,9 +596,9 @@ kexit(int status)
   if(p == initproc)
     panic("init exiting");
 
-  // Clear image-bound hooks/pending RPCs and close held capabilities first so
+  // Clear image-bound pending RPCs/epochs and close held capabilities first so
   // a dying service cannot AB-BA deadlock with proc_notify_exit() subscribers.
-  proc_clear_ipc_image(p);
+  ipc_proc_clear_image(p);
   ipc_proc_close_caps(p);
 
   // Notify subscribed user-space services before waking waiting parent.

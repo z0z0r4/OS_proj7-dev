@@ -15,8 +15,6 @@ static struct {
   struct spinlock lock;
   struct ipc_endpoint *ep;
   uint64 ep_gen;
-  uint64 badge;
-  int owner_pid;
 } exec_loader;
 
 void
@@ -25,8 +23,19 @@ execinit(void)
   initlock(&exec_loader.lock, "exec_loader");
   exec_loader.ep = 0;
   exec_loader.ep_gen = 0;
-  exec_loader.badge = 0;
-  exec_loader.owner_pid = 0;
+}
+
+static void
+exec_reap_dead(struct ipc_endpoint *ep, uint64 ep_gen)
+{
+  if(ep == 0 || ep_gen == 0)
+    return;
+  acquire(&exec_loader.lock);
+  if(exec_loader.ep == ep && exec_loader.ep_gen == ep_gen){
+    exec_loader.ep = 0;
+    exec_loader.ep_gen = 0;
+  }
+  release(&exec_loader.lock);
 }
 
 int
@@ -40,42 +49,27 @@ exec_bind(int cap)
 
   struct ipc_endpoint *ep = 0;
   uint64 ep_gen = 0;
-  uint64 badge = 0;
-  if(ipc_cap_resolve(p, cap, CAP_W, &ep, &ep_gen, &badge) != EIPC_OK)
-    return -1;
-  if(ipc_ep_retain_send(ep, ep_gen) != EIPC_OK)
+  if(ipc_cap_resolve(p, cap, CAP_R, &ep, &ep_gen, 0) != EIPC_OK)
     return -1;
 
-  struct ipc_endpoint *old_ep = 0;
   acquire(&exec_loader.lock);
-  old_ep = exec_loader.ep;
-  exec_loader.ep = ep;
-  exec_loader.ep_gen = ep_gen;
-  exec_loader.badge = badge;
-  exec_loader.owner_pid = p->pid;
-  release(&exec_loader.lock);
-
-  if(old_ep != 0)
-    ipc_ep_release_send(old_ep);
-  return 0;
-}
-
-void
-exec_unbind_pid(int pid)
-{
-  struct ipc_endpoint *old_ep = 0;
-  acquire(&exec_loader.lock);
-  if(exec_loader.ep != 0 && exec_loader.owner_pid == pid){
-    old_ep = exec_loader.ep;
+  if(exec_loader.ep != 0){
+    if(ipc_ep_epoch_alive(exec_loader.ep, exec_loader.ep_gen)){
+      release(&exec_loader.lock);
+      return -1;
+    }
     exec_loader.ep = 0;
     exec_loader.ep_gen = 0;
-    exec_loader.badge = 0;
-    exec_loader.owner_pid = 0;
   }
+  if(ipc_ep_attach_ksource(ep, ep_gen) != EIPC_OK){
+    release(&exec_loader.lock);
+    return -1;
+  }
+  exec_loader.ep = ep;
+  exec_loader.ep_gen = ep_gen;
   release(&exec_loader.lock);
 
-  if(old_ep != 0)
-    ipc_ep_release_send(old_ep);
+  return 0;
 }
 
 struct elf_source {
@@ -113,7 +107,6 @@ mem_elf_read(void *ctx, uchar *dst, uint64 off, uint64 n)
 struct ipc_elf_ctx {
   struct ipc_endpoint *ep;
   uint64 ep_gen;
-  uint64 badge;
   int    slot;
   uint64 gen;
 };
@@ -141,9 +134,11 @@ ipc_elf_read(void *ctx, uchar *dst, uint64 off, uint64 n)
     req.data[2] = off + done;
     req.data[3] = chunk;
 
-    if(ipc_kcall_grant(ec->ep, ec->ep_gen, ec->badge, &req, &rep,
-                       dst + done, (uint32)chunk, IPC_GRANT_W) != EIPC_OK ||
-       rep.status != (int)chunk)
+    int krc = ipc_kcall_grant(ec->ep, ec->ep_gen, 0, &req, &rep,
+                              dst + done, (uint32)chunk, IPC_GRANT_W);
+    if(krc == EIPC_DEAD)
+      exec_reap_dead(ec->ep, ec->ep_gen);
+    if(krc != EIPC_OK || rep.status != (int)chunk)
       return -1;
 
     done += chunk;
@@ -219,15 +214,10 @@ exec_load_from_ipc(struct proc *p, char *path,
 {
   struct ipc_endpoint *ep = 0;
   uint64 ep_gen = 0;
-  uint64 badge = 0;
 
   acquire(&exec_loader.lock);
-  if(exec_loader.ep != 0 && exec_loader.owner_pid != p->pid &&
-     ipc_ep_retain_send(exec_loader.ep, exec_loader.ep_gen) == EIPC_OK){
-    ep = exec_loader.ep;
-    ep_gen = exec_loader.ep_gen;
-    badge = exec_loader.badge;
-  }
+  ep = exec_loader.ep;
+  ep_gen = exec_loader.ep_gen;
   release(&exec_loader.lock);
   if(ep == 0)
     return -1;
@@ -240,17 +230,16 @@ exec_load_from_ipc(struct proc *p, char *path,
   req.tag = EXEC_OP_OPEN;
   req.data[0] = (uint64)p->pid;
 
-  if(ipc_kcall_grant(ep, ep_gen, badge, &req, &rep,
-                     path, plen, IPC_GRANT_R) != EIPC_OK ||
-     rep.status < 0){
-    ipc_ep_release_send(ep);
+  int open_rc = ipc_kcall_grant(ep, ep_gen, 0, &req, &rep,
+                                path, plen, IPC_GRANT_R);
+  if(open_rc == EIPC_DEAD)
+    exec_reap_dead(ep, ep_gen);
+  if(open_rc != EIPC_OK || rep.status < 0)
     return -1;
-  }
 
   struct ipc_elf_ctx ctx;
   ctx.ep = ep;
   ctx.ep_gen = ep_gen;
-  ctx.badge = badge;
   ctx.slot = rep.status;
   ctx.gen = rep.data[0];
 
@@ -264,9 +253,9 @@ exec_load_from_ipc(struct proc *p, char *path,
   req.tag = EXEC_OP_CLOSE;
   req.data[0] = (uint64)ctx.slot;
   req.data[1] = ctx.gen;
-  ipc_kcall(ep, ep_gen, badge, &req, &rep);
+  if(ipc_kcall(ep, ep_gen, 0, &req, &rep) == EIPC_DEAD)
+    exec_reap_dead(ep, ep_gen);
 
-  ipc_ep_release_send(ep);
   return rc;
 }
 
@@ -358,7 +347,7 @@ kexec(char *path, char **argv)
   safestrcpy(p->name, last, sizeof(p->name));
 
   // Commit to the user image.
-  proc_clear_ipc_image(p);
+  ipc_proc_clear_image(p);
 
   oldpagetable = p->pagetable;
   p->pagetable = pagetable;

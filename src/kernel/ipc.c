@@ -432,36 +432,6 @@ ipc_ep_notify(struct ipc_endpoint *ep, uint64 bits)
   release(&ep->lock);
 }
 
-int
-ipc_ep_retain_send(struct ipc_endpoint *ep, uint64 ep_gen)
-{
-  if(ep == 0)
-    return EIPC_INVAL;
-  acquire(&ep->lock);
-  if(ep_gen == 0 || ep->receiver == 0 || ep->receiver_epoch != ep_gen){
-    release(&ep->lock);
-    return EIPC_DEAD;
-  }
-  ep->refcnt++;
-  ep->send_refs++;
-  release(&ep->lock);
-  return EIPC_OK;
-}
-
-void
-ipc_ep_release_send(struct ipc_endpoint *ep)
-{
-  if(ep == 0)
-    return;
-  acquire(&ep->lock);
-  ep->send_refs--;
-  ep->refcnt--;
-  ep_wake_dead_queues(ep);
-  if(ep->refcnt == 0)
-    ep->notify_pending = 0;
-  release(&ep->lock);
-}
-
 // Non-interruptible synchronous kernel-originated RPC (sender_pid = 0).
 static void drain_and_clear_grants_locked(struct proc *self);
 

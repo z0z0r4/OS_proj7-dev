@@ -43,7 +43,6 @@ void            early_uart_puts(const char*);
 // exec.c
 void            execinit(void);
 int             exec_bind(int);
-void            exec_unbind_pid(int);
 int             kexec(char*, char**);
 
 // kalloc.c
@@ -65,7 +64,6 @@ int             kfork(void);
 int             kfork_svc(void);
 int             proc_hook_register(int);
 int             proc_hook_unregister(void);
-void            proc_clear_ipc_image(struct proc*);
 int             growproc(int);
 void            proc_mapstacks(pagetable_t);
 pagetable_t     proc_pagetable(struct proc *);
@@ -173,8 +171,6 @@ int             ipc_ep_epoch_alive(struct ipc_endpoint *, uint64);
 int             ipc_ep_attach_ksource(struct ipc_endpoint *, uint64);
 void            ipc_ep_detach_ksource(struct ipc_endpoint *, uint64);
 void            ipc_ep_notify(struct ipc_endpoint *, uint64);
-int             ipc_ep_retain_send(struct ipc_endpoint *, uint64);
-void            ipc_ep_release_send(struct ipc_endpoint *);
 int             ipc_kcall(struct ipc_endpoint *, uint64, uint64, const struct ipc_request_msg *, struct ipc_reply_msg *);
 int             ipc_kcall_grant(struct ipc_endpoint *, uint64, uint64, const struct ipc_request_msg *, struct ipc_reply_msg *, void *, uint32, uint16);
 
