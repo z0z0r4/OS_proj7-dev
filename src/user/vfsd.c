@@ -5,7 +5,6 @@
 //
 
 #include "user/vfs_internal.h"
-#include "include/fs.h" // Confined strictly to legacy read(dirfd) struct dirent shim
 
 int                vfs_recv_cap;
 int                vfs_console_cap;
@@ -14,8 +13,7 @@ struct ipc_loop    vfs_srv_loop;
 uchar              vfs_stage[STAGE_SZ];
 struct exec_handle exec_slots[NEXEC_SLOT];
 
-static uint64        exec_gen_seq;
-static struct dirent legacy_dirent_stage[64];
+static uint64      exec_gen_seq;
 
 static int
 read_grant_cstr_slot(uint64 rcvid, int gslot, char *dst, uint32 max_len)
@@ -140,64 +138,6 @@ handle_open(const struct ipc_request_msg *req)
   return fd;
 }
 
-// Legacy compatibility shim confined strictly to vfsd: adapts backend-neutral
-// struct fs_dirent records from FS_OP_READDIR into 16-byte xv6 struct dirent
-// entries for legacy callers (such as inherited usertests) calling read(dirfd).
-static int
-vfs_read_legacy_dirents(struct vfs_file *vf, uint64 rcvid, uint32 n)
-{
-  uint32 max_total = n / (uint32)sizeof(struct dirent);
-  if(max_total == 0)
-    return 0;
-
-  uint32 emitted_total = 0;
-  uint32 bytes_written = 0;
-  const uint32 stage_cap = (uint32)(sizeof(legacy_dirent_stage) / sizeof(legacy_dirent_stage[0]));
-
-  while(emitted_total < max_total){
-    uint32 want = max_total - emitted_total;
-    if(want > stage_cap)
-      want = stage_cap;
-
-    uint next_off = vf->off;
-    int r = fs_readdir(vf->vp, vfs_stage, &next_off, STAGE_SZ, want);
-    if(r < 0 || !vfile_inode_ok(vf))
-      return (bytes_written > 0) ? (int)bytes_written : -1;
-    if(r == 0){
-      vf->off = next_off;
-      break;
-    }
-
-    uint32 pos = 0;
-    uint32 cnt = 0;
-    while(pos + FS_DIRENT_HDR_SIZE <= (uint32)r && cnt < want){
-      const struct fs_dirent *fde = (const struct fs_dirent *)(vfs_stage + pos);
-      if(fde->reclen < FS_DIRENT_HDR_SIZE || pos + fde->reclen > (uint32)r)
-        break;
-      struct dirent *lde = &legacy_dirent_stage[cnt++];
-      memset(lde, 0, sizeof(*lde));
-      lde->inum = (ushort)fde->ino;
-      if(lde->inum == 0)
-        lde->inum = 1;
-      uint32 copy_len = fde->namelen < DIRSIZ ? fde->namelen : DIRSIZ;
-      if(FS_DIRENT_HDR_SIZE + copy_len > fde->reclen)
-        copy_len = fde->reclen - FS_DIRENT_HDR_SIZE;
-      memmove(lde->name, fde->name, copy_len);
-      pos += fde->reclen;
-    }
-    if(cnt == 0)
-      break;
-
-    uint32 out_bytes = cnt * (uint32)sizeof(struct dirent);
-    if(ipc_grant_write(rcvid, 0, bytes_written, legacy_dirent_stage, out_bytes) != EIPC_OK)
-      return (bytes_written > 0) ? (int)bytes_written : -1;
-    vf->off = next_off;
-    emitted_total += cnt;
-    bytes_written += out_bytes;
-  }
-  return (int)bytes_written;
-}
-
 static int
 handle_getdents(const struct ipc_request_msg *req)
 {
@@ -289,10 +229,8 @@ handle_read(const struct ipc_request_msg *req)
   }
 
   if(vf->type == VF_INODE && vf->vp != 0){
-    if(!vfile_inode_ok(vf))
+    if(!vfile_inode_ok(vf) || vf->vp->type == T_DIR)
       return -1;
-    if(vf->vp->type == T_DIR)
-      return vfs_read_legacy_dirents(vf, req->rcvid, (uint32)n);
 
     uint32 total = 0;
     while(total < (uint32)n){

@@ -4,6 +4,7 @@
 #include "include/stat.h"
 #include "user/user.h"
 #include "include/fs.h"
+#include "abi/fs_abi.h"
 #include "include/fcntl.h"
 #include "kernel/syscall.h"
 #include "kernel/memlayout.h"
@@ -1398,12 +1399,9 @@ concreate(char *s)
 {
   enum { N = 40 };
   char file[3];
-  int i, pid, n, fd;
+  int i, pid, n, nr, fd;
   char fa[N];
-  struct {
-    ushort inum;
-    char name[DIRSIZ];
-  } de;
+  uchar dent_buf[512];
 
   file[0] = 'C';
   file[2] = '\0';
@@ -1436,21 +1434,26 @@ concreate(char *s)
   memset(fa, 0, sizeof(fa));
   fd = open(".", 0);
   n = 0;
-  while(read(fd, &de, sizeof(de)) > 0){
-    if(de.inum == 0)
-      continue;
-    if(de.name[0] == 'C' && de.name[2] == '\0'){
-      i = de.name[1] - '0';
-      if(i < 0 || i >= sizeof(fa)){
-        printf("%s: concreate weird file %s\n", s, de.name);
-        exit(1);
+  while((nr = getdents(fd, dent_buf, sizeof(dent_buf))) > 0){
+    int pos = 0;
+    while(pos + (int)FS_DIRENT_HDR_SIZE <= nr){
+      struct fs_dirent *de = (struct fs_dirent *)(dent_buf + pos);
+      if(de->reclen < FS_DIRENT_HDR_SIZE || pos + de->reclen > nr)
+        break;
+      if(de->namelen == 2 && de->name[0] == 'C'){
+        i = de->name[1] - '0';
+        if(i < 0 || i >= sizeof(fa)){
+          printf("%s: concreate weird file %s\n", s, de->name);
+          exit(1);
+        }
+        if(fa[i]){
+          printf("%s: concreate duplicate file %s\n", s, de->name);
+          exit(1);
+        }
+        fa[i] = 1;
+        n++;
       }
-      if(fa[i]){
-        printf("%s: concreate duplicate file %s\n", s, de.name);
-        exit(1);
-      }
-      fa[i] = 1;
-      n++;
+      pos += de->reclen;
     }
   }
   close(fd);
@@ -1915,6 +1918,10 @@ dirfile(char *s)
   fd = open(".", 0);
   if(write(fd, "x", 1) > 0){
     printf("%s: write . succeeded!\n", s);
+    exit(1);
+  }
+  if(read(fd, buf, 16) >= 0){
+    printf("%s: read . succeeded!\n", s);
     exit(1);
   }
   close(fd);

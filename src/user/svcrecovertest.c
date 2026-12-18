@@ -228,9 +228,9 @@ test_xv6fsd_recovery(void)
 
   // Mid-stream root directory FD (vf->off > 0) must also fail across crash.
   int half_root_fd = open("/", O_RDONLY);
-  char dbuf[16];
-  if(half_root_fd < 0 || read(half_root_fd, dbuf, sizeof(dbuf)) != sizeof(dbuf))
-    fail("open/partial-read half_root_fd failed");
+  uchar dbuf[32];
+  if(half_root_fd < 0 || getdents(half_root_fd, dbuf, sizeof(dbuf)) <= 0)
+    fail("open/partial-getdents half_root_fd failed");
 
   // Open-unlinked file on "/" whose disk inode is pinned solely in xv6fsd RAM.
   int orphan_fd = open("/rec_xv6_orphan", O_CREATE | O_RDWR | O_TRUNC);
@@ -319,7 +319,7 @@ test_xv6fsd_recovery(void)
      write(orphan_fd, "X", 1) >= 0 ||
      fstat(orphan_fd, &cst) >= 0)
     fail("pre-crash orphan_fd I/O unexpectedly succeeded");
-  if(read(half_root_fd, sbuf, sizeof(sbuf)) >= 0 ||
+  if(getdents(half_root_fd, dbuf, sizeof(dbuf)) >= 0 ||
      fstat(half_root_fd, &cst) >= 0 ||
      close(half_root_fd) < 0)
     fail("pre-crash mid-stream root directory FD unexpectedly resurrected");
@@ -348,8 +348,8 @@ test_xv6fsd_recovery(void)
 
   int root_dir_fd = open("/", O_RDONLY);
   if(root_dir_fd < 0 || fstat(root_dir_fd, &cst) < 0 ||
-     cst.type != T_DIR || read(root_dir_fd, sbuf, sizeof(sbuf)) <= 0)
-    fail("open/fstat/read on / failed after xv6fsd restart");
+     cst.type != T_DIR || getdents(root_dir_fd, dbuf, sizeof(dbuf)) <= 0)
+    fail("open/fstat/getdents on / failed after xv6fsd restart");
   close(root_dir_fd);
 
   if(open("/rec_xv6_orphan", O_RDONLY) >= 0)
