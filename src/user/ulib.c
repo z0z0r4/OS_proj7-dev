@@ -38,16 +38,11 @@ open(const char *path, int omode)
   grant.len = MAXPATH;
   grant.flags = IPC_GRANT_R;
 
-  for(;;){
-    if(ipc_call_grant(CAP_VFSD, &req, &resp, &grant, 1) != EIPC_OK)
-      return -1;
-    if(resp.status != VFS_EAGAIN){
-      if(resp.status == 0)
-        stdin_kind = 0;
-      return resp.status;
-    }
-    pause(1);
-  }
+  if(ipc_call_grant(CAP_VFSD, &req, &resp, &grant, 1) != EIPC_OK)
+    return -1;
+  if(resp.status == 0)
+    stdin_kind = 0;
+  return resp.status;
 }
 
 int
@@ -449,13 +444,9 @@ stat(const char *n, struct stat *st)
   grants[1].len = sizeof(struct stat);
   grants[1].flags = IPC_GRANT_W;
 
-  for(;;){
-    if(ipc_call_grant(CAP_VFSD, &req, &resp, grants, 2) != EIPC_OK)
-      return -1;
-    if(resp.status != VFS_EAGAIN)
-      return resp.status;
-    pause(1);
-  }
+  if(ipc_call_grant(CAP_VFSD, &req, &resp, grants, 2) != EIPC_OK)
+    return -1;
+  return resp.status;
 }
 
 int

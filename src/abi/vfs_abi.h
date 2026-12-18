@@ -26,10 +26,6 @@
 #define VFS_OP_GETDENTS       16
 #define VFS_OP_STAT           17
 
-// Transient open backoff status when a mount is draining active readers for umount
-// (distinct from EIPC_* [-1..-6] so transport errors never masquerade as retryable)
-#define VFS_EAGAIN            (-200)
-
 // Async notification bit sent by consoled -> vfsd when console input arrives
 #define VFS_NOTIFY_CONSOLE_RX (1ULL << 0)
 

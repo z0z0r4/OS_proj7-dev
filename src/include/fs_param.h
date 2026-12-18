@@ -10,7 +10,6 @@
 #define NVNODE             (NINODE * 3)         // maximum cached vnodes in vfsd
 #define NMOUNT               8                  // maximum active mount table entries
 #define NEXEC_SLOT          16                  // maximum concurrent kernel exec stream handles
-#define UMOUNT_DRAIN_BUDGET 12                  // bounded open-backoff budget while draining umount
 #define NDEV                10                  // maximum major device number
 
 // Block cache, WAL redo log, and logical volume layout parameters

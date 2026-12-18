@@ -142,39 +142,8 @@ skipelem(char *path, char *name, int *too_long)
   return path;
 }
 
-int
-pid_holds_fd_on_mount(int pid, const struct mount *mnt)
-{
-  struct vfs_proc *pr = find_proc(pid);
-  if(pr == 0 || mnt == 0)
-    return 0;
-  for(int fd = 0; fd < NOFILE; fd++){
-    int vf_idx = pr->ofile[fd];
-    if(vf_idx >= 0 && vfiles[vf_idx].vp != 0 && vfiles[vf_idx].vp->mnt == mnt)
-      return 1;
-  }
-  return 0;
-}
-
-static int
-mount_only_other_fds_busy(const struct mount *mnt, int caller_pid)
-{
-  if(mnt == 0 || pid_holds_fd_on_mount(caller_pid, mnt))
-    return 0;
-  for(int i = 0; i < NPROC; i++){
-    if(procs[i].used && procs[i].cwd != 0 && procs[i].cwd->mnt == mnt)
-      return 0;
-  }
-  for(int i = 0; i < NEXEC_SLOT; i++){
-    if(exec_slots[i].used && exec_slots[i].vp != 0 && exec_slots[i].vp->mnt == mnt)
-      return 0;
-  }
-  return 1;
-}
-
 struct vnode *
-namex_ext(int pid, char *path, int nameiparent, char *name,
-          int open_gate, int *eagain_out)
+namex(int pid, char *path, int nameiparent, char *name)
 {
   struct vnode *vp;
 
@@ -203,15 +172,6 @@ namex_ext(int pid, char *path, int nameiparent, char *name,
     vput(vp);
     struct vnode *mroot = vfs_mounted_root(next);
     if(mroot != 0){
-      if(open_gate && mroot->mnt != 0 && mroot->mnt->drain_budget > 0 &&
-         !pid_holds_fd_on_mount(pid, mroot->mnt)){
-        mroot->mnt->drain_budget--;
-        if(eagain_out)
-          *eagain_out = 1;
-        vput(mroot);
-        vput(next);
-        return 0;
-      }
       vput(next);
       next = mroot;
     }
@@ -240,12 +200,6 @@ namex_ext(int pid, char *path, int nameiparent, char *name,
 }
 
 struct vnode *
-namex(int pid, char *path, int nameiparent, char *name)
-{
-  return namex_ext(pid, path, nameiparent, name, 0, 0);
-}
-
-struct vnode *
 vfs_namei(int pid, char *path)
 {
   char name[MAXPATH];
@@ -259,12 +213,11 @@ vfs_nameiparent(int pid, char *path, char *name)
 }
 
 struct vnode *
-vfs_create_path_ext(int pid, char *path, short type,
-                    short major, short minor, int open_existing,
-                    int open_gate, int *eagain_out)
+vfs_create_path(int pid, char *path, short type,
+                short major, short minor, int open_existing)
 {
   char name[MAXPATH];
-  struct vnode *dp = namex_ext(pid, path, 1, name, open_gate, eagain_out);
+  struct vnode *dp = vfs_nameiparent(pid, path, name);
   if(dp == 0)
     return 0;
   if(namecmp(name, ".") == 0 || namecmp(name, "..") == 0 || dp->type != T_DIR){
@@ -274,13 +227,6 @@ vfs_create_path_ext(int pid, char *path, short type,
   struct vnode *vp = fs_create(dp, name, type, major, minor, open_existing);
   vput(dp);
   return vp;
-}
-
-struct vnode *
-vfs_create_path(int pid, char *path, short type,
-                short major, short minor, int open_existing)
-{
-  return vfs_create_path_ext(pid, path, type, major, minor, open_existing, 0, 0);
 }
 
 int
@@ -630,13 +576,6 @@ vfs_do_umount(int pid, char *path)
   mnt->state = MOUNT_UNMOUNTING;
   if(vfs_mount_busy(mnt)){
     mnt->state = MOUNTED;
-    if(mnt->drain_budget == 0 &&
-       (!mnt->drain_armed || mnt->close_gen != mnt->last_drain_gen) &&
-       mount_only_other_fds_busy(mnt, pid)){
-      mnt->drain_budget = UMOUNT_DRAIN_BUDGET;
-      mnt->last_drain_gen = mnt->close_gen;
-      mnt->drain_armed = 1;
-    }
     if(mp != 0)
       vput(mp);
     if(parent != 0)

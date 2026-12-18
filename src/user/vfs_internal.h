@@ -71,10 +71,6 @@ struct mount {
   struct vnode    *root;
   char             mp_name[FS_MAXNAME + 1];
   char             mp_subpath[MAXPATH];
-  uint64           close_gen;
-  uint64           last_drain_gen;
-  int              drain_armed;
-  int              drain_budget;
 };
 
 enum vf_type {
@@ -209,15 +205,9 @@ struct vnode *vfs_root(void);
 struct mount *vfs_mountpoint(struct vnode *vp);
 struct vnode *vfs_mounted_root(struct vnode *vp);
 struct vnode *vfs_lookup(struct vnode *dp, const char *name);
-int           pid_holds_fd_on_mount(int pid, const struct mount *mnt);
-struct vnode *namex_ext(int pid, char *path, int nameiparent, char *name,
-                        int open_gate, int *eagain_out);
 struct vnode *namex(int pid, char *path, int nameiparent, char *name);
 struct vnode *vfs_namei(int pid, char *path);
 struct vnode *vfs_nameiparent(int pid, char *path, char *name);
-struct vnode *vfs_create_path_ext(int pid, char *path, short type,
-                                  short major, short minor, int open_existing,
-                                  int open_gate, int *eagain_out);
 struct vnode *vfs_create_path(int pid, char *path, short type,
                               short major, short minor, int open_existing);
 int           vfs_unlink_path(int pid, char *path);

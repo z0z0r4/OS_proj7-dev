@@ -96,12 +96,10 @@ handle_open(const struct ipc_request_msg *req)
   }
 
   struct vnode *vn = 0;
-  int eagain = 0;
   if(omode & O_CREATE){
-    vn = vfs_create_path_ext(pid, path, T_FILE, 0, 0, 1, 1, &eagain);
+    vn = vfs_create_path(pid, path, T_FILE, 0, 0, 1);
   } else {
-    char lname[MAXPATH];
-    vn = namex_ext(pid, path, 0, lname, 1, &eagain);
+    vn = vfs_namei(pid, path);
     if(vn != 0 && vn->type == T_DIR && omode != O_RDONLY){
       vput(vn);
       vn = 0;
@@ -111,7 +109,7 @@ handle_open(const struct ipc_request_msg *req)
   if(vn == 0){
     vp->ofile[fd] = -1;
     vfiles[vf_idx].refcnt = 0;
-    return eagain ? VFS_EAGAIN : -1;
+    return -1;
   }
 
   if(vn->type == T_DEVICE &&
@@ -467,11 +465,9 @@ handle_stat(const struct ipc_request_msg *req)
   if(extract_path_grant(req, 0, path, MAXPATH) < 0)
     return -1;
 
-  char lname[MAXPATH];
-  int eagain = 0;
-  struct vnode *vn = namex_ext(req->sender_pid, path, 0, lname, 1, &eagain);
+  struct vnode *vn = vfs_namei(req->sender_pid, path);
   if(vn == 0)
-    return eagain ? VFS_EAGAIN : -1;
+    return -1;
 
   struct stat st;
   int rc = fs_stat(vn, &st);

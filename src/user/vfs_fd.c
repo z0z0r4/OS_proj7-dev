@@ -186,11 +186,8 @@ vfile_close(int vf_idx)
   if(copy.type == VF_PIPE){
     pipe_close_end(copy.pipe_id, copy.writable);
   } else if(copy.type == VF_INODE || copy.type == VF_CONSOLE){
-    if(copy.vp != 0){
-      if(copy.vp->mnt != 0)
-        copy.vp->mnt->close_gen++;
+    if(copy.vp != 0)
       vput(copy.vp);
-    }
   }
 }
 

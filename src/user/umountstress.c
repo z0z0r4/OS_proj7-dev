@@ -10,11 +10,12 @@ static void
 lookup_worker(char *probe, int loops, int pfd)
 {
   char buf[32];
-  int fd, i, ok = 0;
+  int fd, i, ok = 0, miss_streak = 0;
 
   for(i = 0; i < loops; i++){
     fd = open(probe, O_RDONLY);
     if(fd >= 0){
+      miss_streak = 0;
       if(read(fd, buf, sizeof(buf)) <= 0){
         close(fd);
         close(pfd);
@@ -22,7 +23,17 @@ lookup_worker(char *probe, int loops, int pfd)
       }
       close(fd);
       ok++;
+    } else if(++miss_streak >= 16){
+      miss_streak = 0;
+      pause(1);
     }
+
+    // Leave a brief FD-free window between tight bursts so side-effect-free
+    // umount() observes real idle windows alongside concurrent open/read/close.
+    for(int k = 0; k < 4; k++)
+      (void)uptime();
+    if((i & 31) == 31)
+      pause(2);
   }
   write(pfd, &ok, sizeof(ok));
   close(pfd);
@@ -32,7 +43,7 @@ lookup_worker(char *probe, int loops, int pfd)
 static void
 topology_worker(char *fstype, char *path, int dev, int loops, int pfd)
 {
-  int i, ok = 0;
+  int i, ok = 0, busy_streak = 0;
 
   for(i = 0; i < loops; i++){
     if(umount(path) == 0){
@@ -41,6 +52,10 @@ topology_worker(char *fstype, char *path, int dev, int loops, int pfd)
         exit(1);
       }
       ok++;
+      busy_streak = 0;
+    } else if(++busy_streak >= 16){
+      busy_streak = 0;
+      pause(1);
     }
   }
   write(pfd, &ok, sizeof(ok));
