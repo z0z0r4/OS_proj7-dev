@@ -66,3 +66,5 @@ entry("exec_bind");
 entry("findpid");
 entry("ipc_grant_cap");
 entry("ipc_call_caps");
+entry("proc_set_tier");
+entry("proc_get_tier");

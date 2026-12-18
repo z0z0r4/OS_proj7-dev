@@ -37,6 +37,7 @@ open(const char *path, int omode)
         stdin_kind = 0;
       return resp.status;
     }
+    pause(1);
   }
 }
 

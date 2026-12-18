@@ -32,6 +32,7 @@
 
 struct xv6_inode {
   int    used;
+  int    valid;
   uint   inum;
   uint64 vfs_refs;
   short  type;
@@ -187,11 +188,68 @@ xi_find(uint inum)
   return 0;
 }
 
+static void
+xi_invalidate_all(void)
+{
+  for(int i = 0; i < NINODE; i++){
+    if(!itable[i].used)
+      continue;
+    if(itable[i].vfs_refs == 0)
+      memset(&itable[i], 0, sizeof(itable[i]));
+    else
+      itable[i].valid = 0;
+  }
+}
+
+static int
+xi_ensure_valid(struct xv6_inode *xi)
+{
+  if(xi == 0 || !xi->used)
+    return -1;
+  if(xlog.needs_recover){
+    if(xv6_log_recover_pending(&xlog) < 0)
+      return -1;
+    xi_invalidate_all();
+  }
+  if(xi->valid)
+    return 0;
+
+  struct bbuf *bp = bcache_read(&bc, IBLOCK(xi->inum, sb));
+  if(bp == 0)
+    return -1;
+  struct dinode *dip = (struct dinode *)bp->data + (xi->inum % IPB);
+  if(dip->type == 0){
+    bcache_relse(&bc, bp);
+    return -1;
+  }
+  xi->type = dip->type;
+  xi->major = dip->major;
+  xi->minor = dip->minor;
+  xi->nlink = dip->nlink;
+  xi->size = dip->size;
+  memmove(xi->addrs, dip->addrs, sizeof(xi->addrs));
+  xi->valid = 1;
+  bcache_relse(&bc, bp);
+  return 0;
+}
+
+static int
+xv6_tx_end(void)
+{
+  if(xv6_log_end(&xlog) < 0){
+    xi_invalidate_all();
+    return -1;
+  }
+  return 0;
+}
+
 static struct xv6_inode *
 xi_find_pinned(uint inum)
 {
   struct xv6_inode *xi = xi_find(inum);
   if(xi == 0 || xi->vfs_refs == 0)
+    return 0;
+  if(xi_ensure_valid(xi) < 0)
     return 0;
   return xi;
 }
@@ -229,9 +287,16 @@ xi_load(uint inum, int pin)
 {
   if(inum == 0 || inum >= sb.ninodes)
     return 0;
+  if(xlog.needs_recover){
+    if(xv6_log_recover_pending(&xlog) < 0)
+      return 0;
+    xi_invalidate_all();
+  }
 
   struct xv6_inode *xi = xi_find(inum);
   if(xi != 0){
+    if(xi_ensure_valid(xi) < 0)
+      return 0;
     if(pin)
       xi->vfs_refs++;
     return xi;
@@ -255,6 +320,7 @@ xi_load(uint inum, int pin)
   }
 
   xi->inum = inum;
+  xi->valid = 1;
   xi->vfs_refs = pin ? 1 : 0;
   xi->type = dip->type;
   xi->major = dip->major;
@@ -432,9 +498,12 @@ xv6_reclaim_inode(struct xv6_inode *xi)
     return;
   if(xv6_itrunc_tx(xi) == 0){
     xi->type = 0;
-    xv6_iupdate(xi);
+    if(xv6_iupdate(xi) < 0)
+      xlog.err = 1;
+  } else {
+    xlog.err = 1;
   }
-  xv6_log_end(&xlog);
+  xv6_tx_end();
 }
 
 // ---- Internal kernel-style byte read/write for directories ----
@@ -775,7 +844,8 @@ handle_create_common(const struct ipc_request_msg *req,
   for(uint inum = 1; inum < sb.ninodes; inum++){
     struct bbuf *bp = bcache_read(&bc, IBLOCK(inum, sb));
     if(bp == 0){
-      xv6_log_end(&xlog);
+      xlog.err = 1;
+      xv6_tx_end();
       xi_free_slot(xi);
       reply_status(req->rcvid, -1);
       return;
@@ -790,7 +860,8 @@ handle_create_common(const struct ipc_request_msg *req,
       int wrc = xv6_log_write(&xlog, bp);
       bcache_relse(&bc, bp);
       if(wrc < 0){
-        xv6_log_end(&xlog);
+        xlog.err = 1;
+        xv6_tx_end();
         xi_free_slot(xi);
         reply_status(req->rcvid, -1);
         return;
@@ -802,7 +873,8 @@ handle_create_common(const struct ipc_request_msg *req,
   }
 
   if(new_inum == 0){
-    xv6_log_end(&xlog);
+    xlog.err = 1;
+    xv6_tx_end();
     xi_free_slot(xi);
     console_log_str("ialloc: no inodes\n");
     reply_status(req->rcvid, -1);
@@ -810,6 +882,7 @@ handle_create_common(const struct ipc_request_msg *req,
   }
 
   xi->inum = new_inum;
+  xi->valid = 1;
   xi->vfs_refs = 1;
   xi->type = type;
   xi->major = major;
@@ -839,7 +912,7 @@ handle_create_common(const struct ipc_request_msg *req,
       goto fail;
   }
 
-  if(xv6_log_end(&xlog) < 0){
+  if(xv6_tx_end() < 0){
     xi_free_slot(xi);
     reply_status(req->rcvid, -1);
     return;
@@ -849,10 +922,8 @@ handle_create_common(const struct ipc_request_msg *req,
   return;
 
 fail:
-  xi->nlink = 0;
-  xv6_iupdate(xi);
-  xv6_log_end(&xlog);
-  xv6_reclaim_inode(xi);
+  xlog.err = 1;
+  xv6_tx_end();
   xi_free_slot(xi);
   reply_status(req->rcvid, -1);
 }
@@ -904,7 +975,7 @@ handle_unlink(const struct ipc_request_msg *req)
   memset(&de, 0, sizeof(de));
   if(xv6_write_local_tx(dp, (const uchar *)&de, off, sizeof(de)) != (int)sizeof(de)){
     xlog.err = 1;
-    xv6_log_end(&xlog);
+    xv6_tx_end();
     xi_release_temp(target);
     reply_status(req->rcvid, -1);
     return;
@@ -914,7 +985,7 @@ handle_unlink(const struct ipc_request_msg *req)
     dp->nlink--;
     if(xv6_iupdate(dp) < 0){
       xlog.err = 1;
-      xv6_log_end(&xlog);
+      xv6_tx_end();
       xi_release_temp(target);
       reply_status(req->rcvid, -1);
       return;
@@ -924,13 +995,13 @@ handle_unlink(const struct ipc_request_msg *req)
   target->nlink--;
   if(xv6_iupdate(target) < 0){
     xlog.err = 1;
-    xv6_log_end(&xlog);
+    xv6_tx_end();
     xi_release_temp(target);
     reply_status(req->rcvid, -1);
     return;
   }
 
-  if(xv6_log_end(&xlog) < 0){
+  if(xv6_tx_end() < 0){
     xi_release_temp(target);
     reply_status(req->rcvid, -1);
     return;
@@ -972,22 +1043,20 @@ handle_link(const struct ipc_request_msg *req)
 
   target->nlink++;
   if(xv6_iupdate(target) < 0){
-    target->nlink--;
     xlog.err = 1;
-    xv6_log_end(&xlog);
+    xv6_tx_end();
     reply_status(req->rcvid, -1);
     return;
   }
 
   if(xv6_dirlink_tx(dp, name, target->inum) < 0){
-    target->nlink--;
-    xv6_iupdate(target);
-    xv6_log_end(&xlog);
+    xlog.err = 1;
+    xv6_tx_end();
     reply_status(req->rcvid, -1);
     return;
   }
 
-  if(xv6_log_end(&xlog) < 0){
+  if(xv6_tx_end() < 0){
     reply_status(req->rcvid, -1);
     return;
   }
@@ -1127,10 +1196,15 @@ handle_write(const struct ipc_request_msg *req)
 
     if(cur_off > xi->size)
       xi->size = cur_off;
-    if(tot > 0 || xlog.lh.n > 0)
-      xv6_iupdate(xi);
+    if(tot > 0 || xlog.lh.n > 0){
+      if(xv6_iupdate(xi) < 0){
+        xlog.err = 1;
+        xv6_tx_end();
+        break;
+      }
+    }
 
-    if(xv6_log_end(&xlog) < 0)
+    if(xv6_tx_end() < 0)
       break;
 
     done += tot;
@@ -1175,7 +1249,7 @@ handle_trunc(const struct ipc_request_msg *req)
   int rc = xv6_itrunc_tx(xi);
   if(rc < 0)
     xlog.err = 1;
-  if(xv6_log_end(&xlog) < 0)
+  if(xv6_tx_end() < 0)
     rc = -1;
   reply_status(req->rcvid, rc);
 }
@@ -1193,7 +1267,7 @@ handle_forget(const struct ipc_request_msg *req)
       xi->vfs_refs -= nlookup;
 
     if(xi->vfs_refs == 0){
-      if(xi->nlink == 0)
+      if(xi_ensure_valid(xi) == 0 && xi->nlink == 0)
         xv6_reclaim_inode(xi);
       xi_free_slot(xi);
     }

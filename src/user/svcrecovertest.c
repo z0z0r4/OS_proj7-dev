@@ -87,8 +87,9 @@ test_ext2d_recovery(void)
   if(mount("ext2", "/mnt", 2) < 0)
     fail("initial mount ext2 failed");
   write_and_verify("/mnt/rec_pre", "EXT2_PRE_CRASH_OK");
-  if(umount("/mnt") < 0)
-    fail("initial umount ext2 failed");
+  mkdir("/mnt/sub");
+  if(mount("fat32", "/mnt/sub", 3) < 0)
+    fail("nested mount fat32 on /mnt/sub failed");
 
   int old_pid = must_findpid("ext2d");
   if(kill(old_pid) < 0)
@@ -101,11 +102,21 @@ test_ext2d_recovery(void)
 
   wait_restart("ext2d", old_pid);
 
+  // Parent /mnt cannot unmount while child /mnt/sub is still mounted, yet
+  // /mnt/sub MUST unmount cleanly even though parent ext2d restarted (AUD-12).
+  if(umount("/mnt") >= 0)
+    fail("parent /mnt unmounted while nested /mnt/sub still mounted");
+  if(umount("/mnt/sub") < 0)
+    fail("nested /mnt/sub unmount deadlocked after parent ext2d restart");
+  if(umount("/mnt") < 0)
+    fail("stale /mnt unmount after /mnt/sub unmount failed");
+
   if(mount("ext2", "/mnt", 2) < 0)
     fail("remount ext2 after restart failed");
   verify_read_exact("/mnt/rec_pre", "EXT2_PRE_CRASH_OK");
   write_and_verify("/mnt/rec_post", "EXT2_POST_CRASH_OK");
-  if(unlink("/mnt/rec_pre") < 0 || unlink("/mnt/rec_post") < 0)
+  if(unlink("/mnt/rec_pre") < 0 || unlink("/mnt/rec_post") < 0 ||
+     unlink("/mnt/sub") < 0)
     fail("unlink ext2 probes failed");
   if(umount("/mnt") < 0)
     fail("umount ext2 after recovery failed");

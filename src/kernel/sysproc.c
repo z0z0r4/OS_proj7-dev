@@ -167,6 +167,21 @@ sys_findpid(void)
 }
 
 uint64
+sys_proc_set_tier(void)
+{
+  int pid, tier;
+  argint(0, &pid);
+  argint(1, &tier);
+  return (uint64)kproc_set_tier(pid, tier);
+}
+
+uint64
+sys_proc_get_tier(void)
+{
+  return (uint64)kproc_get_tier();
+}
+
+uint64
 sys_exec(void)
 {
   char path[MAXPATH], *argv[MAXARG];
