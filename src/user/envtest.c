@@ -195,15 +195,15 @@ child_kernel_bounds(void)
     exit(11);
 
   // 3. Oversized env strings exceeding user stack must fail cleanly.
-  static char big[512];
+  static char big[1024];
   memset(big, 'x', sizeof(big) - 1);
   big[0] = 'B';
   big[1] = '=';
   big[sizeof(big) - 1] = '\0';
-  static char *big_env[16];
-  for(int i = 0; i < 15; i++)
+  static char *big_env[USERSTACK * 4 + 2];
+  for(int i = 0; i < USERSTACK * 4 + 1; i++)
     big_env[i] = big;
-  big_env[15] = 0;
+  big_env[USERSTACK * 4 + 1] = 0;
   if(execve("/envtest", argv, big_env) != -1)
     exit(12);
 
