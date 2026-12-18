@@ -480,16 +480,15 @@ launch_vfsd(void)
   if(vfs_epoch == 0)
     return -1;
 
-  struct svc_cap_spec caps[6] = {
+  struct svc_cap_spec caps[5] = {
     { svc_eps[SVC_VFS],     CAP_R, 0 },
-    { svc_eps[SVC_VFS],     CAP_W, 0 },
     { svc_eps[SVC_CONSOLE], CAP_W, 0 },
     { svc_eps[SVC_XV6FS],   CAP_W, vfs_epoch },
     { svc_eps[SVC_EXT2],    CAP_W, vfs_epoch },
     { svc_eps[SVC_FAT32],   CAP_W, vfs_epoch },
   };
   int pid = spawn_service("/boot/vfsd", "vfsd", svc_tiers[SVC_VFS],
-                          caps, 6, 0, 0);
+                          caps, 5, 0, 0);
   if(pid < 0)
     return -1;
   if(wait_service_ping(svc_eps[SVC_VFS], VFS_OP_PING) < 0){

@@ -24,9 +24,9 @@ struct ipc_endpoint {
   uint64 receiver_epoch;            // Monotonic receiver incarnation ID (0 when no CAP_R exists)
   struct proc *receiver;            // Sole process holding CAP_R (0 when none)
   struct proc *recv_waiter;         // Single BLOCKED_RECV waiter (0 if not blocked in recv)
-  int refcnt;                       // Total references (caps + external kernel sources)
-  int send_refs;                    // Caps holding CAP_W or CAP_N + external kernel sources
-  int ext_sources;                  // Attached kernel notification sources (e.g. IRQs)
+  int refcnt;                       // Total capability references (CAP_R/W/N/GRANT_*)
+  int send_refs;                    // Capabilities holding CAP_W or CAP_N
+  int ksources_refs;                // Kernel input sources attached to current receiver_epoch
   struct proc *sendq_head;          // FIFO queue of BLOCKED_SEND procs
   struct proc *sendq_tail;
   uint64 notify_pending;            // Asynchronous notification bitmask
@@ -134,7 +134,7 @@ ipcinit(void)
     endpoints[i].recv_waiter = 0;
     endpoints[i].refcnt = 0;
     endpoints[i].send_refs = 0;
-    endpoints[i].ext_sources = 0;
+    endpoints[i].ksources_refs = 0;
     endpoints[i].sendq_head = 0;
     endpoints[i].sendq_tail = 0;
     endpoints[i].notify_pending = 0;
@@ -272,7 +272,7 @@ ep_wake_dead_queues(struct ipc_endpoint *ep)
       woke = 1;
     }
   }
-  if(ep->send_refs == 0 && ep->notify_pending == 0){
+  if(ep->send_refs == 0 && ep->ksources_refs == 0 && ep->notify_pending == 0){
     struct proc *r = take_recv_waiter_locked(ep);
     if(r != 0){
       acquire(&r->lock);
@@ -396,30 +396,30 @@ ipc_ep_epoch_alive(struct ipc_endpoint *ep, uint64 ep_gen)
 }
 
 int
-ipc_ep_attach_source(struct ipc_endpoint *ep, uint64 ep_gen)
+ipc_ep_attach_ksource(struct ipc_endpoint *ep, uint64 ep_gen)
 {
+  if(ep == 0)
+    return EIPC_INVAL;
   acquire(&ep->lock);
   if(ep_gen == 0 || ep->receiver == 0 || ep->receiver_epoch != ep_gen){
     release(&ep->lock);
     return EIPC_DEAD;
   }
-  ep->refcnt++;
-  ep->send_refs++;
-  ep->ext_sources++;
+  ep->ksources_refs++;
   release(&ep->lock);
   return EIPC_OK;
 }
 
 void
-ipc_ep_detach_source(struct ipc_endpoint *ep)
+ipc_ep_detach_ksource(struct ipc_endpoint *ep, uint64 ep_gen)
 {
+  if(ep == 0 || ep_gen == 0)
+    return;
   acquire(&ep->lock);
-  ep->ext_sources--;
-  ep->send_refs--;
-  ep->refcnt--;
-  ep_wake_dead_queues(ep);
-  if(ep->refcnt == 0)
-    ep->notify_pending = 0;
+  if(ep->receiver != 0 && ep->receiver_epoch == ep_gen && ep->ksources_refs > 0){
+    ep->ksources_refs--;
+    ep_wake_dead_queues(ep);
+  }
   release(&ep->lock);
 }
 
@@ -429,36 +429,6 @@ ipc_ep_notify(struct ipc_endpoint *ep, uint64 bits)
   acquire(&ep->lock);
   if(ep->receiver != 0)
     ep_notify_locked(ep, bits);
-  release(&ep->lock);
-}
-
-int
-ipc_ep_retain_send(struct ipc_endpoint *ep, uint64 ep_gen)
-{
-  if(ep == 0)
-    return EIPC_INVAL;
-  acquire(&ep->lock);
-  if(ep_gen == 0 || ep->receiver == 0 || ep->receiver_epoch != ep_gen){
-    release(&ep->lock);
-    return EIPC_DEAD;
-  }
-  ep->refcnt++;
-  ep->send_refs++;
-  release(&ep->lock);
-  return EIPC_OK;
-}
-
-void
-ipc_ep_release_send(struct ipc_endpoint *ep)
-{
-  if(ep == 0)
-    return;
-  acquire(&ep->lock);
-  ep->send_refs--;
-  ep->refcnt--;
-  ep_wake_dead_queues(ep);
-  if(ep->refcnt == 0)
-    ep->notify_pending = 0;
   release(&ep->lock);
 }
 
@@ -480,7 +450,6 @@ ipc_check_topo_locked(struct proc *self, struct ipc_endpoint *ep)
     return EIPC_TOPO;
   return EIPC_OK;
 }
-
 // Non-interruptible synchronous kernel-originated RPC (sender_pid = 0).
 static void drain_and_clear_grants_locked(struct proc *self);
 
@@ -525,6 +494,10 @@ ipc_kcall_grant_common(struct ipc_endpoint *ep, uint64 ep_gen, uint64 badge,
   if(ep_gen == 0 || ep->receiver == 0 || ep->receiver_epoch != ep_gen){
     release(&ep->lock);
     return EIPC_DEAD;
+  }
+  if(ep->receiver == self_proc){
+    release(&ep->lock);
+    return EIPC_BUSY;
   }
   if(check_topo && ipc_check_topo_locked(self_proc, ep) != EIPC_OK){
     release(&ep->lock);
@@ -624,7 +597,7 @@ ipc_kcall(struct ipc_endpoint *ep, uint64 ep_gen, uint64 badge,
 }
 
 // Post-capability-teardown kernel RPC used exclusively by kexit() -> proc_notify_exit()
-// AFTER proc_clear_ipc_image() and ipc_proc_close_caps() have closed all capabilities
+// AFTER ipc_proc_clear_image() and ipc_proc_close_caps() have closed all capabilities
 // and cancelled all pending callers (proving myproc() has zero incoming wait edges).
 int
 ipc_kcall_teardown(struct ipc_endpoint *ep, uint64 ep_gen, uint64 badge,
@@ -653,7 +626,7 @@ ipc_close_slot(struct proc *p, int cap)
   p->ipc_caps[cap].badge = 0;
   p->ipc_caps[cap].ep = 0;
 
-  int detach_ext = 0;
+  int detach_irq = 0;
   uint64 dead_epoch = 0;
   acquire(&ep->lock);
   if(rights & CAP_R){
@@ -665,8 +638,10 @@ ipc_close_slot(struct proc *p, int cap)
     ep->receiver = 0;
     ep->receiver_epoch = 0;
     ep->notify_pending = 0;
-    if(ep->ext_sources > 0)
-      detach_ext = 1;
+    if(ep->ksources_refs > 0){
+      detach_irq = 1;
+      ep->ksources_refs = 0;
+    }
   }
   if(rights & (CAP_W | CAP_N))
     ep->send_refs--;
@@ -676,7 +651,7 @@ ipc_close_slot(struct proc *p, int cap)
     ep->notify_pending = 0;
   release(&ep->lock);
 
-  if(detach_ext)
+  if(detach_irq)
     irq_unbind_ep(ep, dead_epoch);
 
   return EIPC_OK;
@@ -734,7 +709,7 @@ ipc_proc_fork(struct proc *parent, struct proc *child)
 static void
 ep_reset_receiver_image(struct proc *p, struct ipc_endpoint *ep)
 {
-  int detach_ext = 0;
+  int detach_irq = 0;
   uint64 old_epoch = 0;
 
   acquire(&ep->lock);
@@ -745,13 +720,14 @@ ep_reset_receiver_image(struct proc *p, struct ipc_endpoint *ep)
   old_epoch = ep->receiver_epoch;
   ep->receiver_epoch = alloc_receiver_epoch();
   ep_cancel_targeted_senders_locked(ep);
-  if(ep->ext_sources > 0){
-    detach_ext = 1;
+  if(ep->ksources_refs > 0){
+    detach_irq = 1;
+    ep->ksources_refs = 0;
     ep->notify_pending = 0;
   }
   release(&ep->lock);
 
-  if(!detach_ext)
+  if(!detach_irq)
     return;
 
   irq_unbind_ep(ep, old_epoch);
@@ -1110,8 +1086,8 @@ do_ipc_recv(struct proc *self, struct ipc_endpoint *ep, uint64 umsg_addr)
     return EIPC_OK;
   }
 
-  // Priority 3: If no senders exist at all, return EOF/DEAD immediately.
-  if(ep->send_refs == 0){
+  // Priority 3: If no user senders or kernel sources exist at all, return EOF/DEAD immediately.
+  if(ep->send_refs == 0 && ep->ksources_refs == 0){
     release(&ep->lock);
     return EIPC_DEAD;
   }
@@ -1207,7 +1183,7 @@ sys_ipc_ep_create(void)
       ep->recv_waiter = 0;
       ep->refcnt = 1;
       ep->send_refs = 0;
-      ep->ext_sources = 0;
+      ep->ksources_refs = 0;
       ep->sendq_head = 0;
       ep->sendq_tail = 0;
       ep->notify_pending = 0;

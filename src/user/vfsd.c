@@ -2434,16 +2434,15 @@ handle_hook_exit(const struct ipc_request_msg *req)
 int
 main(int argc, char *argv[])
 {
-  if(argc < 7)
+  if(argc < 6)
     exit(1);
 
   recv_cap = atoi(argv[1]);
-  int hook_cap = atoi(argv[2]);
-  console_cap = atoi(argv[3]);
+  console_cap = atoi(argv[2]);
   fs_caps[FS_NONE] = -1;
-  fs_caps[FS_XV6] = atoi(argv[4]);
-  fs_caps[FS_EXT2] = atoi(argv[5]);
-  fs_caps[FS_FAT32] = atoi(argv[6]);
+  fs_caps[FS_XV6] = atoi(argv[3]);
+  fs_caps[FS_EXT2] = atoi(argv[4]);
+  fs_caps[FS_FAT32] = atoi(argv[5]);
 
   // Mount root xv6fs volume (triggers WAL replay and orphan reclamation in xv6fsd)
   // and seed PID 1 (init) working directory at "/".
@@ -2452,11 +2451,10 @@ main(int argc, char *argv[])
   if(find_or_alloc_proc(1) == 0)
     exit(1);
 
-  if(proc_hook_register(hook_cap) < 0)
+  if(proc_hook_register(recv_cap) < 0)
     exit(1);
-  if(exec_bind(hook_cap) < 0)
+  if(exec_bind(recv_cap) < 0)
     exit(1);
-  ipc_close(hook_cap);
 
   ipc_loop_init(&srv_loop, recv_cap);
   struct ipc_request_msg req;

@@ -490,6 +490,17 @@ test_privilege_isolation(void)
   if(exec_bind(CAP_VFSD) != -1)
     fail("ordinary process allowed exec_bind()");
 
+  int priv_ep = ipc_ep_create();
+  int priv_r = (priv_ep >= 0) ? ipc_cap_mint(priv_ep, CAP_R, 0) : -1;
+  if(priv_ep < 0 || priv_r < 0)
+    fail("failed to create local CAP_R for hook privilege test");
+  if(proc_hook_register(priv_r) != -1)
+    fail("ordinary process allowed proc_hook_register(CAP_R)");
+  if(exec_bind(priv_r) != -1)
+    fail("ordinary process allowed exec_bind(CAP_R)");
+  ipc_close(priv_r);
+  ipc_close(priv_ep);
+
   struct ipc_request_msg req;
   struct ipc_reply_msg resp;
   memset(&req, 0, sizeof(req));
