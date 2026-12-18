@@ -521,11 +521,11 @@ fs_stat(struct vnode *vp, struct stat *st)
   return 0;
 }
 
-static void
+static int
 fs_trunc(struct vnode *vp)
 {
   if(vp == 0 || vp->mnt == 0)
-    return;
+    return -1;
 
   struct ipc_request_msg req;
   struct ipc_reply_msg rep;
@@ -533,7 +533,7 @@ fs_trunc(struct vnode *vp)
   memset(&rep, 0, sizeof(rep));
   req.tag = FS_OP_TRUNC;
   req.data[0] = (uint64)vp->inum;
-  (void)fs_call_vnode(vp, &req, &rep, 0, 0);
+  return (fs_call_vnode(vp, &req, &rep, 0, 0) == 0) ? 0 : -1;
 }
 
 static struct vnode *
@@ -1834,8 +1834,14 @@ handle_open(const struct ipc_request_msg *req)
     return -1;
   }
 
-  if((omode & O_TRUNC) && vn->type == T_FILE)
-    fs_trunc(vn);
+  if((omode & O_TRUNC) && vn->type == T_FILE){
+    if(fs_trunc(vn) < 0){
+      vput(vn);
+      vp->ofile[fd] = -1;
+      vfiles[vf_idx].refcnt = 0;
+      return -1;
+    }
+  }
 
   struct vfs_file *vf = &vfiles[vf_idx];
   vf->type = (vn->type == T_DEVICE) ? VF_CONSOLE : VF_INODE;
