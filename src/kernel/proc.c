@@ -885,7 +885,7 @@ forkret(void)
     __sync_synchronize();
 
     // Bootstrap PID 1 directly from the in-memory initramfs archive.
-    p->trapframe->a0 = kexec("/boot/init", (char *[]){ "/init", 0 });
+    p->trapframe->a0 = kexec("/boot/init", (char *[]){ "/init", 0 }, 0);
     if (p->trapframe->a0 == -1) {
       panic("exec");
     }

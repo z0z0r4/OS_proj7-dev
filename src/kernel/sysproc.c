@@ -181,42 +181,81 @@ sys_proc_get_tier(void)
   return (uint64)kproc_get_tier();
 }
 
+static void
+free_strvec(char **vec, int cap)
+{
+  for(int i = 0; i < cap && vec[i] != 0; i++)
+    kfree(vec[i]);
+}
+
+static int
+fetch_strvec(uint64 uvec, char **vec, int cap)
+{
+  uint64 ustr;
+
+  memset(vec, 0, sizeof(char *) * cap);
+  for(int i = 0; ; i++){
+    if(i >= cap)
+      return -1;
+    uint64 addr = uvec + sizeof(uint64) * i;
+    if(addr < uvec)
+      return -1;
+    if(fetchaddr(addr, &ustr) < 0)
+      return -1;
+    if(ustr == 0){
+      vec[i] = 0;
+      return 0;
+    }
+    vec[i] = kalloc();
+    if(vec[i] == 0)
+      return -1;
+    if(fetchstr(ustr, vec[i], PGSIZE) < 0)
+      return -1;
+  }
+}
+
 uint64
 sys_exec(void)
 {
   char path[MAXPATH], *argv[MAXARG];
-  int i;
-  uint64 uargv, uarg;
+  uint64 uargv;
 
   argaddr(1, &uargv);
   if(argstr(0, path, MAXPATH) < 0)
     return -1;
-  memset(argv, 0, sizeof(argv));
-  for(i = 0; ; i++){
-    if(i >= NELEM(argv))
-      goto bad;
-    if(fetchaddr(uargv + sizeof(uint64) * i, (uint64 *)&uarg) < 0)
-      goto bad;
-    if(uarg == 0){
-      argv[i] = 0;
-      break;
-    }
-    argv[i] = kalloc();
-    if(argv[i] == 0)
-      goto bad;
-    if(fetchstr(uarg, argv[i], PGSIZE) < 0)
-      goto bad;
+  if(fetch_strvec(uargv, argv, NELEM(argv)) < 0){
+    free_strvec(argv, NELEM(argv));
+    return -1;
   }
 
-  int ret = kexec(path, argv);
-
-  for(i = 0; i < NELEM(argv) && argv[i] != 0; i++)
-    kfree(argv[i]);
-
+  int ret = kexec(path, argv, 0);
+  free_strvec(argv, NELEM(argv));
   return ret;
+}
 
-bad:
-  for(i = 0; i < NELEM(argv) && argv[i] != 0; i++)
-    kfree(argv[i]);
-  return -1;
+uint64
+sys_execve(void)
+{
+  char path[MAXPATH], *argv[MAXARG], *envp[MAXENV + 1];
+  uint64 uargv, uenvp;
+
+  argaddr(1, &uargv);
+  argaddr(2, &uenvp);
+  if(argstr(0, path, MAXPATH) < 0)
+    return -1;
+  memset(envp, 0, sizeof(envp));
+  if(fetch_strvec(uargv, argv, NELEM(argv)) < 0){
+    free_strvec(argv, NELEM(argv));
+    return -1;
+  }
+  if(uenvp != 0 && fetch_strvec(uenvp, envp, NELEM(envp)) < 0){
+    free_strvec(envp, NELEM(envp));
+    free_strvec(argv, NELEM(argv));
+    return -1;
+  }
+
+  int ret = kexec(path, argv, uenvp != 0 ? envp : 0);
+  free_strvec(envp, NELEM(envp));
+  free_strvec(argv, NELEM(argv));
+  return ret;
 }

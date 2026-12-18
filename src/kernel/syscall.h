@@ -40,3 +40,4 @@
 #define SYS_ipc_call_caps        54
 #define SYS_proc_set_tier        55
 #define SYS_proc_get_tier        56
+#define SYS_execve               57

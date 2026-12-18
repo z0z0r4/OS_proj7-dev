@@ -707,7 +707,8 @@ main(void)
           // user processes inherit only CAP_VFSD.
           int keep_vfs[1] = { CAP_VFSD };
           close_all_except_list(keep_vfs, 1);
-          exec("sh", argv);
+          char *sh_envp[] = { "PATH=.:/", 0 };
+          execve("/sh", argv, sh_envp);
           if(console_alive())
             printf("init: exec sh failed\n");
           exit(1);

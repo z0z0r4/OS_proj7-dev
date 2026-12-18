@@ -8,6 +8,7 @@
 #define NPROCNAME      16                  // max process name length (including NUL)
 #define NCPU            8                  // maximum number of CPUs
 #define MAXARG         32                  // max exec arguments
+#define MAXENV         32                  // max execve environment variables
 #define MAXPATH       128                  // maximum program/argument path length
 #define USERSTACK       1                  // user stack pages
 #define PROC_TIER_FREE      0              // untiered process (init & ordinary user apps)

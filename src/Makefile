@@ -168,7 +168,7 @@ $(BUILD)/$K/%.o: $K/%.S
 tags: $(OBJS)
 	etags kernel/*.S kernel/*.c
 
-ULIB = $(BUILD)/$U/ulib.o $(BUILD)/$U/usys.o $(BUILD)/$U/printf.o $(BUILD)/$U/umalloc.o
+ULIB = $(BUILD)/$U/ulib.o $(BUILD)/$U/usys.o $(BUILD)/$U/printf.o $(BUILD)/$U/umalloc.o $(BUILD)/$U/env.o
 BCACHE_LIB = $(BUILD)/$U/bcache.o
 
 $(BUILD)/$U/_%: $(BUILD)/$U/%.o $(ULIB) $(USER_LD)
@@ -292,6 +292,7 @@ UPROGS=\
 	$(BUILD)/$U/_constest\
 	$(BUILD)/$U/_fdtest\
 	$(BUILD)/$U/_bcachetest\
+	$(BUILD)/$U/_envtest\
 	$(BUILD)/$U/_svcrecovertest\
 	$(BUILD)/$U/_vfsrecovertest\
 

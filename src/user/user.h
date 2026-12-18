@@ -16,6 +16,8 @@ int read(int, void*, int);
 int close(int);
 int kill(int);
 int exec(const char*, char**);
+int execve(const char*, char**, char**);
+int execvp(const char*, char**);
 int open(const char*, int);
 int mknod(const char*, short, short);
 int unlink(const char*);
@@ -85,7 +87,11 @@ int findpid(const char *name);
 int proc_set_tier(int pid, int tier);
 int proc_get_tier(void);
 
-// ulib.c
+// ulib.c & env.c
+extern char **environ;
+char* getenv(const char*);
+int setenv(const char*, const char*, int);
+int unsetenv(const char*);
 int stat(const char*, struct stat*);
 char* strcpy(char*, const char*);
 void *memmove(void*, const void*, int);
