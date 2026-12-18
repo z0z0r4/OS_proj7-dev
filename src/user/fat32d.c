@@ -52,6 +52,7 @@
 
 struct fat32_fs {
   int    used;
+  int    faulted;
   uint   bytes_per_sec;
   uint   sec_per_clus;
   uint   cluster_size;
@@ -392,8 +393,11 @@ fat32_write_fat(uint clus, uint val)
   fat32_put32(buf, val & FAT32_MASK);
   for(uint i = 0; i < fat32fs.num_fats; i++){
     if(bcache_write_bytes(&bc, fat32_fat_offset(i, clus), buf, sizeof(buf)) !=
-       (int)sizeof(buf))
+       (int)sizeof(buf)){
+      if(i > 0)
+        fat32fs.faulted = 1;
       return -1;
+    }
   }
   return 0;
 }
@@ -470,15 +474,24 @@ fat32_link_fat_pair(uint prev_clus, uint newclus)
       fat32_put32(bp->data + (off_prev % BLK_BSIZE), newclus & FAT32_MASK);
       int rc = bcache_write(&bc, bp);
       bcache_relse(&bc, bp);
-      if(rc < 0)
+      if(rc < 0){
+        if(i > 0)
+          fat32fs.faulted = 1;
         return -1;
+      }
     } else {
       uchar b_eoc[4], b_lnk[4];
       fat32_put32(b_eoc, FAT32_EOC);
       fat32_put32(b_lnk, newclus & FAT32_MASK);
-      if(bcache_write_bytes(&bc, off_new, b_eoc, 4) != 4 ||
-         bcache_write_bytes(&bc, off_prev, b_lnk, 4) != 4)
+      if(bcache_write_bytes(&bc, off_new, b_eoc, 4) != 4){
+        if(i > 0)
+          fat32fs.faulted = 1;
         return -1;
+      }
+      if(bcache_write_bytes(&bc, off_prev, b_lnk, 4) != 4){
+        fat32fs.faulted = 1;
+        return -1;
+      }
     }
   }
   return 0;
@@ -504,39 +517,50 @@ fat32_append_cluster(uint prev_clus)
   return fat32_append_cluster_opt(prev_clus, 1);
 }
 
-static void
+static int
 fat32_free_after(uint first)
 {
   if(first < 2)
-    return;
+    return 0;
   uint cur = 0;
   if(fat32_read_fat(first, &cur) < 0)
-    return;
-  fat32_write_fat(first, FAT32_EOC);
+    return -1;
+  if(fat32_write_fat(first, FAT32_EOC) < 0)
+    return -1;
 
   uint hops = 0;
   while(!fat32_is_eoc(cur) && cur >= 2){
     if(++hops > fat32fs.nclus)
       break;
     uint next = 0;
-    if(fat32_read_fat(cur, &next) < 0)
-      break;
-    fat32_write_fat(cur, 0);
+    if(fat32_read_fat(cur, &next) < 0){
+      fat32fs.faulted = 1;
+      return -1;
+    }
+    if(fat32_write_fat(cur, 0) < 0){
+      fat32fs.faulted = 1;
+      return -1;
+    }
     if(cur < fat32fs.next_free)
       fat32fs.next_free = cur;
     cur = next;
   }
+  return 0;
 }
 
-static void
+static int
 fat32_free_chain(uint first)
 {
-  fat32_free_after(first);
+  int rc = fat32_free_after(first);
   if(first >= 2){
-    fat32_write_fat(first, 0);
-    if(first < fat32fs.next_free)
+    if(fat32_write_fat(first, 0) < 0){
+      fat32fs.faulted = 1;
+      rc = -1;
+    } else if(first < fat32fs.next_free){
       fat32fs.next_free = first;
+    }
   }
+  return rc;
 }
 
 static uint
@@ -1148,6 +1172,8 @@ fat32_op_create(void *ctx, uint dir_inum, const char *name, uint nlen,
                 short type, int open_existing, struct fs_node_info *out)
 {
   (void)ctx;
+  if(fat32fs.faulted)
+    return FS_ERR_ROFS;
   struct fat32_node *dp = fn_find_pinned(dir_inum);
   if(dp == 0)
     return FS_ERR_BADF;
@@ -1197,7 +1223,8 @@ fat32_op_create(void *ctx, uint dir_inum, const char *name, uint nlen,
     uint dotdot_clus = (dp->first_clus == fat32fs.root_clus) ? 0 : dp->first_clus;
     if(fat32_add_entry(clus, dot, FAT32_ATTR_DIR, clus, 0, &dot_off) < 0 ||
        fat32_add_entry(clus, dotdot, FAT32_ATTR_DIR, dotdot_clus, 0, &dot_off) < 0){
-      fat32_remove_entry(entry_off);
+      if(fat32_remove_entry(entry_off) < 0)
+        fat32fs.faulted = 1;
       fat32_free_chain(clus);
       return FS_ERR_IO;
     }
@@ -1225,6 +1252,8 @@ static int
 fat32_op_unlink(void *ctx, uint dir_inum, const char *name, uint nlen)
 {
   (void)ctx;
+  if(fat32fs.faulted)
+    return FS_ERR_ROFS;
   struct fat32_node *dp = fn_find_pinned(dir_inum);
   if(dp == 0)
     return FS_ERR_BADF;
@@ -1254,8 +1283,10 @@ fat32_op_unlink(void *ctx, uint dir_inum, const char *name, uint nlen)
     fn_release_temp(target);
     return FS_ERR_IO;
   }
-  for(int i = 0; i < loc.lfn_cnt; i++)
-    fat32_remove_entry(loc.lfn_offs[i]);
+  for(int i = 0; i < loc.lfn_cnt; i++){
+    if(fat32_remove_entry(loc.lfn_offs[i]) < 0)
+      fat32fs.faulted = 1;
+  }
 
   target->dirent_off = 0;
   target->nlink = 0;
@@ -1457,6 +1488,8 @@ static int
 fat32_op_write(void *ctx, uint64 rcvid, uint inum, uint off, uint n)
 {
   (void)ctx;
+  if(fat32fs.faulted)
+    return FS_ERR_ROFS;
   struct fat32_node *fn = fn_find_pinned(inum);
   if(fn == 0)
     return FS_ERR_BADF;
@@ -1484,7 +1517,7 @@ fat32_op_write(void *ctx, uint64 rcvid, uint inum, uint off, uint n)
     if(fn->first_clus == 0){
       uint clus = fat32_alloc_cluster_opt((off == 0 && full_clus) ? 0 : 1);
       if(clus == 0){
-        err = FS_ERR_NOSPC;
+        err = fat32fs.faulted ? FS_ERR_IO : FS_ERR_NOSPC;
         break;
       }
       fn->first_clus = clus;
@@ -1494,7 +1527,7 @@ fat32_op_write(void *ctx, uint64 rcvid, uint inum, uint off, uint n)
     uint clus = fat32_cluster_at_opt(fn, off / fat32fs.cluster_size, 1,
                                      full_clus ? 0 : 1);
     if(clus == 0){
-      err = FS_ERR_NOSPC;
+      err = fat32fs.faulted ? FS_ERR_IO : FS_ERR_NOSPC;
       break;
     }
     if(bcache_write_bytes(&bc,
@@ -1510,8 +1543,10 @@ fat32_op_write(void *ctx, uint64 rcvid, uint inum, uint off, uint n)
   if(off > fn->size)
     fn->size = off;
   if(tot > 0 || !err){
-    if(fat32_sync_node(fn) < 0)
+    if(fat32_sync_node(fn) < 0){
+      fat32fs.faulted = 1;
       return FS_ERR_IO;
+    }
   }
   if(tot > 0)
     return (int)tot;
@@ -1536,20 +1571,30 @@ static int
 fat32_op_trunc(void *ctx, uint inum)
 {
   (void)ctx;
+  if(fat32fs.faulted)
+    return FS_ERR_ROFS;
   struct fat32_node *fn = fn_find_pinned(inum);
   if(fn == 0)
     return FS_ERR_BADF;
   if(fn->type != T_FILE)
     return FS_ERR_ISDIR;
 
+  int rc = 0;
   if(fn->first_clus >= 2){
-    fat32_free_after(fn->first_clus);
-    fat32_zero_cluster(fn->first_clus);
+    if(fat32_free_after(fn->first_clus) < 0)
+      rc = -1;
+    if(fat32_zero_cluster(fn->first_clus) < 0)
+      rc = -1;
   }
   fn->cache_clus_idx = 0;
   fn->cache_clus_no = 0;
   fn->size = 0;
-  fat32_sync_node(fn);
+  if(fat32_sync_node(fn) < 0)
+    rc = -1;
+  if(rc < 0){
+    fat32fs.faulted = 1;
+    return FS_ERR_IO;
+  }
   return FS_OK;
 }
 

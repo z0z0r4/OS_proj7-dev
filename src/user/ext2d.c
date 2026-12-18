@@ -108,6 +108,7 @@ struct ext2_dirent {
 
 struct ext2_fs {
   int    used;
+  int    faulted;
   uint   block_size;
   uint   inode_size;
   uint64 vol_blocks;
@@ -422,17 +423,23 @@ ext2_alloc_block(void)
         ext2fs.sb.s_free_blocks_count--;
       if(ext2fs.gd.bg_free_blocks_count)
         ext2fs.gd.bg_free_blocks_count--;
-      ext2_write_super();
-      ext2_write_group();
+      if(ext2_write_super() < 0 || ext2_write_group() < 0){
+        ext2fs.faulted = 1;
+        return 0;
+      }
 
       struct bbuf *dbp = bcache_get(&bc, blockno);
-      if(dbp == 0)
+      if(dbp == 0){
+        ext2fs.faulted = 1;
         return 0;
+      }
       memset(dbp->data, 0, BLK_BSIZE);
       rc = bcache_write(&bc, dbp);
       bcache_relse(&bc, dbp);
-      if(rc < 0)
+      if(rc < 0){
+        ext2fs.faulted = 1;
         return 0;
+      }
       return blockno;
     }
   }
@@ -441,34 +448,40 @@ ext2_alloc_block(void)
   return 0;
 }
 
-static void
+static int
 ext2_free_block(uint blockno)
 {
   if(blockno < ext2fs.sb.s_first_data_block ||
      blockno >= ext2fs.sb.s_blocks_count)
-    return;
+    return 0;
   uint bit = blockno - ext2fs.sb.s_first_data_block;
   if(bit >= ext2fs.block_size * 8U)
-    return;
+    return 0;
 
   struct bbuf *bp = bcache_read(&bc, ext2fs.gd.bg_block_bitmap);
   if(bp == 0)
-    return;
+    return -1;
 
   int freed = 0;
   if(ext2_test_bit(bp->data, bit)){
     ext2_clear_bit(bp->data, bit);
-    if(bcache_write(&bc, bp) == 0)
-      freed = 1;
+    if(bcache_write(&bc, bp) < 0){
+      bcache_relse(&bc, bp);
+      return -1;
+    }
+    freed = 1;
   }
   bcache_relse(&bc, bp);
 
   if(freed){
     ext2fs.sb.s_free_blocks_count++;
     ext2fs.gd.bg_free_blocks_count++;
-    ext2_write_super();
-    ext2_write_group();
+    if(ext2_write_super() < 0 || ext2_write_group() < 0){
+      ext2fs.faulted = 1;
+      return -1;
+    }
   }
+  return 0;
 }
 
 static uint
@@ -498,8 +511,10 @@ ext2_alloc_inode(void)
         ext2fs.sb.s_free_inodes_count--;
       if(ext2fs.gd.bg_free_inodes_count)
         ext2fs.gd.bg_free_inodes_count--;
-      ext2_write_super();
-      ext2_write_group();
+      if(ext2_write_super() < 0 || ext2_write_group() < 0){
+        ext2fs.faulted = 1;
+        return 0;
+      }
       return inum;
     }
   }
@@ -508,37 +523,47 @@ ext2_alloc_inode(void)
   return 0;
 }
 
-static void
+static int
 ext2_free_inode(uint inum)
 {
   if(inum == 0 || inum > ext2fs.sb.s_inodes_count)
-    return;
+    return 0;
   uint bit = inum - 1;
   if(bit >= ext2fs.block_size * 8U)
-    return;
+    return 0;
 
   struct bbuf *bp = bcache_read(&bc, ext2fs.gd.bg_inode_bitmap);
   if(bp == 0)
-    return;
+    return -1;
 
   int freed = 0;
   if(ext2_test_bit(bp->data, bit)){
     ext2_clear_bit(bp->data, bit);
-    if(bcache_write(&bc, bp) == 0)
-      freed = 1;
+    if(bcache_write(&bc, bp) < 0){
+      bcache_relse(&bc, bp);
+      return -1;
+    }
+    freed = 1;
   }
   bcache_relse(&bc, bp);
 
+  int rc = 0;
   if(freed){
     ext2fs.sb.s_free_inodes_count++;
     ext2fs.gd.bg_free_inodes_count++;
-    ext2_write_super();
-    ext2_write_group();
+    if(ext2_write_super() < 0 || ext2_write_group() < 0){
+      ext2fs.faulted = 1;
+      rc = -1;
+    }
   }
 
   struct ext2_dinode di;
   memset(&di, 0, sizeof(di));
-  ext2_write_dinode(inum, &di);
+  if(ext2_write_dinode(inum, &di) < 0){
+    ext2fs.faulted = 1;
+    rc = -1;
+  }
+  return rc;
 }
 
 // ---- Block mapping & truncation ----
@@ -666,16 +691,19 @@ ext2_bmap(struct ext2_inode *ei, uint bn, int alloc)
   return blockno;
 }
 
-static void
+static int
 ext2_free_indirect(uint ind_bno)
 {
   uint batch[32];
   uint nind = ext2fs.block_size / sizeof(uint);
+  int rc = 0;
 
   for(uint i = 0; i < nind; ){
     struct bbuf *bp = bcache_read(&bc, ind_bno);
-    if(bp == 0)
+    if(bp == 0){
+      rc = -1;
       break;
+    }
     uint cnt = 0;
     while(i < nind && cnt < 32){
       uint b = ((uint *)bp->data)[i++];
@@ -683,22 +711,29 @@ ext2_free_indirect(uint ind_bno)
         batch[cnt++] = b;
     }
     bcache_relse(&bc, bp);
-    for(uint j = 0; j < cnt; j++)
-      ext2_free_block(batch[j]);
+    for(uint j = 0; j < cnt; j++){
+      if(ext2_free_block(batch[j]) < 0)
+        rc = -1;
+    }
   }
-  ext2_free_block(ind_bno);
+  if(ext2_free_block(ind_bno) < 0)
+    rc = -1;
+  return rc;
 }
 
-static void
+static int
 ext2_free_double_indirect(uint outer_bno)
 {
   uint batch[32];
   uint nind = ext2fs.block_size / sizeof(uint);
+  int rc = 0;
 
   for(uint i = 0; i < nind; ){
     struct bbuf *bp = bcache_read(&bc, outer_bno);
-    if(bp == 0)
+    if(bp == 0){
+      rc = -1;
       break;
+    }
     uint cnt = 0;
     while(i < nind && cnt < 32){
       uint b = ((uint *)bp->data)[i++];
@@ -706,32 +741,44 @@ ext2_free_double_indirect(uint outer_bno)
         batch[cnt++] = b;
     }
     bcache_relse(&bc, bp);
-    for(uint j = 0; j < cnt; j++)
-      ext2_free_indirect(batch[j]);
+    for(uint j = 0; j < cnt; j++){
+      if(ext2_free_indirect(batch[j]) < 0)
+        rc = -1;
+    }
   }
-  ext2_free_block(outer_bno);
+  if(ext2_free_block(outer_bno) < 0)
+    rc = -1;
+  return rc;
 }
 
-static void
+static int
 ext2_itrunc_blocks(struct ext2_inode *ei)
 {
+  int rc = 0;
   for(int i = 0; i < EXT2_NDIRECT; i++){
     if(ei->addrs[i]){
-      ext2_free_block(ei->addrs[i]);
+      if(ext2_free_block(ei->addrs[i]) < 0)
+        rc = -1;
       ei->addrs[i] = 0;
     }
   }
   if(ei->addrs[EXT2_NDIRECT]){
-    ext2_free_indirect(ei->addrs[EXT2_NDIRECT]);
+    if(ext2_free_indirect(ei->addrs[EXT2_NDIRECT]) < 0)
+      rc = -1;
     ei->addrs[EXT2_NDIRECT] = 0;
   }
   if(ei->addrs[EXT2_NDIRECT + 1]){
-    ext2_free_double_indirect(ei->addrs[EXT2_NDIRECT + 1]);
+    if(ext2_free_double_indirect(ei->addrs[EXT2_NDIRECT + 1]) < 0)
+      rc = -1;
     ei->addrs[EXT2_NDIRECT + 1] = 0;
   }
   ei->nblocks = 0;
   ei->size = 0;
-  ext2_sync_inode(ei);
+  if(ext2_sync_inode(ei) < 0)
+    rc = -1;
+  if(rc < 0)
+    ext2fs.faulted = 1;
+  return rc;
 }
 
 static void
@@ -1097,6 +1144,8 @@ ext2_op_create(void *ctx, uint dir_inum, const char *name, uint nlen,
                short type, int open_existing, struct fs_node_info *out)
 {
   (void)ctx;
+  if(ext2fs.faulted)
+    return FS_ERR_ROFS;
   struct ext2_inode *dp = ei_find_pinned(dir_inum);
   if(dp == 0)
     return FS_ERR_BADF;
@@ -1168,8 +1217,9 @@ ext2_op_create(void *ctx, uint dir_inum, const char *name, uint nlen,
     if(ext2_sync_inode(dp) < 0){
       dp->nlink--;
       uint entry_off = 0;
-      if(ext2_find_dirent(dp, name, nlen, 0, &entry_off) == 0)
-        ext2_remove_dirent(entry_off);
+      if(ext2_find_dirent(dp, name, nlen, 0, &entry_off) != 0 ||
+         ext2_remove_dirent(entry_off) < 0)
+        ext2fs.faulted = 1;
       ext2_free_block(bno);
       ext2_free_inode(inum);
       ei_free_slot(ei);
@@ -1194,6 +1244,8 @@ static int
 ext2_op_unlink(void *ctx, uint dir_inum, const char *name, uint nlen)
 {
   (void)ctx;
+  if(ext2fs.faulted)
+    return FS_ERR_ROFS;
   struct ext2_inode *dp = ei_find_pinned(dir_inum);
   if(dp == 0)
     return FS_ERR_BADF;
@@ -1225,6 +1277,7 @@ ext2_op_unlink(void *ctx, uint dir_inum, const char *name, uint nlen)
     dp->nlink--;
     if(ext2_sync_inode(dp) < 0){
       dp->nlink++;
+      ext2fs.faulted = 1;
       ei_release_temp(target);
       return FS_ERR_IO;
     }
@@ -1234,6 +1287,7 @@ ext2_op_unlink(void *ctx, uint dir_inum, const char *name, uint nlen)
   }
 
   if(ext2_sync_inode(target) < 0){
+    ext2fs.faulted = 1;
     ei_release_temp(target);
     return FS_ERR_IO;
   }
@@ -1252,6 +1306,8 @@ ext2_op_link(void *ctx, uint target_inum, uint dir_inum,
              const char *name, uint nlen)
 {
   (void)ctx;
+  if(ext2fs.faulted)
+    return FS_ERR_ROFS;
   struct ext2_inode *target = ei_find_pinned(target_inum);
   struct ext2_inode *dp = ei_find_pinned(dir_inum);
   if(target == 0 || dp == 0)
@@ -1271,12 +1327,14 @@ ext2_op_link(void *ctx, uint target_inum, uint dir_inum,
 
   if(ext2_find_dirent(dp, name, nlen, 0, 0) == 0){
     target->nlink--;
-    ext2_sync_inode(target);
+    if(ext2_sync_inode(target) < 0)
+      ext2fs.faulted = 1;
     return FS_ERR_EXIST;
   }
   if(ext2_dir_add(dp, name, nlen, target->inum, EXT2_FT_REG_FILE) < 0){
     target->nlink--;
-    ext2_sync_inode(target);
+    if(ext2_sync_inode(target) < 0)
+      ext2fs.faulted = 1;
     return FS_ERR_IO;
   }
 
@@ -1465,6 +1523,8 @@ static int
 ext2_op_write(void *ctx, uint64 rcvid, uint inum, uint off, uint n)
 {
   (void)ctx;
+  if(ext2fs.faulted)
+    return FS_ERR_ROFS;
   struct ext2_inode *ei = ei_find_pinned(inum);
   if(ei == 0)
     return FS_ERR_BADF;
@@ -1488,7 +1548,7 @@ ext2_op_write(void *ctx, uint64 rcvid, uint inum, uint off, uint n)
     }
     uint bno = ext2_bmap(ei, off / ext2fs.block_size, 1);
     if(bno == 0){
-      err = FS_ERR_NOSPC;
+      err = ext2fs.faulted ? FS_ERR_IO : FS_ERR_NOSPC;
       break;
     }
     struct bbuf *bp = (off % ext2fs.block_size == 0 && m == ext2fs.block_size)
@@ -1512,8 +1572,10 @@ ext2_op_write(void *ctx, uint64 rcvid, uint inum, uint off, uint n)
   if(off > ei->size)
     ei->size = off;
   if(tot > 0 || !err){
-    if(ext2_sync_inode(ei) < 0)
+    if(ext2_sync_inode(ei) < 0){
+      ext2fs.faulted = 1;
       return FS_ERR_IO;
+    }
   }
   if(tot > 0)
     return (int)tot;
@@ -1538,11 +1600,12 @@ static int
 ext2_op_trunc(void *ctx, uint inum)
 {
   (void)ctx;
+  if(ext2fs.faulted)
+    return FS_ERR_ROFS;
   struct ext2_inode *ei = ei_find_pinned(inum);
   if(ei == 0)
     return FS_ERR_BADF;
-  ext2_itrunc_blocks(ei);
-  return FS_OK;
+  return (ext2_itrunc_blocks(ei) < 0) ? FS_ERR_IO : FS_OK;
 }
 
 static void
