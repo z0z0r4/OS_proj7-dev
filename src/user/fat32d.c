@@ -1483,16 +1483,20 @@ fat32_op_write(void *ctx, uint64 rcvid, uint inum, uint off, uint n)
                      m == fat32fs.cluster_size);
     if(fn->first_clus == 0){
       uint clus = fat32_alloc_cluster_opt((off == 0 && full_clus) ? 0 : 1);
-      if(clus == 0)
+      if(clus == 0){
+        err = FS_ERR_NOSPC;
         break;
+      }
       fn->first_clus = clus;
       fn->cache_clus_idx = 0;
       fn->cache_clus_no = clus;
     }
     uint clus = fat32_cluster_at_opt(fn, off / fat32fs.cluster_size, 1,
                                      full_clus ? 0 : 1);
-    if(clus == 0)
+    if(clus == 0){
+      err = FS_ERR_NOSPC;
       break;
+    }
     if(bcache_write_bytes(&bc,
                           fat32_clus_offset(clus) + (off % fat32fs.cluster_size),
                           buf, m) != (int)m){
@@ -1509,9 +1513,9 @@ fat32_op_write(void *ctx, uint64 rcvid, uint inum, uint off, uint n)
     if(fat32_sync_node(fn) < 0)
       return FS_ERR_IO;
   }
-  if(err)
-    return err;
-  return (int)tot;
+  if(tot > 0)
+    return (int)tot;
+  return err ? err : FS_ERR_IO;
 }
 
 static int

@@ -1487,13 +1487,17 @@ ext2_op_write(void *ctx, uint64 rcvid, uint inum, uint off, uint n)
       break;
     }
     uint bno = ext2_bmap(ei, off / ext2fs.block_size, 1);
-    if(bno == 0)
+    if(bno == 0){
+      err = FS_ERR_NOSPC;
       break;
+    }
     struct bbuf *bp = (off % ext2fs.block_size == 0 && m == ext2fs.block_size)
                       ? bcache_get(&bc, bno)
                       : bcache_read(&bc, bno);
-    if(bp == 0)
+    if(bp == 0){
+      err = FS_ERR_IO;
       break;
+    }
     memmove(bp->data + (off % ext2fs.block_size), buf, m);
     int wrc = bcache_write(&bc, bp);
     bcache_relse(&bc, bp);
@@ -1511,9 +1515,9 @@ ext2_op_write(void *ctx, uint64 rcvid, uint inum, uint off, uint n)
     if(ext2_sync_inode(ei) < 0)
       return FS_ERR_IO;
   }
-  if(err)
-    return err;
-  return (int)tot;
+  if(tot > 0)
+    return (int)tot;
+  return err ? err : FS_ERR_IO;
 }
 
 static int

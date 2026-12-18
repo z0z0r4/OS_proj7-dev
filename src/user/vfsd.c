@@ -2116,7 +2116,7 @@ handle_write(const struct ipc_request_msg *req)
       if(chunk > STAGE_SZ)
         chunk = STAGE_SZ;
       if(ipc_grant_read(req->rcvid, 0, fs_stage, done, chunk) != EIPC_OK)
-        return -1;
+        return (done > 0) ? (int)done : -1;
       int w = fs_write(vf->vp, fs_stage, vf->off, chunk);
       if(w > 0){
         vf->off += (uint)w;
