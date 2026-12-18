@@ -38,6 +38,8 @@ python3 "$ROOT_DIR/tests/runner/run_qemu_case.py" \
   --expect-count "fat32-lfn-ok" 3 \
   --expect "longfilename.txt 2 " \
   --expect "ShortLong.txt" \
+  --expect "fat32_created_long_filename_test.txt 2 " \
+  --expect-count "fat32-created-lfn-ok" 2 \
   --expect-count "FAT32_DONE" 2 \
   --reject "panic:" \
   --reject "kerneltrap" \

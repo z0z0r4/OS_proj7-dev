@@ -20,4 +20,10 @@ ls /fat
 cat /fat/longfilename.txt
 cat /fat/shortlong.txt
 cat /fat/longfi~1.txt
+mkdir /fat/CreatedLongDirName
+echo fat32-created-lfn-ok > /fat/CreatedLongDirName/fat32_created_long_filename_test.txt
+ls /fat/CreatedLongDirName
+cat /fat/CreatedLongDirName/fat32_created_long_filename_test.txt
+rm /fat/CreatedLongDirName/fat32_created_long_filename_test.txt
+rm /fat/CreatedLongDirName
 echo FAT32_DONE
