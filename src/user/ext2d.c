@@ -22,7 +22,7 @@
 #include "abi/blk_abi.h"
 #include "abi/fs_abi.h"
 #include "user/user.h"
-#include "user/ipc_loop.h"
+#include "user/fs_server.h"
 #include "user/bcache.h"
 
 #define EXT2_SUPER_OFFSET 1024U
@@ -127,14 +127,13 @@ struct ext2_inode {
   uint   addrs[NDIRECT + 2];
 };
 
-static int recv_cap = -1;
 static int blk_cap = -1;
-static uint64 client_badge;       // Capability badge of the VFS session owning this mount
 
 static struct bbuf bbufs[NBUF];
 static struct bcache bc;
 static struct ext2_fs ext2fs;
 static struct ext2_inode itable[NINODE];
+static struct fs_server fs_srv;
 
 // ---- Small utilities ----
 
@@ -207,54 +206,15 @@ ext2_dirent_valid(const struct ext2_dirent *de, uint pos, uint block_size)
   return 1;
 }
 
-// ---- IPC reply & grant helpers ----
-
-static struct ipc_loop srv_loop;
+// ---- Node marshaling helper ----
 
 static void
-reply_status(uint64 rcvid, int status)
+ext2_fill_node(const struct ext2_inode *ei, struct fs_node_info *out)
 {
-  if(rcvid == 0)
-    return;
-  struct ipc_reply_msg rep;
-  memset(&rep, 0, sizeof(rep));
-  rep.status = status;
-  ipc_loop_reply(&srv_loop, rcvid, &rep);
-}
-
-static void
-reply_node(uint64 rcvid, const struct ext2_inode *ei)
-{
-  if(rcvid == 0)
-    return;
-  struct ipc_reply_msg rep;
-  memset(&rep, 0, sizeof(rep));
-  rep.status = 0;
-  rep.data[0] = (uint64)ei->inum;
-  rep.data[1] = (uint64)(ushort)ei->type;
-  rep.data[2] = 0;
-  rep.data[3] = 0;
-  ipc_loop_reply(&srv_loop, rcvid, &rep);
-}
-
-static int
-read_name_grant(const struct ipc_request_msg *req, char out[FS_MAXNAME + 1], uint *len_out)
-{
-  uint32 glen = req->grant_len[0];
-  if((req->grant_flags[0] & IPC_GRANT_R) == 0 ||
-     glen == 0 || glen > FS_MAXNAME)
-    return -1;
-
-  if(ipc_grant_read(req->rcvid, 0, out, 0, glen) != EIPC_OK)
-    return -1;
-
-  for(uint32 i = 0; i < glen; i++){
-    if(out[i] == '\0' || out[i] == '/')
-      return -1;
-  }
-  out[glen] = '\0';
-  *len_out = glen;
-  return 0;
+  out->inum = ei->inum;
+  out->type = ei->type;
+  out->major = 0;
+  out->minor = 0;
 }
 
 // ---- Inode cache management ----
@@ -1039,20 +999,10 @@ ext2_validate_group(const struct ext2_super *sb,
   return 0;
 }
 
-// ---- FS_OP_* RPC handlers ----
-
-static int
-check_session(const struct ipc_request_msg *req)
-{
-  if(!ext2fs.used)
-    return FS_ERR_UNMOUNTED;
-  if(req->badge == 0 || req->badge != client_badge)
-    return -1;
-  return 0;
-}
+// ---- FS_OP_* backend callbacks ----
 
 static void
-ext2_teardown_session(uint64 next_badge)
+ext2_teardown_session(void)
 {
   if(ext2fs.used){
     for(int i = 0; i < NINODE; i++){
@@ -1063,43 +1013,23 @@ ext2_teardown_session(uint64 next_badge)
     memset(&ext2fs, 0, sizeof(ext2fs));
     memset(itable, 0, sizeof(itable));
   }
-  client_badge = next_badge;
 }
 
 static void
-handle_mount(const struct ipc_request_msg *req)
+ext2_op_teardown(void *ctx)
 {
-  if(req->badge == 0 || req->badge < client_badge){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-  if(ext2fs.used){
-    if(req->badge == client_badge){
-      reply_status(req->rcvid, -1);
-      return;
-    }
-    // Replacement vfsd session (strictly newer CAP_W badge minted by init):
-    // reclaim any open-but-unlinked (nlink == 0) inodes pinned by the dead
-    // VFS instance before resetting in-memory mount state.
-    ext2_teardown_session(req->badge);
-  }
+  (void)ctx;
+  ext2_teardown_session();
+}
 
-  struct ipc_request_msg breq;
-  struct ipc_reply_msg brep;
-  memset(&breq, 0, sizeof(breq));
-  memset(&brep, 0, sizeof(brep));
-  breq.tag = BLK_OP_INFO;
-  if(ipc_call(blk_cap, &breq, &brep) != EIPC_OK || brep.status < 0 ||
-     brep.data[1] != BSIZE || brep.data[3] != req->data[0]){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-  uint64 vol_blocks = brep.data[0];
+static int
+ext2_op_mount(void *ctx, uint dev, uint64 vol_blocks, struct fs_node_info *root_out)
+{
+  (void)ctx;
+  (void)dev;
 
-  if(bcache_init(&bc, bbufs, NBUF, blk_cap) < 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  if(bcache_init(&bc, bbufs, NBUF, blk_cap) < 0)
+    return FS_ERR_IO;
   memset(itable, 0, sizeof(itable));
 
   struct ext2_super sb;
@@ -1107,23 +1037,18 @@ handle_mount(const struct ipc_request_msg *req)
   uint block_size = 0, inode_size = 0;
 
   if(bcache_read_bytes(&bc, EXT2_SUPER_OFFSET, (uchar *)&sb, sizeof(sb)) !=
-     (int)sizeof(sb)){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-  if(ext2_validate_super(&sb, vol_blocks, &block_size, &inode_size) < 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+     (int)sizeof(sb))
+    return FS_ERR_IO;
+  if(ext2_validate_super(&sb, vol_blocks, &block_size, &inode_size) < 0)
+    return FS_ERR_INVAL;
 
   uint gd_block = sb.s_first_data_block + 1;
   if(gd_block >= sb.s_blocks_count ||
      bcache_read_bytes(&bc, (uint64)gd_block * block_size, (uchar *)&gd, sizeof(gd)) !=
-     (int)sizeof(gd) ||
-     ext2_validate_group(&sb, &gd, block_size, inode_size) < 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+     (int)sizeof(gd))
+    return FS_ERR_IO;
+  if(ext2_validate_group(&sb, &gd, block_size, inode_size) < 0)
+    return FS_ERR_INVAL;
 
   memset(&ext2fs, 0, sizeof(ext2fs));
   ext2fs.used = 1;
@@ -1138,114 +1063,86 @@ handle_mount(const struct ipc_request_msg *req)
     if(root != 0)
       ei_free_slot(root);
     memset(&ext2fs, 0, sizeof(ext2fs));
-    reply_status(req->rcvid, -1);
-    return;
+    return FS_ERR_IO;
   }
 
-  client_badge = req->badge;
-  reply_node(req->rcvid, root);
+  ext2_fill_node(root, root_out);
+  return FS_OK;
 }
 
-static void
-handle_unmount(const struct ipc_request_msg *req)
+static int
+ext2_op_unmount(void *ctx)
 {
+  (void)ctx;
   for(int i = 0; i < NINODE; i++){
-    if(itable[i].used && itable[i].vfs_refs > 0){
-      reply_status(req->rcvid, -1);
-      return;
-    }
+    if(itable[i].used && itable[i].vfs_refs > 0)
+      return FS_ERR_BUSY;
   }
-  ext2_teardown_session(client_badge);
-  reply_status(req->rcvid, 0);
+  ext2_teardown_session();
+  return FS_OK;
 }
 
-static void
-handle_lookup(const struct ipc_request_msg *req)
+static int
+ext2_op_lookup(void *ctx, uint dir_inum, const char *name, uint nlen,
+               struct fs_node_info *out)
 {
-  struct ext2_inode *dp = ei_find_pinned((uint)req->data[0]);
-  if(dp == 0 || dp->type != T_DIR){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-
-  char name[FS_MAXNAME + 1];
-  uint nlen = 0;
-  if(read_name_grant(req, name, &nlen) < 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  (void)ctx;
+  struct ext2_inode *dp = ei_find_pinned(dir_inum);
+  if(dp == 0)
+    return FS_ERR_BADF;
+  if(dp->type != T_DIR)
+    return FS_ERR_NOTDIR;
 
   struct ext2_dirent de;
-  if(ext2_find_dirent(dp, name, nlen, &de, 0) < 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  if(ext2_find_dirent(dp, name, nlen, &de, 0) < 0)
+    return FS_ERR_NOENT;
 
   struct ext2_inode *ei = ei_load(de.inode, 1);
-  if(ei == 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-  reply_node(req->rcvid, ei);
+  if(ei == 0)
+    return FS_ERR_NOMEM;
+  ext2_fill_node(ei, out);
+  return FS_OK;
 }
 
-static void
-handle_create(const struct ipc_request_msg *req)
+static int
+ext2_op_create(void *ctx, uint dir_inum, const char *name, uint nlen,
+               short type, int open_existing, struct fs_node_info *out)
 {
-  struct ext2_inode *dp = ei_find_pinned((uint)req->data[0]);
-  short type = (short)req->data[1];
-  int open_existing = (int)req->data[2];
-  if(dp == 0 || dp->type != T_DIR || dp->nlink < 1){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-
-  char name[FS_MAXNAME + 1];
-  uint nlen = 0;
-  if(read_name_grant(req, name, &nlen) < 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-  if((nlen == 1 && name[0] == '.') ||
-     (nlen == 2 && name[0] == '.' && name[1] == '.')){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  (void)ctx;
+  struct ext2_inode *dp = ei_find_pinned(dir_inum);
+  if(dp == 0)
+    return FS_ERR_BADF;
+  if(dp->type != T_DIR)
+    return FS_ERR_NOTDIR;
+  if(dp->nlink < 1)
+    return FS_ERR_NOENT;
 
   struct ext2_dirent de;
   if(ext2_find_dirent(dp, name, nlen, &de, 0) == 0){
     struct ext2_inode *ex = ei_load(de.inode, 0);
-    if(ex == 0){
-      reply_status(req->rcvid, -1);
-      return;
-    }
+    if(ex == 0)
+      return FS_ERR_NOMEM;
     if(open_existing && type == T_FILE && ex->type == T_FILE){
       ex->vfs_refs++;
-      reply_node(req->rcvid, ex);
-      return;
+      ext2_fill_node(ex, out);
+      return FS_OK;
     }
     ei_release_temp(ex);
-    reply_status(req->rcvid, -1);
-    return;
+    return FS_ERR_EXIST;
   }
 
-  if(type != T_FILE && type != T_DIR){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  if(type != T_FILE && type != T_DIR)
+    return FS_ERR_INVAL;
 
   // Reserve in-memory tracking slot BEFORE mutating on-disk state.
   struct ext2_inode *ei = ei_alloc_slot();
-  if(ei == 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  if(ei == 0)
+    return FS_ERR_NOMEM;
 
   uint inum = ext2_alloc_inode();
   if(inum == 0){
     ei_free_slot(ei);
-    reply_status(req->rcvid, -1);
-    return;
+    return FS_ERR_NOSPC;
   }
 
   struct ext2_dinode di;
@@ -1261,8 +1158,7 @@ handle_create(const struct ipc_request_msg *req)
         ext2_free_block(bno);
       ext2_free_inode(inum);
       ei_free_slot(ei);
-      reply_status(req->rcvid, -1);
-      return;
+      return (bno == 0) ? FS_ERR_NOSPC : FS_ERR_IO;
     }
     di.i_size = ext2fs.block_size;
     di.i_blocks = ext2fs.block_size / 512U;
@@ -1276,8 +1172,7 @@ handle_create(const struct ipc_request_msg *req)
       ext2_free_block(bno);
     ext2_free_inode(inum);
     ei_free_slot(ei);
-    reply_status(req->rcvid, -1);
-    return;
+    return FS_ERR_IO;
   }
 
   if(type == T_DIR){
@@ -1290,8 +1185,7 @@ handle_create(const struct ipc_request_msg *req)
       ext2_free_block(bno);
       ext2_free_inode(inum);
       ei_free_slot(ei);
-      reply_status(req->rcvid, -1);
-      return;
+      return FS_ERR_IO;
     }
   }
 
@@ -1304,54 +1198,39 @@ handle_create(const struct ipc_request_msg *req)
   ei->nblocks = (type == T_DIR) ? 1 : 0;
   ei->addrs[0] = bno;
 
-  reply_node(req->rcvid, ei);
+  ext2_fill_node(ei, out);
+  return FS_OK;
 }
 
-static void
-handle_unlink(const struct ipc_request_msg *req)
+static int
+ext2_op_unlink(void *ctx, uint dir_inum, const char *name, uint nlen)
 {
-  struct ext2_inode *dp = ei_find_pinned((uint)req->data[0]);
-  if(dp == 0 || dp->type != T_DIR){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-
-  char name[FS_MAXNAME + 1];
-  uint nlen = 0;
-  if(read_name_grant(req, name, &nlen) < 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-  if((nlen == 1 && name[0] == '.') ||
-     (nlen == 2 && name[0] == '.' && name[1] == '.')){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  (void)ctx;
+  struct ext2_inode *dp = ei_find_pinned(dir_inum);
+  if(dp == 0)
+    return FS_ERR_BADF;
+  if(dp->type != T_DIR)
+    return FS_ERR_NOTDIR;
 
   struct ext2_dirent de;
   uint entry_off = 0;
-  if(ext2_find_dirent(dp, name, nlen, &de, &entry_off) < 0 ||
-     de.inode == dp->inum){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  if(ext2_find_dirent(dp, name, nlen, &de, &entry_off) < 0)
+    return FS_ERR_NOENT;
+  if(de.inode == dp->inum)
+    return FS_ERR_INVAL;
 
   struct ext2_inode *target = ei_load(de.inode, 0);
-  if(target == 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  if(target == 0)
+    return FS_ERR_NOMEM;
 
   if(target->type == T_DIR && !ext2_is_dir_empty(target)){
     ei_release_temp(target);
-    reply_status(req->rcvid, -1);
-    return;
+    return FS_ERR_NOTEMPTY;
   }
 
   if(ext2_remove_dirent(entry_off) < 0){
     ei_release_temp(target);
-    reply_status(req->rcvid, -1);
-    return;
+    return FS_ERR_IO;
   }
 
   if(target->type == T_DIR){
@@ -1359,8 +1238,7 @@ handle_unlink(const struct ipc_request_msg *req)
     if(ext2_sync_inode(dp) < 0){
       dp->nlink++;
       ei_release_temp(target);
-      reply_status(req->rcvid, -1);
-      return;
+      return FS_ERR_IO;
     }
     target->nlink = 0;
   } else if(target->nlink > 0){
@@ -1369,8 +1247,7 @@ handle_unlink(const struct ipc_request_msg *req)
 
   if(ext2_sync_inode(target) < 0){
     ei_release_temp(target);
-    reply_status(req->rcvid, -1);
-    return;
+    return FS_ERR_IO;
   }
 
   if(target->vfs_refs == 0){
@@ -1379,44 +1256,43 @@ handle_unlink(const struct ipc_request_msg *req)
     ei_free_slot(target);
   }
 
-  reply_status(req->rcvid, 0);
+  return FS_OK;
 }
 
-static void
-handle_link(const struct ipc_request_msg *req)
+static int
+ext2_op_link(void *ctx, uint target_inum, uint dir_inum,
+             const char *name, uint nlen)
 {
-  struct ext2_inode *target = ei_find_pinned((uint)req->data[0]);
-  struct ext2_inode *dp = ei_find_pinned((uint)req->data[1]);
-  if(target == 0 || dp == 0 ||
-     target->type != T_FILE || target->nlink < 1 ||
-     dp->type != T_DIR || dp->nlink < 1){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-
-  char name[FS_MAXNAME + 1];
-  uint nlen = 0;
-  if(read_name_grant(req, name, &nlen) < 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  (void)ctx;
+  struct ext2_inode *target = ei_find_pinned(target_inum);
+  struct ext2_inode *dp = ei_find_pinned(dir_inum);
+  if(target == 0 || dp == 0)
+    return FS_ERR_BADF;
+  if(target->type != T_FILE)
+    return FS_ERR_ISDIR;
+  if(dp->type != T_DIR)
+    return FS_ERR_NOTDIR;
+  if(target->nlink < 1 || dp->nlink < 1)
+    return FS_ERR_NOENT;
 
   target->nlink++;
   if(ext2_sync_inode(target) < 0){
     target->nlink--;
-    reply_status(req->rcvid, -1);
-    return;
+    return FS_ERR_IO;
   }
 
-  if(ext2_find_dirent(dp, name, nlen, 0, 0) == 0 ||
-     ext2_dir_add(dp, name, nlen, target->inum, EXT2_FT_REG_FILE) < 0){
+  if(ext2_find_dirent(dp, name, nlen, 0, 0) == 0){
     target->nlink--;
     ext2_sync_inode(target);
-    reply_status(req->rcvid, -1);
-    return;
+    return FS_ERR_EXIST;
+  }
+  if(ext2_dir_add(dp, name, nlen, target->inum, EXT2_FT_REG_FILE) < 0){
+    target->nlink--;
+    ext2_sync_inode(target);
+    return FS_ERR_IO;
   }
 
-  reply_status(req->rcvid, 0);
+  return FS_OK;
 }
 
 static int
@@ -1440,7 +1316,7 @@ ext2_readdir_to_grant(struct ext2_inode *ei, uint64 rcvid, uint *off, uint n)
       continue;
     }
     if(bcache_read_bytes(&bc, ext2_block_offset(bno), buf, ext2fs.block_size) < 0)
-      return tot ? (int)tot : -1;
+      return tot ? (int)tot : FS_ERR_IO;
 
     while(pos < ext2fs.block_size && tot + sizeof(xde) <= n){
       struct ext2_dirent *de = (struct ext2_dirent *)(buf + pos);
@@ -1461,7 +1337,7 @@ ext2_readdir_to_grant(struct ext2_inode *ei, uint64 rcvid, uint *off, uint n)
         xde.inum = 1;
       memmove(xde.name, de->name, ext2_min(de->name_len, DIRSIZ));
       if(ipc_grant_write(rcvid, 0, tot, &xde, sizeof(xde)) != EIPC_OK)
-        return tot ? (int)tot : -1;
+        return tot ? (int)tot : FS_ERR_INVAL;
       tot += sizeof(xde);
       *off = cur;
     }
@@ -1469,45 +1345,21 @@ ext2_readdir_to_grant(struct ext2_inode *ei, uint64 rcvid, uint *off, uint n)
   return (int)tot;
 }
 
-static void
-handle_read_common(const struct ipc_request_msg *req, int is_readdir)
+static int
+ext2_read_common(uint64 rcvid, uint inum, uint *off_io, uint n, int is_readdir)
 {
-  struct ext2_inode *ei = ei_find_pinned((uint)req->data[0]);
-  if(ei == 0 || (is_readdir && ei->type != T_DIR)){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  struct ext2_inode *ei = ei_find_pinned(inum);
+  if(ei == 0)
+    return FS_ERR_BADF;
+  if(is_readdir && ei->type != T_DIR)
+    return FS_ERR_NOTDIR;
 
-  if(req->data[1] > 0xffffffffULL || req->data[2] > 0x7fffffffULL){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-  uint off = (uint)req->data[1];
-  uint n = (uint)req->data[2];
+  if(ei->type == T_DIR)
+    return ext2_readdir_to_grant(ei, rcvid, off_io, n);
 
-  if(n > 0 && ((req->grant_flags[0] & IPC_GRANT_W) == 0 || req->grant_len[0] < n)){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-
-  struct ipc_reply_msg rep;
-  memset(&rep, 0, sizeof(rep));
-
-  if(ei->type == T_DIR){
-    uint cur = off;
-    int r = ext2_readdir_to_grant(ei, req->rcvid, &cur, n);
-    rep.status = r;
-    rep.data[0] = (uint64)cur;
-    ipc_loop_reply(&srv_loop, req->rcvid, &rep);
-    return;
-  }
-
-  if(off > ei->size || off + n < off){
-    rep.status = 0;
-    rep.data[0] = (uint64)off;
-    ipc_loop_reply(&srv_loop, req->rcvid, &rep);
-    return;
-  }
+  uint off = *off_io;
+  if(off > ei->size || off + n < off)
+    return 0;
   if(off + n > ei->size)
     n = ei->size - off;
 
@@ -1520,50 +1372,46 @@ handle_read_common(const struct ipc_request_msg *req, int is_readdir)
       memset(buf, 0, ext2fs.block_size);
     } else if(bcache_read_bytes(&bc, ext2_block_offset(bno),
                                 buf, ext2fs.block_size) < 0){
-      reply_status(req->rcvid, -1);
-      return;
+      return FS_ERR_IO;
     }
-    if(ipc_grant_write(req->rcvid, 0, tot, buf + (off % ext2fs.block_size), m) != EIPC_OK){
-      reply_status(req->rcvid, -1);
-      return;
-    }
+    if(ipc_grant_write(rcvid, 0, tot, buf + (off % ext2fs.block_size), m) != EIPC_OK)
+      return FS_ERR_INVAL;
     tot += m;
     off += m;
   }
 
-  rep.status = (int)tot;
-  rep.data[0] = (uint64)off;
-  ipc_loop_reply(&srv_loop, req->rcvid, &rep);
+  *off_io = off;
+  return (int)tot;
 }
 
-static void
-handle_write(const struct ipc_request_msg *req)
+static int
+ext2_op_read(void *ctx, uint64 rcvid, uint inum, uint *off_io, uint n)
 {
-  struct ext2_inode *ei = ei_find_pinned((uint)req->data[0]);
-  if(ei == 0 || ei->type != T_FILE){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  (void)ctx;
+  return ext2_read_common(rcvid, inum, off_io, n, 0);
+}
 
-  if(req->data[1] > 0xffffffffULL || req->data[2] > 0x7fffffffULL){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-  uint off = (uint)req->data[1];
-  uint n = (uint)req->data[2];
+static int
+ext2_op_readdir(void *ctx, uint64 rcvid, uint inum, uint *off_io, uint n)
+{
+  (void)ctx;
+  return ext2_read_common(rcvid, inum, off_io, n, 1);
+}
 
-  if(off > ei->size || off + n < off){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-  if(n == 0){
-    reply_status(req->rcvid, 0);
-    return;
-  }
-  if((req->grant_flags[0] & IPC_GRANT_R) == 0 || req->grant_len[0] < n){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+static int
+ext2_op_write(void *ctx, uint64 rcvid, uint inum, uint off, uint n)
+{
+  (void)ctx;
+  struct ext2_inode *ei = ei_find_pinned(inum);
+  if(ei == 0)
+    return FS_ERR_BADF;
+  if(ei->type != T_FILE)
+    return FS_ERR_ISDIR;
+
+  if(off > ei->size || off + n < off)
+    return FS_ERR_INVAL;
+  if(n == 0)
+    return 0;
 
   uchar buf[BSIZE];
   uint tot = 0;
@@ -1571,8 +1419,8 @@ handle_write(const struct ipc_request_msg *req)
 
   while(tot < n){
     uint m = ext2_min(n - tot, ext2fs.block_size - (off % ext2fs.block_size));
-    if(ipc_grant_read(req->rcvid, 0, buf, tot, m) != EIPC_OK){
-      err = 1;
+    if(ipc_grant_read(rcvid, 0, buf, tot, m) != EIPC_OK){
+      err = FS_ERR_INVAL;
       break;
     }
     uint bno = ext2_bmap(ei, off / ext2fs.block_size, 1);
@@ -1587,7 +1435,7 @@ handle_write(const struct ipc_request_msg *req)
     int wrc = bcache_write(&bc, bp);
     bcache_relse(&bc, bp);
     if(wrc < 0){
-      err = 1;
+      err = FS_ERR_IO;
       break;
     }
     tot += m;
@@ -1597,53 +1445,43 @@ handle_write(const struct ipc_request_msg *req)
   if(off > ei->size)
     ei->size = off;
   if(tot > 0 || !err){
-    if(ext2_sync_inode(ei) < 0){
-      reply_status(req->rcvid, -1);
-      return;
-    }
+    if(ext2_sync_inode(ei) < 0)
+      return FS_ERR_IO;
   }
-  if(err){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-  reply_status(req->rcvid, (int)tot);
+  if(err)
+    return err;
+  return (int)tot;
 }
 
-static void
-handle_stat(const struct ipc_request_msg *req)
+static int
+ext2_op_stat(void *ctx, uint inum, struct fs_stat_info *out)
 {
-  struct ext2_inode *ei = ei_find_pinned((uint)req->data[0]);
-  if(ei == 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  (void)ctx;
+  struct ext2_inode *ei = ei_find_pinned(inum);
+  if(ei == 0)
+    return FS_ERR_BADF;
 
-  struct ipc_reply_msg rep;
-  memset(&rep, 0, sizeof(rep));
-  rep.status = 0;
-  rep.data[0] = (uint64)(ushort)ei->type;
-  rep.data[1] = (uint64)(ushort)ei->nlink;
-  rep.data[2] = (uint64)ei->size;
-  ipc_loop_reply(&srv_loop, req->rcvid, &rep);
+  out->type = ei->type;
+  out->nlink = ei->nlink;
+  out->size = (uint64)ei->size;
+  return FS_OK;
 }
 
-static void
-handle_trunc(const struct ipc_request_msg *req)
+static int
+ext2_op_trunc(void *ctx, uint inum)
 {
-  struct ext2_inode *ei = ei_find_pinned((uint)req->data[0]);
-  if(ei == 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  (void)ctx;
+  struct ext2_inode *ei = ei_find_pinned(inum);
+  if(ei == 0)
+    return FS_ERR_BADF;
   ext2_itrunc_blocks(ei);
-  reply_status(req->rcvid, 0);
+  return FS_OK;
 }
 
 static void
-handle_forget(const struct ipc_request_msg *req)
+ext2_op_forget(void *ctx, uint inum, uint64 nlookup)
 {
-  uint inum = (uint)req->data[0];
-  uint64 nlookup = req->data[1];
+  (void)ctx;
   struct ext2_inode *ei = ei_find(inum);
   if(ei != 0 && nlookup > 0){
     if(nlookup >= ei->vfs_refs)
@@ -1657,8 +1495,24 @@ handle_forget(const struct ipc_request_msg *req)
       ei_free_slot(ei);
     }
   }
-  reply_status(req->rcvid, 0);
 }
+
+static const struct fs_ops ext2_ops = {
+  .teardown = ext2_op_teardown,
+  .mount    = ext2_op_mount,
+  .unmount  = ext2_op_unmount,
+  .lookup   = ext2_op_lookup,
+  .create   = ext2_op_create,
+  .mknod    = 0,
+  .unlink   = ext2_op_unlink,
+  .link     = ext2_op_link,
+  .read     = ext2_op_read,
+  .readdir  = ext2_op_readdir,
+  .write    = ext2_op_write,
+  .stat     = ext2_op_stat,
+  .trunc    = ext2_op_trunc,
+  .forget   = ext2_op_forget,
+};
 
 int
 main(int argc, char *argv[])
@@ -1666,78 +1520,11 @@ main(int argc, char *argv[])
   if(argc < 3)
     exit(1);
 
-  recv_cap = atoi(argv[1]);
+  int recv_cap = atoi(argv[1]);
   blk_cap = atoi(argv[2]);
 
-  ipc_loop_init(&srv_loop, recv_cap);
-  struct ipc_request_msg req;
-  while(ipc_loop_next(&srv_loop, &req) == EIPC_OK){
-    if(req.tag == IPC_TAG_NOTIFY)
-      continue;
-    if(req.rcvid == 0)
-      continue;
-
-    if(req.tag == FS_OP_PING){
-      reply_status(req.rcvid, 0);
-      continue;
-    }
-    if(req.tag == FS_OP_MOUNT){
-      handle_mount(&req);
-      continue;
-    }
-    if(req.tag < FS_OP_UNMOUNT || req.tag > FS_OP_FORGET){
-      reply_status(req.rcvid, EIPC_INVAL);
-      continue;
-    }
-
-    int src = check_session(&req);
-    if(src < 0){
-      reply_status(req.rcvid, (req.tag == FS_OP_FORGET) ? 0 : src);
-      continue;
-    }
-
-    switch(req.tag){
-    case FS_OP_UNMOUNT:
-      handle_unmount(&req);
-      break;
-    case FS_OP_LOOKUP:
-      handle_lookup(&req);
-      break;
-    case FS_OP_CREATE:
-      handle_create(&req);
-      break;
-    case FS_OP_MKNOD:
-      reply_status(req.rcvid, -1);
-      break;
-    case FS_OP_UNLINK:
-      handle_unlink(&req);
-      break;
-    case FS_OP_LINK:
-      handle_link(&req);
-      break;
-    case FS_OP_READ:
-      handle_read_common(&req, 0);
-      break;
-    case FS_OP_READDIR:
-      handle_read_common(&req, 1);
-      break;
-    case FS_OP_WRITE:
-      handle_write(&req);
-      break;
-    case FS_OP_STAT:
-      handle_stat(&req);
-      break;
-    case FS_OP_TRUNC:
-      handle_trunc(&req);
-      break;
-    case FS_OP_FORGET:
-      handle_forget(&req);
-      break;
-    default:
-      reply_status(req.rcvid, EIPC_INVAL);
-      break;
-    }
-  }
-
+  if(fs_server_init(&fs_srv, recv_cap, blk_cap, &ext2_ops, 0) < 0)
+    exit(1);
+  fs_server_run(&fs_srv);
   exit(0);
 }

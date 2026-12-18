@@ -231,9 +231,9 @@ $(BUILD)/$U/_xv6fsd: $(BUILD)/$U/xv6fsd.o $(BUILD)/$U/xv6fs_log.o $(FS_SERVER_LI
 	$(OBJDUMP) -S $@ > $(BUILD)/$U/xv6fsd.asm
 	$(OBJDUMP) -t $@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $(BUILD)/$U/xv6fsd.sym
 
-$(BUILD)/$U/_ext2d: $(BUILD)/$U/ext2d.o $(BCACHE_LIB) $(ULIB) $(USER_LD)
+$(BUILD)/$U/_ext2d: $(BUILD)/$U/ext2d.o $(FS_SERVER_LIB) $(BCACHE_LIB) $(ULIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(LD) $(LDFLAGS) -T $(USER_LD) -o $@ $(BUILD)/$U/ext2d.o $(BCACHE_LIB) $(ULIB)
+	$(LD) $(LDFLAGS) -T $(USER_LD) -o $@ $(BUILD)/$U/ext2d.o $(FS_SERVER_LIB) $(BCACHE_LIB) $(ULIB)
 	$(OBJDUMP) -S $@ > $(BUILD)/$U/ext2d.asm
 	$(OBJDUMP) -t $@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $(BUILD)/$U/ext2d.sym
 
