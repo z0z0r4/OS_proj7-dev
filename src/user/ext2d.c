@@ -704,28 +704,18 @@ ext2_bmap(struct ext2_inode *ei, uint bn, int alloc)
 static int
 ext2_free_indirect(uint ind_bno)
 {
-  uint batch[32];
   uint nind = ext2fs.block_size / sizeof(uint);
-  int rc = 0;
+  struct bbuf *bp = bcache_read(&bc, ind_bno);
+  if(bp == 0)
+    return -1;
 
-  for(uint i = 0; i < nind; ){
-    struct bbuf *bp = bcache_read(&bc, ind_bno);
-    if(bp == 0){
+  int rc = 0;
+  uint *addrs = (uint *)bp->data;
+  for(uint i = 0; i < nind; i++){
+    if(addrs[i] != 0 && ext2_free_block(addrs[i]) < 0)
       rc = -1;
-      break;
-    }
-    uint cnt = 0;
-    while(i < nind && cnt < 32){
-      uint b = ((uint *)bp->data)[i++];
-      if(b)
-        batch[cnt++] = b;
-    }
-    bcache_relse(&bc, bp);
-    for(uint j = 0; j < cnt; j++){
-      if(ext2_free_block(batch[j]) < 0)
-        rc = -1;
-    }
   }
+  bcache_relse(&bc, bp);
   if(ext2_free_block(ind_bno) < 0)
     rc = -1;
   return rc;
@@ -734,28 +724,18 @@ ext2_free_indirect(uint ind_bno)
 static int
 ext2_free_double_indirect(uint outer_bno)
 {
-  uint batch[32];
   uint nind = ext2fs.block_size / sizeof(uint);
-  int rc = 0;
+  struct bbuf *bp = bcache_read(&bc, outer_bno);
+  if(bp == 0)
+    return -1;
 
-  for(uint i = 0; i < nind; ){
-    struct bbuf *bp = bcache_read(&bc, outer_bno);
-    if(bp == 0){
+  int rc = 0;
+  uint *addrs = (uint *)bp->data;
+  for(uint i = 0; i < nind; i++){
+    if(addrs[i] != 0 && ext2_free_indirect(addrs[i]) < 0)
       rc = -1;
-      break;
-    }
-    uint cnt = 0;
-    while(i < nind && cnt < 32){
-      uint b = ((uint *)bp->data)[i++];
-      if(b)
-        batch[cnt++] = b;
-    }
-    bcache_relse(&bc, bp);
-    for(uint j = 0; j < cnt; j++){
-      if(ext2_free_indirect(batch[j]) < 0)
-        rc = -1;
-    }
   }
+  bcache_relse(&bc, bp);
   if(ext2_free_block(outer_bno) < 0)
     rc = -1;
   return rc;
