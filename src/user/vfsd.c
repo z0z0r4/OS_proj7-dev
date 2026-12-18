@@ -128,12 +128,21 @@ handle_open(const struct ipc_request_msg *req)
   }
 
   struct vfs_file *vf = &vfiles[vf_idx];
-  vf->type = (vn->type == T_DEVICE) ? VF_CONSOLE : VF_INODE;
-  vf->vp = vn;
-  vf->mnt_gen = vn->mnt_gen;
   vf->off = 0;
   vf->readable = !(omode & O_WRONLY);
   vf->writable = (omode & O_WRONLY) || (omode & O_RDWR);
+  if(vn->type == T_DEVICE){
+    vf->type = VF_CONSOLE;
+    vf->vp = 0;
+    vf->mnt_gen = 0;
+    vf->dev = vn->dev;
+    vf->ino = vn->inum;
+    vput(vn);
+  } else {
+    vf->type = VF_INODE;
+    vf->vp = vn;
+    vf->mnt_gen = vn->mnt_gen;
+  }
 
   return fd;
 }
@@ -433,27 +442,20 @@ handle_fstat(const struct ipc_request_msg *req)
     return -1;
 
   struct vfs_file *vf = &vfiles[vp->ofile[fd]];
-  if((vf->type != VF_INODE && vf->type != VF_CONSOLE) || vf->vp == 0)
-    return -1;
-  if(vf->type == VF_INODE && !vfile_inode_ok(vf))
-    return -1;
-
   struct stat st;
-  if(fs_stat(vf->vp, &st) < 0){
-    if(vf->type != VF_CONSOLE || vp_is_live(vf->vp))
-      return -1;
-    if(vf->vp->mnt == &mtable[0]){
-      struct vnode *r = vfs_root();
-      if(r != 0)
-        vput(r);
-    }
+  if(vf->type == VF_CONSOLE){
     memset(&st, 0, sizeof(st));
-    st.dev = vf->vp->dev;
-    st.ino = vf->vp->inum;
+    st.dev = (int)vf->dev;
+    st.ino = (uint)vf->ino;
     st.type = T_DEVICE;
     st.nlink = 1;
     st.size = 0;
-  } else if(vf->type == VF_INODE && !vfile_inode_ok(vf)){
+  } else if(vf->type == VF_INODE && vf->vp != 0){
+    if(!vfile_inode_ok(vf))
+      return -1;
+    if(fs_stat(vf->vp, &st) < 0 || !vfile_inode_ok(vf))
+      return -1;
+  } else {
     return -1;
   }
   if(ipc_grant_write(req->rcvid, 0, 0, &st, sizeof(st)) != EIPC_OK)

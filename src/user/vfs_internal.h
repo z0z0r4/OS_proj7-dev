@@ -88,6 +88,8 @@ struct vfs_file {
   struct vnode *vp;
   uint64        mnt_gen;
   uint          off;
+  uint          dev;
+  uint64        ino;
 };
 
 struct vfs_proc {
