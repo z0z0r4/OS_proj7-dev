@@ -9,6 +9,11 @@
 #include "user/user.h"
 #include "user/bcache.h"
 
+// Static staging buffer for multi-block batched IPC transfers (kept out of
+// user stacks; all FS services using bcache are single-threaded).
+static uchar bcache_io_stage[BLK_MAX_IO_BLOCKS * BLK_BSIZE];
+static struct bbuf *bcache_flush_list[128];
+
 static void
 list_unlink(struct bbuf *b)
 {
@@ -34,38 +39,69 @@ list_insert_tail(struct bbuf *head, struct bbuf *b)
   head->prev = b;
 }
 
+static struct bbuf *
+find_resident(struct bcache *bc, uint64 blockno)
+{
+  for(struct bbuf *b = bc->head.next; b != &bc->head; b = b->next){
+    if((b->valid || b->dirty || b->refcnt > 0) && b->blockno == blockno)
+      return b;
+  }
+  return 0;
+}
+
 static int
-bcache_ipc_io(struct bcache *bc, uint64 blockno, uchar *buf, int is_write)
+bcache_ipc_io_batch(struct bcache *bc, uint64 blockno, uint nblocks,
+                    uchar *buf, int is_write)
 {
   struct ipc_request_msg req;
   struct ipc_reply_msg rep;
   struct ipc_grant g;
 
+  if(nblocks == 0 || nblocks > BLK_MAX_IO_BLOCKS)
+    return -1;
+
+  uint32 nbytes = (uint32)(nblocks * BLK_BSIZE);
   memset(&req, 0, sizeof(req));
   memset(&rep, 0, sizeof(rep));
   req.tag = is_write ? BLK_OP_WRITE : BLK_OP_READ;
   req.data[0] = blockno;
-  req.data[1] = 1;
+  req.data[1] = nblocks;
 
   g.va = (uint64)buf;
-  g.len = BLK_BSIZE;
+  g.len = nbytes;
   g.flags = is_write ? IPC_GRANT_R : IPC_GRANT_W;
 
   if(ipc_call_grant(bc->blk_cap, &req, &rep, &g, 1) != EIPC_OK)
     return -1;
-  if(rep.status != (int)BLK_BSIZE)
+  if(rep.status != (int)nbytes)
     return -1;
+  if(nblocks > 1)
+    bc->batch_ios++;
   return 0;
+}
+
+static int
+bcache_do_io_batch(struct bcache *bc, uint64 blockno, uint nblocks,
+                   uchar *buf, int is_write)
+{
+  if(nblocks == 0 || nblocks > BLK_MAX_IO_BLOCKS)
+    return -1;
+  if(bc->io_fn != 0){
+    for(uint i = 0; i < nblocks; i++){
+      if(bc->io_fn(bc->io_ctx, blockno + i, buf + i * BLK_BSIZE, is_write) < 0)
+        return -1;
+    }
+    return 0;
+  }
+  if(bc->blk_cap < 0)
+    return -1;
+  return bcache_ipc_io_batch(bc, blockno, nblocks, buf, is_write);
 }
 
 static int
 bcache_do_io(struct bcache *bc, uint64 blockno, uchar *buf, int is_write)
 {
-  if(bc->io_fn != 0)
-    return bc->io_fn(bc->io_ctx, blockno, buf, is_write);
-  if(bc->blk_cap < 0)
-    return -1;
-  return bcache_ipc_io(bc, blockno, buf, is_write);
+  return bcache_do_io_batch(bc, blockno, 1, buf, is_write);
 }
 
 static int
@@ -121,18 +157,26 @@ bcache_get(struct bcache *bc, uint64 blockno)
     return 0;
 
   // 1. Check if blockno is already resident or actively borrowed.
-  for(struct bbuf *b = bc->head.next; b != &bc->head; b = b->next){
-    if((b->valid || b->refcnt > 0) && b->blockno == blockno){
-      b->refcnt++;
-      return b;
-    }
+  struct bbuf *b = find_resident(bc, blockno);
+  if(b != 0){
+    b->refcnt++;
+    return b;
   }
 
   // 2. Evict the least-recently-used unreferenced buffer.
-  for(struct bbuf *b = bc->head.prev; b != &bc->head; b = b->prev){
+  for(b = bc->head.prev; b != &bc->head; b = b->prev){
     if(b->refcnt == 0){
+      if(b->dirty){
+        if(bcache_do_io(bc, b->blockno, b->data, 1) < 0){
+          b->valid = 0;
+          return 0;
+        }
+        b->dirty = 0;
+        bc->writes++;
+      }
       b->blockno = blockno;
       b->valid = 0;
+      b->dirty = 0;
       b->refcnt = 1;
       return b;
     }
@@ -176,7 +220,124 @@ bcache_write(struct bcache *bc, struct bbuf *b)
   }
 
   b->valid = 1;
+  b->dirty = 0;
   bc->writes++;
+  return 0;
+}
+
+int
+bcache_mark_dirty(struct bcache *bc, struct bbuf *b)
+{
+  if(bc == 0 || bc->bufs == 0 || b == 0 || b->refcnt == 0)
+    return -1;
+
+  b->valid = 1;
+  b->dirty = 1;
+  return 0;
+}
+
+int
+bcache_flush(struct bcache *bc)
+{
+  if(bc == 0 || bc->bufs == 0)
+    return -1;
+
+  int flushed_any = 0;
+
+  for(;;){
+    uint n = 0;
+    for(uint i = 0; i < bc->nbufs && n < 128U; i++){
+      if(bc->bufs[i].dirty)
+        bcache_flush_list[n++] = &bc->bufs[i];
+    }
+    if(n == 0)
+      break;
+
+    // Insertion sort dirty pointers by ascending blockno for contiguous batching.
+    for(uint i = 1; i < n; i++){
+      struct bbuf *key = bcache_flush_list[i];
+      uint j = i;
+      while(j > 0 && bcache_flush_list[j - 1]->blockno > key->blockno){
+        bcache_flush_list[j] = bcache_flush_list[j - 1];
+        j--;
+      }
+      bcache_flush_list[j] = key;
+    }
+
+    for(uint i = 0; i < n; ){
+      uint run = 1;
+      uint64 start_blk = bcache_flush_list[i]->blockno;
+      while(i + run < n && run < BLK_MAX_IO_BLOCKS &&
+            bcache_flush_list[i + run]->blockno == start_blk + run)
+        run++;
+
+      int rc;
+      if(run == 1){
+        rc = bcache_do_io(bc, start_blk, bcache_flush_list[i]->data, 1);
+      } else {
+        for(uint k = 0; k < run; k++)
+          memmove(bcache_io_stage + k * BLK_BSIZE,
+                  bcache_flush_list[i + k]->data, BLK_BSIZE);
+        rc = bcache_do_io_batch(bc, start_blk, run, bcache_io_stage, 1);
+      }
+
+      if(rc < 0){
+        for(uint k = 0; k < run; k++)
+          bcache_flush_list[i + k]->valid = 0;
+        return -1;
+      }
+
+      for(uint k = 0; k < run; k++){
+        bcache_flush_list[i + k]->valid = 1;
+        bcache_flush_list[i + k]->dirty = 0;
+      }
+      bc->writes += run;
+      flushed_any = 1;
+      i += run;
+    }
+  }
+
+  if(flushed_any)
+    bc->flushes++;
+  return 0;
+}
+
+int
+bcache_write_contig(struct bcache *bc, uint64 start_blk,
+                    const uchar *src, uint nblocks)
+{
+  if(bc == 0 || bc->bufs == 0 || (src == 0 && nblocks != 0))
+    return -1;
+
+  uint done = 0;
+  while(done < nblocks){
+    uint run = nblocks - done;
+    if(run > BLK_MAX_IO_BLOCKS)
+      run = BLK_MAX_IO_BLOCKS;
+
+    uint64 blk = start_blk + done;
+    uchar *payload = (uchar *)(src + (uint64)done * BLK_BSIZE);
+    if(bcache_do_io_batch(bc, blk, run, payload, 1) < 0){
+      for(uint k = 0; k < run; k++){
+        struct bbuf *b = find_resident(bc, blk + k);
+        if(b != 0)
+          b->valid = 0;
+      }
+      return -1;
+    }
+
+    for(uint k = 0; k < run; k++){
+      struct bbuf *b = find_resident(bc, blk + k);
+      if(b != 0){
+        memmove(b->data, payload + k * BLK_BSIZE, BLK_BSIZE);
+        b->valid = 1;
+        b->dirty = 0;
+      }
+    }
+    bc->writes += run;
+    done += run;
+  }
+
   return 0;
 }
 
@@ -220,12 +381,13 @@ bcache_read_bytes(struct bcache *bc, uint64 off, uchar *dst, uint64 n)
 
   uint64 tot = 0;
   while(tot < n){
+    uint64 blk = off / BLK_BSIZE;
     uint64 boff = off % BLK_BSIZE;
     uint64 m = BLK_BSIZE - boff;
     if(m > n - tot)
       m = n - tot;
 
-    struct bbuf *b = bcache_read(bc, off / BLK_BSIZE);
+    struct bbuf *b = bcache_read(bc, blk);
     if(b == 0)
       return -1;
     memmove(dst + tot, b->data + boff, (uint)m);
@@ -237,8 +399,9 @@ bcache_read_bytes(struct bcache *bc, uint64 off, uchar *dst, uint64 n)
   return (int)tot;
 }
 
-int
-bcache_write_bytes(struct bcache *bc, uint64 off, const uchar *src, uint64 n)
+static int
+bcache_write_bytes_common(struct bcache *bc, uint64 off, const uchar *src,
+                          uint64 n, int sync)
 {
   if(bc == 0 || bc->bufs == 0 || (src == 0 && n != 0) ||
      n > 0x7fffffffUL || off + n < off)
@@ -246,6 +409,7 @@ bcache_write_bytes(struct bcache *bc, uint64 off, const uchar *src, uint64 n)
 
   uint64 tot = 0;
   while(tot < n){
+    uint64 blk = off / BLK_BSIZE;
     uint64 boff = off % BLK_BSIZE;
     uint64 m = BLK_BSIZE - boff;
     if(m > n - tot)
@@ -254,14 +418,14 @@ bcache_write_bytes(struct bcache *bc, uint64 off, const uchar *src, uint64 n)
     // Skip redundant disk read on full-block aligned overwrites.
     struct bbuf *b;
     if(boff == 0 && m == BLK_BSIZE)
-      b = bcache_get(bc, off / BLK_BSIZE);
+      b = bcache_get(bc, blk);
     else
-      b = bcache_read(bc, off / BLK_BSIZE);
+      b = bcache_read(bc, blk);
     if(b == 0)
       return -1;
 
     memmove(b->data + boff, src + tot, (uint)m);
-    int rc = bcache_write(bc, b);
+    int rc = sync ? bcache_write(bc, b) : bcache_mark_dirty(bc, b);
     bcache_relse(bc, b);
     if(rc < 0)
       return -1;
@@ -270,6 +434,18 @@ bcache_write_bytes(struct bcache *bc, uint64 off, const uchar *src, uint64 n)
     off += m;
   }
   return (int)tot;
+}
+
+int
+bcache_write_bytes(struct bcache *bc, uint64 off, const uchar *src, uint64 n)
+{
+  return bcache_write_bytes_common(bc, off, src, n, 1);
+}
+
+int
+bcache_write_bytes_dirty(struct bcache *bc, uint64 off, const uchar *src, uint64 n)
+{
+  return bcache_write_bytes_common(bc, off, src, n, 0);
 }
 
 int
@@ -285,6 +461,7 @@ bcache_invalidate(struct bcache *bc)
 
   for(uint i = 0; i < bc->nbufs; i++){
     bc->bufs[i].valid = 0;
+    bc->bufs[i].dirty = 0;
     bc->bufs[i].blockno = 0;
   }
   return 0;

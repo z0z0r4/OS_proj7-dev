@@ -455,8 +455,10 @@ test_byte_range_helpers(void)
 static void
 mock_blk_server(int srv_cap)
 {
-  uint64 srv_reads = 0;
-  uint64 srv_writes = 0;
+  uint64 srv_read_blks = 0;
+  uint64 srv_write_blks = 0;
+  uint64 srv_read_rpcs = 0;
+  uint64 srv_write_rpcs = 0;
   struct ipc_request_msg req;
   struct ipc_reply_msg rep;
 
@@ -469,39 +471,47 @@ mock_blk_server(int srv_cap)
 
     memset(&rep, 0, sizeof(rep));
     if(req.tag == BLK_OP_READ){
-      srv_reads++;
       uint64 blk = req.data[0];
       uint64 nblks = req.data[1];
-      if(nblks != 1 || blk >= MOCK_BLOCKS ||
-         req.grant_len[0] < BLK_BSIZE ||
+      uint64 nbytes = nblks * BLK_BSIZE;
+      srv_read_rpcs++;
+      srv_read_blks += nblks;
+      if(nblks == 0 || nblks > BLK_MAX_IO_BLOCKS ||
+         blk >= MOCK_BLOCKS || nblks > MOCK_BLOCKS - blk ||
+         req.grant_len[0] < nbytes ||
          (req.grant_flags[0] & IPC_GRANT_W) == 0){
         rep.status = -1;
-      } else if(ipc_grant_write(req.rcvid, 0, 0, g_disk[blk], BLK_BSIZE) != EIPC_OK){
+      } else if(ipc_grant_write(req.rcvid, 0, 0, g_disk[blk], nbytes) != EIPC_OK){
         rep.status = -1;
       } else {
-        rep.status = (int)BLK_BSIZE;
+        rep.status = (int)nbytes;
       }
       if(ipc_reply(req.rcvid, &rep) != EIPC_OK)
         exit(3);
     } else if(req.tag == BLK_OP_WRITE){
-      srv_writes++;
       uint64 blk = req.data[0];
       uint64 nblks = req.data[1];
-      if(nblks != 1 || blk >= MOCK_BLOCKS ||
-         req.grant_len[0] < BLK_BSIZE ||
+      uint64 nbytes = nblks * BLK_BSIZE;
+      srv_write_rpcs++;
+      srv_write_blks += nblks;
+      if(nblks == 0 || nblks > BLK_MAX_IO_BLOCKS ||
+         blk >= MOCK_BLOCKS || nblks > MOCK_BLOCKS - blk ||
+         req.grant_len[0] < nbytes ||
          (req.grant_flags[0] & IPC_GRANT_R) == 0){
         rep.status = -1;
-      } else if(ipc_grant_read(req.rcvid, 0, g_disk[blk], 0, BLK_BSIZE) != EIPC_OK){
+      } else if(ipc_grant_read(req.rcvid, 0, g_disk[blk], 0, nbytes) != EIPC_OK){
         rep.status = -1;
       } else {
-        rep.status = (int)BLK_BSIZE;
+        rep.status = (int)nbytes;
       }
       if(ipc_reply(req.rcvid, &rep) != EIPC_OK)
         exit(4);
     } else if(req.tag == BLK_OP_INFO){
       rep.status = 0;
-      rep.data[0] = srv_reads;
-      rep.data[1] = srv_writes;
+      rep.data[0] = srv_read_blks;
+      rep.data[1] = srv_write_blks;
+      rep.data[2] = srv_read_rpcs;
+      rep.data[3] = srv_write_rpcs;
       if(ipc_reply(req.rcvid, &rep) != EIPC_OK)
         exit(5);
     } else {
@@ -629,7 +639,44 @@ test_ipc_backend(void)
   if(memcmp(g_rbuf, g_wbuf, (uint)len) != 0)
     fail("ipc reload read_bytes mismatch");
 
-  // Check exact server-side RPC counts match bcache miss/write counters.
+  // Exercise dirty writeback coalescing over real IPC (blocks 6, 7, 8 -> 1 batch RPC).
+  for(uint64 blk = 6; blk <= 8; blk++){
+    struct bbuf *bd = bcache_get(&bc, blk);
+    if(bd == 0)
+      fail("ipc dirty get failed");
+    memset(bd->data, (int)(0xA0 + blk), BLK_BSIZE);
+    if(bcache_mark_dirty(&bc, bd) != 0)
+      fail("ipc mark_dirty failed");
+    bcache_relse(&bc, bd);
+  }
+  if(bcache_flush(&bc) != 0)
+    fail("ipc bcache_flush failed");
+  if(bcache_invalidate(&bc) != 0)
+    fail("ipc post-flush invalidate failed");
+  for(uint64 blk = 6; blk <= 8; blk++){
+    struct bbuf *br = bcache_read(&bc, blk);
+    if(br == 0 || br->data[0] != (uchar)(0xA0 + blk) ||
+       br->data[BLK_BSIZE - 1] != (uchar)(0xA0 + blk))
+      fail("ipc flushed dirty block mismatch");
+    bcache_relse(&bc, br);
+  }
+
+  // Exercise contiguous multi-block write over real IPC (blocks 12, 13, 14 -> 1 batch RPC).
+  for(uint k = 0; k < 3; k++)
+    memset(g_wbuf + k * BLK_BSIZE, (int)(0xC0 + k), BLK_BSIZE);
+  if(bcache_write_contig(&bc, 12, g_wbuf, 3) != 0)
+    fail("ipc bcache_write_contig failed");
+  if(bcache_invalidate(&bc) != 0)
+    fail("ipc post-contig invalidate failed");
+  for(uint k = 0; k < 3; k++){
+    struct bbuf *br = bcache_read(&bc, 12 + k);
+    if(br == 0 || br->data[0] != (uchar)(0xC0 + k) ||
+       br->data[BLK_BSIZE - 1] != (uchar)(0xC0 + k))
+      fail("ipc write_contig block mismatch");
+    bcache_relse(&bc, br);
+  }
+
+  // Check exact server-side block & RPC counts prove multi-block write batching.
   struct ipc_request_msg req;
   struct ipc_reply_msg rep;
   memset(&req, 0, sizeof(req));
@@ -638,9 +685,15 @@ test_ipc_backend(void)
   if(ipc_call(cli_cap, &req, &rep) != EIPC_OK || rep.status != 0)
     fail("ipc BLK_OP_INFO query failed");
   if(rep.data[0] != bc.misses)
+    fail("ipc server read block count != bc.misses");
+  if(rep.data[2] != bc.misses)
     fail("ipc server read RPC count != bc.misses");
   if(rep.data[1] != bc.writes)
-    fail("ipc server write RPC count != bc.writes");
+    fail("ipc server write block count != bc.writes");
+  if(bc.batch_ios < 2)
+    fail("ipc expected batched write I/Os");
+  if(rep.data[3] >= rep.data[1])
+    fail("ipc write RPC count not reduced by batching");
   if(bc.hits < 1)
     fail("ipc expected at least one cache hit");
 
@@ -660,6 +713,76 @@ test_ipc_backend(void)
   printf("bcachetest: ipc_backend ok\n");
 }
 
+static void
+test_dirty_flush_and_eviction(void)
+{
+  struct bcache bc;
+  struct mock_dev dev;
+  reset_mock_disk(&dev);
+
+  if(bcache_init_ops(&bc, g_bufs, CACHE_SLOTS, mock_io, &dev) != 0)
+    fail("dirty test init_ops failed");
+
+  // Mark 3 out-of-order blocks dirty: zero immediate backend writes.
+  uint64 order[3] = { 5, 3, 4 };
+  for(int i = 0; i < 3; i++){
+    struct bbuf *b = bcache_get(&bc, order[i]);
+    if(b == 0)
+      fail("dirty get failed");
+    memset(b->data, (int)(0x30 + order[i]), BLK_BSIZE);
+    if(bcache_mark_dirty(&bc, b) != 0)
+      fail("mark_dirty failed");
+    bcache_relse(&bc, b);
+  }
+  if(dev.write_cnt != 0)
+    fail("mark_dirty wrote eagerly to backend");
+
+  // Flush writes all 3 dirty blocks and increments bc.flushes.
+  if(bcache_flush(&bc) != 0)
+    fail("bcache_flush failed");
+  if(dev.write_cnt != 3 || bc.flushes != 1)
+    fail("bcache_flush write/flush count mismatch");
+  for(uint64 blk = 3; blk <= 5; blk++){
+    if(g_disk[blk][0] != (uchar)(0x30 + blk))
+      fail("bcache_flush did not persist block");
+  }
+
+  // Dirty victim must be written back automatically on LRU eviction.
+  struct bbuf *b0 = bcache_get(&bc, 0);
+  if(b0 == 0)
+    fail("eviction dirty get 0 failed");
+  memset(b0->data, 0x77, BLK_BSIZE);
+  if(bcache_mark_dirty(&bc, b0) != 0)
+    fail("eviction mark_dirty 0 failed");
+  bcache_relse(&bc, b0);
+
+  // Touch 4 other blocks so block 0 becomes LRU victim and gets evicted.
+  for(uint64 blk = 10; blk < 14; blk++){
+    struct bbuf *bx = bcache_read(&bc, blk);
+    if(bx == 0)
+      fail("eviction read failed");
+    bcache_relse(&bc, bx);
+  }
+  if(g_disk[0][0] != 0x77)
+    fail("dirty victim was not flushed on LRU eviction");
+
+  // Contiguous write updates both disk and overlapping resident cache slots.
+  struct bbuf *b10 = bcache_read(&bc, 10);
+  if(b10 == 0)
+    fail("contig pre-read 10 failed");
+  bcache_relse(&bc, b10);
+
+  memset(g_wbuf, 0x5A, 2 * BLK_BSIZE);
+  if(bcache_write_contig(&bc, 10, g_wbuf, 2) != 0)
+    fail("bcache_write_contig failed");
+  b10 = bcache_read(&bc, 10);
+  if(b10 == 0 || b10->data[0] != 0x5A || g_disk[11][0] != 0x5A)
+    fail("bcache_write_contig coherency mismatch");
+  bcache_relse(&bc, b10);
+
+  printf("bcachetest: dirty_flush_and_eviction ok\n");
+}
+
 int
 main(void)
 {
@@ -668,6 +791,7 @@ main(void)
   test_write_pin_exhaustion();
   test_io_errors_no_leak();
   test_byte_range_helpers();
+  test_dirty_flush_and_eviction();
   test_ipc_backend();
 
   printf("bcachetest: ALL_OK\n");
