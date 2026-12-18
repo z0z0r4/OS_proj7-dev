@@ -665,13 +665,15 @@ kexit(int status)
   proc_clear_ipc_image(p);
   ipc_proc_close_caps(p);
 
+  // Revoke delegated IRQ authority, quiesce bus-master DMA, and unmap MMIO
+  // windows immediately before blocking on user-space proc_notify_exit() RPCs.
+  // freeproc() repeats irq_authority_release() as an idempotent safety net.
+  irq_proc_exit(p);
+  pmem_cleanup(p, p->pagetable);
+  devmap_cleanup(p, p->pagetable);
+
   // Notify subscribed user-space services before waking waiting parent.
   proc_notify_exit(p->pid);
-
-  // Revoke delegated IRQ authority and tear down any active routes at process
-  // death (with no locks held). freeproc() repeats irq_authority_release() as
-  // an idempotent safety net for failed creations and slot reuse.
-  irq_proc_exit(p);
 
   // Free the exiting process's own user address space and trapframe in
   // parallel here (with no locks held) rather than serializing all zombie
@@ -679,8 +681,6 @@ kexit(int status)
   struct trapframe *tf = p->trapframe;
   pagetable_t pt = p->pagetable;
   uint64 sz = p->sz;
-  pmem_cleanup(p, pt);
-  devmap_cleanup(p, pt);
   p->trapframe = 0;
   p->pagetable = 0;
   p->sz = 0;
