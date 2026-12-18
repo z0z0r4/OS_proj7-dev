@@ -10,6 +10,10 @@
 #define MAXARG         32                  // max exec arguments
 #define MAXPATH       128                  // maximum program/argument path length
 #define USERSTACK       1                  // user stack pages
+#define PROC_TIER_FREE      0              // untiered process (init & ordinary user apps)
+#define PROC_TIER_USER_MAX 99              // max topology tier assignable by non-init processes
+#define PROC_TIER_SVC_MIN 100              // min topology tier reserved for init-supervised services
+#define PROC_TIER_MAX     255              // maximum process dependency topology tier
 
 // Microkernel IPC, IRQ, device-mapping, and boot-archive limits
 #define NOIPC          16                  // max IPC capabilities per process

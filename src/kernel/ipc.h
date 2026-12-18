@@ -15,6 +15,7 @@
 #define EIPC_PERM       (-4)        // Insufficient capability rights
 #define EIPC_NOSPACE    (-5)        // Out of endpoints or capability slots
 #define EIPC_BUSY       (-6)        // Resource already bound or state busy
+#define EIPC_TOPO       (-7)        // Blocked by process dependency topology tier order
 
 // Asynchronous notification tag bit (placed in ipc_msg.tag)
 #define IPC_TAG_NOTIFY  (1ULL << 63)

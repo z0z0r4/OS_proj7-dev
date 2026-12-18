@@ -82,6 +82,8 @@ int proc_hook_register(int cap);
 int proc_hook_unregister(void);
 int exec_bind(int cap);
 int findpid(const char *name);
+int proc_set_tier(int pid, int tier);
+int proc_get_tier(void);
 
 // ulib.c
 int stat(const char*, struct stat*);

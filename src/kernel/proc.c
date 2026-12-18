@@ -493,7 +493,7 @@ proc_notify_exit(int pid)
     req.tag = PROC_HOOK_EXIT;
     req.data[0] = (uint64)pid;
 
-    ipc_kcall(active[i].ep, active[i].ep_gen, active[i].badge, &req, &resp);
+    ipc_kcall_teardown(active[i].ep, active[i].ep_gen, active[i].badge, &req, &resp);
     ipc_ep_release_send(active[i].ep);
   }
 }
@@ -568,6 +568,72 @@ kfork_svc(void)
   return do_fork(PFLAG_SERVICE);
 }
 
+// Write-once process dependency topology tier assignment:
+// - A process may transition from PROC_TIER_FREE (0) to a non-zero tier AT MOST ONCE
+//   in its lifetime (inherited non-zero tiers across fork() are also immutable).
+// - Non-init processes are restricted strictly to [1, PROC_TIER_USER_MAX] (1..99);
+//   system service tiers [PROC_TIER_SVC_MIN, PROC_TIER_MAX] (100..255) are reserved
+//   exclusively for initproc (PID 1), guaranteeing no system service can ever block
+//   on an ordinary user process.
+// - pid == 0 or pid == self->pid: self-assignment (rejected for initproc itself).
+// - pid > 0 (direct child): parent may assign child's tier ONLY while child is
+//   parked in BLOCKED_REPLY waiting on parent (zero third-party wait edges).
+int
+kproc_set_tier(int pid, int tier)
+{
+  if(tier <= PROC_TIER_FREE || tier > PROC_TIER_MAX)
+    return -1;
+
+  struct proc *self = myproc();
+  if(self != initproc && tier > PROC_TIER_USER_MAX)
+    return -1;
+
+  if(pid == 0 || pid == self->pid){
+    if(self == initproc)
+      return -1;
+    acquire(&self->lock);
+    int cur = __atomic_load_n(&self->topo_tier, __ATOMIC_RELAXED);
+    if(cur != PROC_TIER_FREE){
+      release(&self->lock);
+      return -1;
+    }
+    __atomic_store_n(&self->topo_tier, tier, __ATOMIC_RELEASE);
+    release(&self->lock);
+    return 0;
+  }
+
+  if(pid < 0)
+    return -1;
+
+  acquire(&wait_lock);
+  for(struct proc *p = proc; p < &proc[NPROC]; p++){
+    if(p->parent != self)
+      continue;
+    acquire(&p->lock);
+    if(p->state != UNUSED && p->state != ZOMBIE && p->pid == pid){
+      int cur = __atomic_load_n(&p->topo_tier, __ATOMIC_RELAXED);
+      if(cur != PROC_TIER_FREE || p->state != BLOCKED_REPLY || p->ipc_replier != self){
+        release(&p->lock);
+        release(&wait_lock);
+        return -1;
+      }
+      __atomic_store_n(&p->topo_tier, tier, __ATOMIC_RELEASE);
+      release(&p->lock);
+      release(&wait_lock);
+      return 0;
+    }
+    release(&p->lock);
+  }
+  release(&wait_lock);
+  return -1;
+}
+
+int
+kproc_get_tier(void)
+{
+  return __atomic_load_n(&myproc()->topo_tier, __ATOMIC_RELAXED);
+}
+
 // Pass p's abandoned children to init.
 // Caller must hold wait_lock.
 void
@@ -595,17 +661,19 @@ kexit(int status)
     panic("init exiting");
 
   // Clear image-bound hooks/pending RPCs and close held capabilities first so
-  // a dying service cannot AB-BA deadlock with proc_notify_exit() subscribers.
+  // a dying service has zero incoming wait edges before proc_notify_exit().
   proc_clear_ipc_image(p);
   ipc_proc_close_caps(p);
 
+  // Revoke delegated IRQ authority, quiesce bus-master DMA, and unmap MMIO
+  // windows immediately before blocking on user-space proc_notify_exit() RPCs.
+  // freeproc() repeats irq_authority_release() as an idempotent safety net.
+  irq_proc_exit(p);
+  pmem_cleanup(p, p->pagetable);
+  devmap_cleanup(p, p->pagetable);
+
   // Notify subscribed user-space services before waking waiting parent.
   proc_notify_exit(p->pid);
-
-  // Revoke delegated IRQ authority and tear down any active routes at process
-  // death (with no locks held). freeproc() repeats irq_authority_release() as
-  // an idempotent safety net for failed creations and slot reuse.
-  irq_proc_exit(p);
 
   // Free the exiting process's own user address space and trapframe in
   // parallel here (with no locks held) rather than serializing all zombie
@@ -613,8 +681,6 @@ kexit(int status)
   struct trapframe *tf = p->trapframe;
   pagetable_t pt = p->pagetable;
   uint64 sz = p->sz;
-  pmem_cleanup(p, pt);
-  devmap_cleanup(p, pt);
   p->trapframe = 0;
   p->pagetable = 0;
   p->sz = 0;
@@ -653,6 +719,8 @@ kwait(uint64 addr)
 
   for(;;){
     // Scan through table looking for exited children.
+    int ptier = __atomic_load_n(&p->topo_tier, __ATOMIC_RELAXED);
+    int upward_live = 0;
     havekids = 0;
     for(pp = proc; pp < &proc[NPROC]; pp++){
       if(pp->parent == p){
@@ -685,12 +753,16 @@ kwait(uint64 addr)
           release(&wait_lock);
           return pid;
         }
+        if(ptier > PROC_TIER_FREE &&
+           __atomic_load_n(&pp->topo_tier, __ATOMIC_ACQUIRE) < ptier)
+          upward_live = 1;
         release(&pp->lock);
       }
     }
 
-    // No point waiting if we don't have any children.
-    if(!havekids || killed(p)){
+    // No point waiting if we don't have any children, or if p elevated its
+    // topology tier downstream of a live child (blocking upward would violate DAG).
+    if(!havekids || upward_live || killed(p)){
       release(&wait_lock);
       return -1;
     }

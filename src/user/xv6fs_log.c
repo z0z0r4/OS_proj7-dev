@@ -210,9 +210,30 @@ xv6_log_init(struct xv6_log *lg, struct bcache *bc,
 }
 
 int
+xv6_log_recover_pending(struct xv6_log *lg)
+{
+  if(lg == 0 || !lg->needs_recover)
+    return 0;
+  bcache_invalidate(lg->bc);
+  if(read_head(lg) < 0)
+    return -1;
+  if(lg->lh.n > 0){
+    if(install_trans(lg, 1) < 0)
+      return -1;
+  }
+  lg->lh.n = 0;
+  if(write_head(lg) < 0)
+    return -1;
+  lg->needs_recover = 0;
+  return 0;
+}
+
+int
 xv6_log_begin(struct xv6_log *lg)
 {
   if(lg == 0 || lg->active)
+    return -1;
+  if(lg->needs_recover && xv6_log_recover_pending(lg) < 0)
     return -1;
   lg->active = 1;
   lg->err = 0;
@@ -226,6 +247,8 @@ xv6_log_write(struct xv6_log *lg, struct bbuf *b)
   if(lg == 0 || !lg->active || b == 0 || b->blockno >= lg->fssize){
     if(lg)
       lg->err = 1;
+    if(b)
+      b->valid = 0;
     return -1;
   }
 
@@ -237,6 +260,7 @@ xv6_log_write(struct xv6_log *lg, struct bbuf *b)
 
   if(lg->lh.n >= LOGBLOCKS || (uint)lg->lh.n >= lg->nlog - 1){
     lg->err = 1;
+    b->valid = 0;
     return -1;
   }
 
@@ -273,13 +297,17 @@ xv6_log_end(struct xv6_log *lg)
       return -1;
     }
     if(install_trans(lg, 0) < 0){
+      lg->needs_recover = 1;
+      bcache_invalidate(lg->bc);
       lg->lh.n = 0;
       lg->active = 0;
       return -1;
     }
     lg->lh.n = 0;
-    if(write_head(lg) < 0)
+    if(write_head(lg) < 0){
+      lg->needs_recover = 1;
       rc = -1;
+    }
   }
 
   lg->active = 0;

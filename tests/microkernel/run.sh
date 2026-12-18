@@ -31,6 +31,7 @@ python3 "$ROOT_DIR/tests/runner/run_qemu_case.py" \
   --log "$RAW_LOG" \
   --prompt-wait \
   --cmd-timeout 180 \
+  --expect "[14/14] testing IPC dependency topology tier truncation... OK" \
   --expect "=== ALL IPC TESTS PASSED! ===" \
   --expect "ALL FDTESTS PASSED [TOKEN:FD_CENTRAL_VFSD_OK_9481]" \
   --expect "constest: ALL_OK" \

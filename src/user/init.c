@@ -35,6 +35,24 @@ static const char *svc_names[SVC_COUNT] = {
   "uartd", "consoled", "virtio_diskd", "xv6fsd", "ext2d", "fat32d", "vfsd"
 };
 
+// Strict process-bound DAG dependency topology tiers enforced by kernel IPC truncation:
+//   untiered (init / sh / ordinary user apps == PROC_TIER_FREE == 0; user sub-tiers 1..99)
+//   -> vfsd (110) -> {xv6fsd, ext2d, fat32d} (120) -> consoled (130) -> {virtio_diskd, uartd} (140)
+#define SVC_TIER_VFS     110
+#define SVC_TIER_FS      120
+#define SVC_TIER_CONSOLE 130
+#define SVC_TIER_DRV     140
+
+static const int svc_tiers[SVC_COUNT] = {
+  [SVC_UART]    = SVC_TIER_DRV,
+  [SVC_CONSOLE] = SVC_TIER_CONSOLE,
+  [SVC_BLK]     = SVC_TIER_DRV,
+  [SVC_XV6FS]   = SVC_TIER_FS,
+  [SVC_EXT2]    = SVC_TIER_FS,
+  [SVC_FAT32]   = SVC_TIER_FS,
+  [SVC_VFS]     = SVC_TIER_VFS,
+};
+
 // Crash-loop protection: if a service restarts more than SVC_MAX_RAPID_RESTARTS
 // times within SVC_RAPID_WINDOW_TICKS, stop restarting and close init's
 // supervisor capability (CAP_W | CAP_GRANT_R | CAP_GRANT_W) on its endpoint.
@@ -50,9 +68,42 @@ static int svc_eps[SVC_COUNT];
 static int svc_pids[SVC_COUNT];
 static uint svc_last_restart[SVC_COUNT];
 static int svc_crash_streak[SVC_COUNT];
+static int sh_pid = -1;
+static uint sh_last_spawn;
 static uint64 vfs_client_epoch;
 static int uart_irq;
 static int blk_irq;
+
+static void
+notify_vfs_console_change(void)
+{
+  if(svc_eps[SVC_VFS] < 0)
+    return;
+  int ncap = ipc_cap_mint(svc_eps[SVC_VFS], CAP_N, 0);
+  if(ncap >= 0){
+    ipc_notify(ncap, VFS_NOTIFY_CONSOLE_RX);
+    ipc_close(ncap);
+  }
+}
+
+static void
+note_child_exit(int wpid)
+{
+  if(wpid <= 0)
+    return;
+  if(wpid == sh_pid){
+    sh_pid = -1;
+    return;
+  }
+  for(int i = 0; i < SVC_COUNT; i++){
+    if(svc_pids[i] > 0 && svc_pids[i] == wpid){
+      svc_pids[i] = -1;
+      if(i == SVC_UART || i == SVC_CONSOLE)
+        notify_vfs_console_change();
+      return;
+    }
+  }
+}
 
 static void
 fmt_int(int val, char *buf)
@@ -93,26 +144,55 @@ close_all_except_list(const int *keep, int nkeep)
 }
 
 static void
-notify_vfs_console_change(void)
-{
-  if(svc_eps[SVC_VFS] < 0)
-    return;
-  int ncap = ipc_cap_mint(svc_eps[SVC_VFS], CAP_N, 0);
-  if(ncap >= 0){
-    ipc_notify(ncap, VFS_NOTIFY_CONSOLE_RX);
-    ipc_close(ncap);
-  }
-}
-
-static void
 close_svc_endpoint(enum svc_id id)
 {
   if(svc_eps[id] >= 0){
     ipc_close(svc_eps[id]);
     svc_eps[id] = -1;
   }
+  svc_pids[id] = -1;
   if(id == SVC_UART || id == SVC_CONSOLE)
     notify_vfs_console_change();
+}
+
+static void
+kill_and_reap_spawn(int pid)
+{
+  if(pid <= 0)
+    return;
+  kill(pid);
+  for(;;){
+    int wpid = wait((int *)0);
+    if(wpid < 0 || wpid == pid)
+      break;
+    note_child_exit(wpid);
+  }
+}
+
+// Sleep for `ticks` while continuing to reap any exiting service/user zombies.
+// Uses a short-lived helper from the reserved NPROC_SVC pool so init can still
+// drain orphaned user zombies even when NPROC_USER is 100% exhausted.
+static void
+sleep_and_reap(int ticks)
+{
+  if(ticks <= 0)
+    ticks = 1;
+  int timer_pid = fork_svc();
+  if(timer_pid == 0){
+    close_all_except_list(0, 0);
+    pause(ticks);
+    exit(0);
+  }
+  if(timer_pid < 0){
+    pause(ticks);
+    return;
+  }
+  for(;;){
+    int wpid = wait((int *)0);
+    if(wpid < 0 || wpid == timer_pid)
+      break;
+    note_child_exit(wpid);
+  }
 }
 
 static int
@@ -190,7 +270,7 @@ struct svc_cap_spec {
 };
 
 static int
-spawn_service(const char *path, const char *name,
+spawn_service(const char *path, const char *name, int tier,
               const struct svc_cap_spec *caps, int ncaps,
               const int *extra_args, int nextra)
 {
@@ -254,7 +334,16 @@ spawn_service(const char *path, const char *name,
   memset(&resp, 0, sizeof(resp));
   if(ipc_recv(boot_srv, &req) != EIPC_OK || req.rcvid == 0 || req.sender_pid != pid){
     ipc_close(boot_srv);
-    kill(pid);
+    kill_and_reap_spawn(pid);
+    return -1;
+  }
+
+  // Assign the child's process topology tier while it is frozen in BLOCKED_REPLY
+  // BEFORE injecting CAP_R on svc_eps[], so ep->receiver already carries its final
+  // DAG tier the instant it becomes visible to concurrent callers.
+  if(proc_set_tier(pid, tier) < 0){
+    ipc_close(boot_srv);
+    kill_and_reap_spawn(pid);
     return -1;
   }
 
@@ -275,7 +364,7 @@ spawn_service(const char *path, const char *name,
   ipc_reply(req.rcvid, &resp);
   ipc_close(boot_srv);
   if(!ok){
-    kill(pid);
+    kill_and_reap_spawn(pid);
     return -1;
   }
   return pid;
@@ -291,11 +380,13 @@ launch_uartd(void)
     { svc_eps[SVC_UART],    CAP_R, 0 },
     { svc_eps[SVC_CONSOLE], CAP_N, 0 },
   };
-  int pid = spawn_service("/boot/uartd", "uartd", caps, 2, 0, 0);
-  if(pid < 0 || irq_grant(pid, uart_irq) < 0 ||
+  int pid = spawn_service("/boot/uartd", "uartd", svc_tiers[SVC_UART],
+                          caps, 2, 0, 0);
+  if(pid < 0)
+    return -1;
+  if(irq_grant(pid, uart_irq) < 0 ||
      wait_service_ping(svc_eps[SVC_UART], UART_OP_PING) < 0){
-    if(pid > 0)
-      kill(pid);
+    kill_and_reap_spawn(pid);
     return -1;
   }
 
@@ -314,10 +405,12 @@ launch_consoled(void)
     { svc_eps[SVC_UART],    CAP_W, 0 },
     { svc_eps[SVC_VFS],     CAP_N, 0 },
   };
-  int pid = spawn_service("/boot/consoled", "consoled", caps, 3, 0, 0);
-  if(pid < 0 || wait_service_ping(svc_eps[SVC_CONSOLE], CONSOLE_OP_PING) < 0){
-    if(pid > 0)
-      kill(pid);
+  int pid = spawn_service("/boot/consoled", "consoled", svc_tiers[SVC_CONSOLE],
+                          caps, 3, 0, 0);
+  if(pid < 0)
+    return -1;
+  if(wait_service_ping(svc_eps[SVC_CONSOLE], CONSOLE_OP_PING) < 0){
+    kill_and_reap_spawn(pid);
     return -1;
   }
 
@@ -336,11 +429,12 @@ launch_virtio_diskd(void)
   };
   int extra[1] = { DEV_ID_BLK0 };
   int pid = spawn_service("/boot/virtio_diskd", "virtio_diskd",
-                          caps, 1, extra, 1);
-  if(pid < 0 || irq_grant(pid, blk_irq) < 0 ||
+                          svc_tiers[SVC_BLK], caps, 1, extra, 1);
+  if(pid < 0)
+    return -1;
+  if(irq_grant(pid, blk_irq) < 0 ||
      wait_service_ping(svc_eps[SVC_BLK], BLK_OP_PING) < 0){
-    if(pid > 0)
-      kill(pid);
+    kill_and_reap_spawn(pid);
     return -1;
   }
 
@@ -362,10 +456,11 @@ launch_fsd(enum svc_id id, const char *path, const char *name,
     { svc_eps[SVC_CONSOLE], CAP_W, 0 },
   };
   int ncaps = with_console ? 3 : 2;
-  int pid = spawn_service(path, name, caps, ncaps, 0, 0);
-  if(pid < 0 || wait_service_ping(svc_eps[id], FS_OP_PING) < 0){
-    if(pid > 0)
-      kill(pid);
+  int pid = spawn_service(path, name, svc_tiers[id], caps, ncaps, 0, 0);
+  if(pid < 0)
+    return -1;
+  if(wait_service_ping(svc_eps[id], FS_OP_PING) < 0){
+    kill_and_reap_spawn(pid);
     return -1;
   }
 
@@ -393,10 +488,12 @@ launch_vfsd(void)
     { svc_eps[SVC_EXT2],    CAP_W, vfs_epoch },
     { svc_eps[SVC_FAT32],   CAP_W, vfs_epoch },
   };
-  int pid = spawn_service("/boot/vfsd", "vfsd", caps, 6, 0, 0);
-  if(pid < 0 || wait_service_ping(svc_eps[SVC_VFS], VFS_OP_PING) < 0){
-    if(pid > 0)
-      kill(pid);
+  int pid = spawn_service("/boot/vfsd", "vfsd", svc_tiers[SVC_VFS],
+                          caps, 6, 0, 0);
+  if(pid < 0)
+    return -1;
+  if(wait_service_ping(svc_eps[SVC_VFS], VFS_OP_PING) < 0){
+    kill_and_reap_spawn(pid);
     return -1;
   }
 
@@ -440,52 +537,100 @@ launch_service_by_id(enum svc_id id)
 //   EIPC_DEAD and invalidating stale kernel bindings without freeing ep.
 // - If a service crash-loops or fails to respawn, init closes its retained
 //   supervisor capability so no further restarts occur.
-static void
-handle_service_exit(int wpid)
+static int
+service_deps_open(enum svc_id id)
+{
+  if(svc_eps[id] < 0)
+    return 0;
+  switch(id){
+  case SVC_UART:
+    return svc_eps[SVC_CONSOLE] >= 0;
+  case SVC_CONSOLE:
+    return svc_eps[SVC_UART] >= 0 && svc_eps[SVC_VFS] >= 0;
+  case SVC_BLK:
+    return 1;
+  case SVC_XV6FS:
+    return svc_eps[SVC_BLK] >= 0 && svc_eps[SVC_CONSOLE] >= 0;
+  case SVC_EXT2:
+  case SVC_FAT32:
+    return svc_eps[SVC_BLK] >= 0;
+  case SVC_VFS:
+    return svc_eps[SVC_CONSOLE] >= 0 && svc_eps[SVC_XV6FS] >= 0 &&
+           svc_eps[SVC_EXT2] >= 0 && svc_eps[SVC_FAT32] >= 0;
+  default:
+    return 0;
+  }
+}
+
+static int
+has_pending_services(void)
 {
   for(int i = 0; i < SVC_COUNT; i++){
-    if(svc_pids[i] > 0 && svc_pids[i] == wpid){
-      svc_pids[i] = -1;
-      if(i == SVC_UART || i == SVC_CONSOLE)
-        notify_vfs_console_change();
-
-      uint now = uptime();
-      if(svc_crash_streak[i] > 0 &&
-         (now - svc_last_restart[i]) < SVC_RAPID_WINDOW_TICKS){
-        svc_crash_streak[i]++;
-      } else {
-        svc_crash_streak[i] = 1;
-      }
-      svc_last_restart[i] = now;
-
-      if(svc_crash_streak[i] > SVC_MAX_RAPID_RESTARTS){
-        close_svc_endpoint((enum svc_id)i);
-        if(console_alive())
-          printf("init: %s crash loop detected, endpoint closed\n", svc_names[i]);
-        return;
-      }
-
-      if(svc_crash_streak[i] > 1)
-        pause((svc_crash_streak[i] - 1) * 2);
-
-      int npid = launch_service_by_id((enum svc_id)i);
-      if(npid < 0){
-        close_svc_endpoint((enum svc_id)i);
-        if(console_alive())
-          printf("init: failed to restart %s, endpoint closed\n", svc_names[i]);
-        return;
-      }
-
-      if(i == SVC_VFS)
-        reopen_init_stdio();
-
-      // Log only after restart + PING succeeds so restarting uartd/consoled
-      // never deadlocks init on console write.
-      if(console_alive())
-        printf("init: restarted %s (pid %d)\n", svc_names[i], npid);
-      return;
-    }
+    if(svc_eps[i] >= 0 && svc_pids[i] <= 0)
+      return 1;
   }
+  return 0;
+}
+
+static void
+recover_one_service(enum svc_id id)
+{
+  if(svc_eps[id] < 0 || svc_pids[id] > 0)
+    return;
+
+  if(!service_deps_open(id)){
+    close_svc_endpoint(id);
+    if(console_alive())
+      printf("init: failed to restart %s, endpoint closed\n", svc_names[id]);
+    return;
+  }
+
+  uint now = uptime();
+  if(svc_crash_streak[id] > 0 &&
+     (now - svc_last_restart[id]) < SVC_RAPID_WINDOW_TICKS){
+    svc_crash_streak[id]++;
+  } else {
+    svc_crash_streak[id] = 1;
+  }
+  svc_last_restart[id] = now;
+
+  if(svc_crash_streak[id] > SVC_MAX_RAPID_RESTARTS){
+    close_svc_endpoint(id);
+    if(console_alive())
+      printf("init: %s crash loop detected, endpoint closed\n", svc_names[id]);
+    return;
+  }
+
+  if(svc_crash_streak[id] > 1)
+    sleep_and_reap((svc_crash_streak[id] - 1) * 2);
+
+  // If a lower-layer dependency crashed during our backoff, let the outer
+  // topological pass recover it first before launching this service.
+  for(int dep = 0; dep < (int)id; dep++){
+    if(svc_eps[dep] >= 0 && svc_pids[dep] <= 0)
+      return;
+  }
+  if(!service_deps_open(id)){
+    close_svc_endpoint(id);
+    if(console_alive())
+      printf("init: failed to restart %s, endpoint closed\n", svc_names[id]);
+    return;
+  }
+
+  int npid = launch_service_by_id(id);
+  if(npid < 0){
+    // Leave svc_pids[id] == -1 so transient failures (e.g. concurrent lower
+    // service crash not yet reaped) retry with backoff under svc_crash_streak.
+    return;
+  }
+
+  if(id == SVC_VFS)
+    reopen_init_stdio();
+
+  // Log only after restart + PING succeeds so restarting uartd/consoled
+  // never deadlocks init on console write.
+  if(console_alive())
+    printf("init: restarted %s (pid %d)\n", svc_names[id], npid);
 }
 
 static int
@@ -530,47 +675,53 @@ bootstrap_core_services(void)
 int
 main(void)
 {
-  int pid, wpid;
-
   if(bootstrap_core_services() < 0)
     exit(1);
 
   reopen_init_stdio();
 
   for(;;){
-    while(!console_alive()){
-      wpid = wait((int *) 0);
-      if(wpid > 0)
-        handle_service_exit(wpid);
-      else
-        pause(10);
-    }
-    printf("init: starting sh\n");
-    pid = fork();
-    if(pid < 0){
-      printf("init: fork failed\n");
-      exit(1);
-    }
-    if(pid == 0){
-      // Strip supervisor master endpoints before exec so sh and ordinary
-      // user processes inherit only CAP_VFSD.
-      int keep_vfs[1] = { CAP_VFSD };
-      close_all_except_list(keep_vfs, 1);
-      exec("sh", argv);
-      printf("init: exec sh failed\n");
-      exit(1);
+    while(has_pending_services()){
+      for(int i = 0; i < SVC_COUNT; i++){
+        if(svc_eps[i] >= 0 && svc_pids[i] <= 0)
+          recover_one_service((enum svc_id)i);
+      }
+      if(has_pending_services())
+        sleep_and_reap(1);
     }
 
-    for(;;){
-      wpid = wait((int *) 0);
-      if(wpid == pid){
-        break;
-      } else if(wpid < 0){
-        printf("init: wait returned an error\n");
-        exit(1);
-      } else {
-        handle_service_exit(wpid);
+    if(sh_pid <= 0 && console_alive()){
+      uint now = uptime();
+      if(sh_last_spawn > 0 && (now - sh_last_spawn) < 2)
+        sleep_and_reap(2);
+      if(console_alive() && !has_pending_services()){
+        if(console_alive())
+          printf("init: starting sh\n");
+        sh_last_spawn = uptime();
+        int pid = fork();
+        if(pid < 0){
+          sleep_and_reap(2);
+          continue;
+        }
+        if(pid == 0){
+          // Strip supervisor master endpoints before exec so sh and ordinary
+          // user processes inherit only CAP_VFSD.
+          int keep_vfs[1] = { CAP_VFSD };
+          close_all_except_list(keep_vfs, 1);
+          exec("sh", argv);
+          if(console_alive())
+            printf("init: exec sh failed\n");
+          exit(1);
+        }
+        sh_pid = pid;
       }
     }
+
+    int wpid = wait((int *) 0);
+    if(wpid < 0){
+      pause(10);
+      continue;
+    }
+    note_child_exit(wpid);
   }
 }
