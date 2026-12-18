@@ -75,6 +75,18 @@ static int uart_irq;
 static int blk_irq;
 
 static void
+notify_vfs_console_change(void)
+{
+  if(svc_eps[SVC_VFS] < 0)
+    return;
+  int ncap = ipc_cap_mint(svc_eps[SVC_VFS], CAP_N, 0);
+  if(ncap >= 0){
+    ipc_notify(ncap, VFS_NOTIFY_CONSOLE_RX);
+    ipc_close(ncap);
+  }
+}
+
+static void
 note_child_exit(int wpid)
 {
   if(wpid <= 0)
@@ -86,6 +98,8 @@ note_child_exit(int wpid)
   for(int i = 0; i < SVC_COUNT; i++){
     if(svc_pids[i] > 0 && svc_pids[i] == wpid){
       svc_pids[i] = -1;
+      if(i == SVC_UART || i == SVC_CONSOLE)
+        notify_vfs_console_change();
       return;
     }
   }
@@ -137,6 +151,8 @@ close_svc_endpoint(enum svc_id id)
     svc_eps[id] = -1;
   }
   svc_pids[id] = -1;
+  if(id == SVC_UART || id == SVC_CONSOLE)
+    notify_vfs_console_change();
 }
 
 static void
@@ -674,11 +690,11 @@ main(void)
         sleep_and_reap(1);
     }
 
-    if(sh_pid <= 0 && svc_eps[SVC_VFS] >= 0 && svc_pids[SVC_VFS] > 0){
+    if(sh_pid <= 0 && console_alive()){
       uint now = uptime();
       if(sh_last_spawn > 0 && (now - sh_last_spawn) < 2)
         sleep_and_reap(2);
-      if(svc_eps[SVC_VFS] >= 0 && svc_pids[SVC_VFS] > 0 && !has_pending_services()){
+      if(console_alive() && !has_pending_services()){
         if(console_alive())
           printf("init: starting sh\n");
         sh_last_spawn = uptime();

@@ -70,12 +70,26 @@ drain_hw_rx(void)
   return got;
 }
 
+static int hw_ready;
+
+static void
+update_tx_ier(void)
+{
+  if(!hw_ready)
+    return;
+  uchar ier = IER_RX_ENABLE;
+  if(tx_r != tx_w)
+    ier |= IER_TX_ENABLE;
+  reg_write(IER, ier);
+}
+
 static void
 pump_hw_tx(void)
 {
   while(tx_r != tx_w && (reg_read(LSR) & LSR_TX_IDLE)){
     reg_write(THR, tx_buf[tx_r++ % TX_BUF_SZ]);
   }
+  update_tx_ier();
 }
 
 static struct ipc_loop srv_loop;
@@ -141,11 +155,9 @@ service_uart_hw(int ack_irq)
 
   resume_pending_tx();
 
-  if(got_rx && console_notify_cap >= 0)
+  if((got_rx || rx_r != rx_w) && console_notify_cap >= 0)
     ipc_notify(console_notify_cap, CONSOLE_NOTIFY_UART_RX);
 }
-
-static int hw_ready;
 
 static void
 handle_write(const struct ipc_request_msg *req)
@@ -169,6 +181,10 @@ handle_write(const struct ipc_request_msg *req)
     rep.status = -1;
     ipc_loop_reply(&srv_loop, req->rcvid, &rep);
     return;
+  }
+  if(pending_tx_rcvid != 0){
+    pump_hw_tx();
+    resume_pending_tx();
   }
   if(pending_tx_rcvid != 0){
     rep.status = EIPC_BUSY;
@@ -267,6 +283,8 @@ init_uart_hw(void)
   reg_write(IER, IER_RX_ENABLE);
   drain_hw_rx();
   hw_ready = 1;
+  if(rx_r != rx_w && console_notify_cap >= 0)
+    ipc_notify(console_notify_cap, CONSOLE_NOTIFY_UART_RX);
   return 0;
 }
 
