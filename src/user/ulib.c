@@ -9,9 +9,18 @@
 #include "abi/vfs_abi.h"
 #include "user/user.h"
 
+// Process environment vector initialized by start() from kernel envp.
+char **environ;
+
 // Cached fd 0 classification for gets(): 0 = unknown, 1 = non-device, 2 = T_DEVICE.
 // Invalidated whenever ulib mutates fd 0 via open/close/dup/pipe.
 static int stdin_kind;
+
+int
+exec(const char *path, char **argv)
+{
+  return execve(path, argv, environ);
+}
 
 int
 open(const char *path, int omode)
@@ -292,10 +301,11 @@ mount(const char *fstype, const char *path, int dev)
 // wrapper so that it's OK if main() does not call exit().
 //
 void
-start()
+start(int argc, char **argv, char **envp)
 {
-  extern int main();
-  main();
+  extern int main(int, char**, char**);
+  environ = envp;
+  main(argc, argv, envp);
   exit(0);
 }
 

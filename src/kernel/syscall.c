@@ -121,6 +121,7 @@ extern uint64 sys_ipc_grant_cap(void);
 extern uint64 sys_ipc_call_caps(void);
 extern uint64 sys_proc_set_tier(void);
 extern uint64 sys_proc_get_tier(void);
+extern uint64 sys_execve(void);
 
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
@@ -166,6 +167,7 @@ static uint64 (*syscalls[])(void) = {
 [SYS_ipc_call_caps]        sys_ipc_call_caps,
 [SYS_proc_set_tier]        sys_proc_set_tier,
 [SYS_proc_get_tier]        sys_proc_get_tier,
+[SYS_execve]               sys_execve,
 };
 
 void

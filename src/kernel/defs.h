@@ -43,7 +43,7 @@ void            early_uart_puts(const char*);
 // exec.c
 void            execinit(void);
 int             exec_bind(int);
-int             kexec(char*, char**);
+int             kexec(char*, char**, char**);
 
 // kalloc.c
 void*           kalloc(void);

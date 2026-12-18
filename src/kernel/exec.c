@@ -274,13 +274,13 @@ exec_load_from_initramfs(struct proc *p, char *path,
 }
 
 //
-// the implementation of the exec() system call
+// the implementation of the exec() / execve() system calls
 //
 int
-kexec(char *path, char **argv)
+kexec(char *path, char **argv, char **envp)
 {
   char *s, *last;
-  uint64 argc, sz = 0, sp, ustack[MAXARG], stackbase, entry = 0;
+  uint64 argc, envc, sz = 0, sp, ustack[MAXARG + 1], uenv[MAXENV + 1], stackbase, entry = 0;
   pagetable_t pagetable = 0, oldpagetable;
   struct proc *p = myproc();
 
@@ -312,33 +312,65 @@ kexec(char *path, char **argv)
   sp = sz;
   stackbase = sp - USERSTACK*PGSIZE;
 
-  // Copy argument strings into new stack, remember their
-  // addresses in ustack[].
+  // Copy environment strings into new stack, remember their addresses in uenv[].
+  envc = 0;
+  if(envp != 0){
+    for(; envp[envc]; envc++) {
+      if(envc >= MAXENV)
+        goto bad;
+      uint64 len = strlen(envp[envc]) + 1;
+      if(sp - stackbase < len)
+        goto bad;
+      sp -= len;
+      if(copyout(pagetable, sp, envp[envc], len) < 0)
+        goto bad;
+      uenv[envc] = sp;
+    }
+  }
+  uenv[envc] = 0;
+
+  // Copy argument strings into new stack, remember their addresses in ustack[].
   for(argc = 0; argv[argc]; argc++) {
     if(argc >= MAXARG)
       goto bad;
-    sp -= strlen(argv[argc]) + 1;
-    sp -= sp % 16; // riscv sp must be 16-byte aligned
-    if(sp < stackbase)
+    uint64 len = strlen(argv[argc]) + 1;
+    if(sp - stackbase < len)
       goto bad;
-    if(copyout(pagetable, sp, argv[argc], strlen(argv[argc]) + 1) < 0)
+    sp -= len;
+    if(copyout(pagetable, sp, argv[argc], len) < 0)
       goto bad;
     ustack[argc] = sp;
   }
   ustack[argc] = 0;
 
-  // push a copy of ustack[], the array of argv[] pointers.
-  sp -= (argc+1) * sizeof(uint64);
+  // Push a copy of uenv[], the NULL-terminated array of envp[] pointers.
+  uint64 env_bytes = (envc + 1) * sizeof(uint64);
+  if(sp - stackbase < env_bytes)
+    goto bad;
+  sp -= env_bytes;
+  sp -= sp % 16; // riscv / loongarch sp must be 16-byte aligned
+  if(sp < stackbase)
+    goto bad;
+  if(copyout(pagetable, sp, (char *)uenv, env_bytes) < 0)
+    goto bad;
+  uint64 envp_sp = sp;
+
+  // Push a copy of ustack[], the NULL-terminated array of argv[] pointers.
+  uint64 arg_bytes = (argc + 1) * sizeof(uint64);
+  if(sp - stackbase < arg_bytes)
+    goto bad;
+  sp -= arg_bytes;
   sp -= sp % 16;
   if(sp < stackbase)
     goto bad;
-  if(copyout(pagetable, sp, (char *)ustack, (argc+1)*sizeof(uint64)) < 0)
+  if(copyout(pagetable, sp, (char *)ustack, arg_bytes) < 0)
     goto bad;
+  uint64 argv_sp = sp;
 
-  // a0 and a1 contain arguments to user main(argc, argv)
-  // argc is returned via the system call return
-  // value, which goes in a0.
-  p->trapframe->a1 = sp;
+  // a0, a1, and a2 contain arguments to user start(argc, argv, envp).
+  // argc is returned via the system call return value, which goes in a0.
+  p->trapframe->a1 = argv_sp;
+  p->trapframe->a2 = envp_sp;
 
   // Save program name for debugging.
   for(last=s=path; *s; s++)

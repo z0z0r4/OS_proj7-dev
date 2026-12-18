@@ -31,7 +31,7 @@ entry("fork");
 entry("exit");
 entry("wait");
 entry("kill");
-entry("exec");
+entry("execve");
 entry("getpid");
 entry("sbrk");
 entry("pause");
