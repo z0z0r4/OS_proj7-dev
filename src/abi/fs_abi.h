@@ -69,8 +69,7 @@ _Static_assert(sizeof(struct fs_dirent) == FS_DIRENT_HDR_SIZE,
 //   FS_OP_READ    : req.data[0] = inum, data[1] = off, data[2] = n
 //                   grant[0] (W): dst buffer (>= n bytes when n > 0)
 //                   resp.status = bytes read (>= 0) or <0 on error
-//   FS_OP_READDIR : req.data[0] = inum, data[1] = off, data[2] = n,
-//                   data[3] = max_entries (0 => unlimited)
+//   FS_OP_READDIR : req.data[0] = inum, data[1] = off, data[2] = n
 //                   grant[0] (W): dst fs_dirent buffer (>= n bytes when n > 0)
 //                   resp.status = bytes read (>= 0) or <0 on error
 //                   resp.data[0] = updated directory offset

@@ -297,7 +297,7 @@ fs_read(struct vnode *vp, void *dst, uint off, uint n)
 }
 
 int
-fs_readdir(struct vnode *vp, void *dst, uint *off, uint n, uint max_entries)
+fs_readdir(struct vnode *vp, void *dst, uint *off, uint n)
 {
   if(off == 0)
     return -1;
@@ -315,7 +315,6 @@ fs_readdir(struct vnode *vp, void *dst, uint *off, uint n, uint max_entries)
   req.data[0] = (uint64)vp->inum;
   req.data[1] = (uint64)*off;
   req.data[2] = (uint64)n;
-  req.data[3] = (uint64)max_entries;
   g.va = (uint64)dst;
   g.len = n;
   g.flags = IPC_GRANT_W;

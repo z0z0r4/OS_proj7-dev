@@ -169,7 +169,7 @@ handle_getdents(const struct ipc_request_msg *req)
       break;
 
     uint next_off = vf->off;
-    int r = fs_readdir(vf->vp, vfs_stage, &next_off, chunk, 0);
+    int r = fs_readdir(vf->vp, vfs_stage, &next_off, chunk);
     if(r < 0 || !vfile_inode_ok(vf))
       return (total > 0) ? (int)total : -1;
     if(r == 0){

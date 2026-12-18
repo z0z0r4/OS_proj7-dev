@@ -201,34 +201,24 @@ static void
 dispatch_read_common(struct fs_server *srv, const struct ipc_request_msg *req,
                      int is_readdir)
 {
-  if(req->data[1] > 0xffffffffULL || req->data[2] > 0x7fffffffULL ||
-     (is_readdir && req->data[3] > 0xffffffffULL)){
+  if(req->data[1] > 0xffffffffULL || req->data[2] > 0x7fffffffULL){
     reply_status(srv, req->rcvid, FS_ERR_INVAL);
     return;
   }
   uint off = (uint)req->data[1];
   uint n = (uint)req->data[2];
-  uint max_entries = is_readdir ? (uint)req->data[3] : 0;
   if(n > 0 && ((req->grant_flags[0] & IPC_GRANT_W) == 0 || req->grant_len[0] < n)){
     reply_status(srv, req->rcvid, FS_ERR_INVAL);
     return;
   }
 
-  int rc;
-  if(is_readdir){
-    if(srv->ops->readdir == 0){
-      reply_status(srv, req->rcvid, FS_ERR_NOSYS);
-      return;
-    }
-    rc = srv->ops->readdir(srv->ctx, req->rcvid, (uint)req->data[0],
-                           &off, n, max_entries);
-  } else {
-    if(srv->ops->read == 0){
-      reply_status(srv, req->rcvid, FS_ERR_NOSYS);
-      return;
-    }
-    rc = srv->ops->read(srv->ctx, req->rcvid, (uint)req->data[0], &off, n);
+  int (*op)(void *, uint64, uint, uint *, uint) =
+    is_readdir ? srv->ops->readdir : srv->ops->read;
+  if(op == 0){
+    reply_status(srv, req->rcvid, FS_ERR_NOSYS);
+    return;
   }
+  int rc = op(srv->ctx, req->rcvid, (uint)req->data[0], &off, n);
 
   if(rc < 0)
     reply_status(srv, req->rcvid, rc);

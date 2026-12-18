@@ -1531,14 +1531,12 @@ fat32_readdir_flush(uint64 rcvid, uint *tot_io, uint *blen_io)
 }
 
 static int
-fat32_readdir_to_grant(struct fat32_node *fn, uint64 rcvid, uint *off,
-                       uint n, uint max_entries)
+fat32_readdir_to_grant(struct fat32_node *fn, uint64 rcvid, uint *off, uint n)
 {
   struct fat32_dirent de;
   char name83_str[16];
   uint tot = 0;
   uint blen = 0;
-  uint emitted = 0;
 
   if(n == 0)
     return 0;
@@ -1550,9 +1548,6 @@ fat32_readdir_to_grant(struct fat32_node *fn, uint64 rcvid, uint *off,
 
   memset(&lfn_scratch, 0, sizeof(lfn_scratch));
   for(;;){
-    if(max_entries > 0 && emitted >= max_entries)
-      break;
-
     uint clus = fat32_cluster_at(fn, cur / fat32fs.cluster_size, 0);
     if(clus < 2)
       break;
@@ -1560,10 +1555,6 @@ fat32_readdir_to_grant(struct fat32_node *fn, uint64 rcvid, uint *off,
     int stop = 0;
     int err_rc = 0;
     for(; pos < fat32fs.cluster_size; pos += sizeof(de)){
-      if(max_entries > 0 && emitted >= max_entries){
-        stop = 1;
-        break;
-      }
       uint deoff = fat32_clus_offset(clus) + pos;
       if(fat32_read_entry(deoff, &de) < 0){
         if(blen > 0 && fat32_readdir_flush(rcvid, &tot, &blen) == FS_OK)
@@ -1631,7 +1622,6 @@ fat32_readdir_to_grant(struct fat32_node *fn, uint64 rcvid, uint *off,
       blen += fs_dirent_pack(readdir_batch + blen, ino, etype, ename, nlen);
       cur = next_cur;
       staged_off = cur;
-      emitted++;
     }
     if(err_rc < 0)
       return err_rc;
@@ -1689,8 +1679,7 @@ fat32_op_read(void *ctx, uint64 rcvid, uint inum, uint *off_io, uint n)
 }
 
 static int
-fat32_op_readdir(void *ctx, uint64 rcvid, uint inum, uint *off_io,
-                 uint n, uint max_entries)
+fat32_op_readdir(void *ctx, uint64 rcvid, uint inum, uint *off_io, uint n)
 {
   (void)ctx;
   struct fat32_node *fn = fn_find_pinned(inum);
@@ -1698,7 +1687,7 @@ fat32_op_readdir(void *ctx, uint64 rcvid, uint inum, uint *off_io,
     return FS_ERR_BADF;
   if(fn->type != T_DIR)
     return FS_ERR_NOTDIR;
-  return fat32_readdir_to_grant(fn, rcvid, off_io, n, max_entries);
+  return fat32_readdir_to_grant(fn, rcvid, off_io, n);
 }
 
 static int

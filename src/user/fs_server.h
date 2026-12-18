@@ -60,13 +60,11 @@ struct fs_ops {
   int  (*link)(void *ctx, uint target_inum, uint dir_inum,
                const char *name, uint nlen);
 
-  // Read / readdir write payload directly to caller grant slot 0 via rcvid.
-  // Readdir packs backend-neutral struct fs_dirent records, emitting at most
-  // max_entries records when max_entries > 0.
+  // Read / readdir write payload directly to caller grant slot 0 via rcvid
+  // (readdir packs backend-neutral struct fs_dirent records).
   // Return byte count (>= 0) and update *off_io on success, or FS_ERR_*.
   int  (*read)(void *ctx, uint64 rcvid, uint inum, uint *off_io, uint n);
-  int  (*readdir)(void *ctx, uint64 rcvid, uint inum, uint *off_io,
-                  uint n, uint max_entries);
+  int  (*readdir)(void *ctx, uint64 rcvid, uint inum, uint *off_io, uint n);
 
   // Write reads payload from caller grant slot 0 via rcvid.
   // Return bytes written (>= 0) on success, or FS_ERR_*.

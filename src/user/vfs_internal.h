@@ -185,7 +185,7 @@ void          vnode_purge_inactive_mount(struct mount *mnt, int send_forget);
 int           vfs_mount_busy(struct mount *mnt);
 
 int           fs_read(struct vnode *vp, void *dst, uint off, uint n);
-int           fs_readdir(struct vnode *vp, void *dst, uint *off, uint n, uint max_entries);
+int           fs_readdir(struct vnode *vp, void *dst, uint *off, uint n);
 int           fs_write(struct vnode *vp, const void *src, uint off, uint n);
 int           fs_stat(struct vnode *vp, struct stat *st);
 int           fs_trunc(struct vnode *vp);

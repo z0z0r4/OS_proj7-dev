@@ -1393,22 +1393,17 @@ ext2_readdir_flush(uint64 rcvid, uint *tot_io, uint *blen_io)
 }
 
 static int
-ext2_readdir_to_grant(struct ext2_inode *ei, uint64 rcvid, uint *off,
-                      uint n, uint max_entries)
+ext2_readdir_to_grant(struct ext2_inode *ei, uint64 rcvid, uint *off, uint n)
 {
   if(n == 0)
     return 0;
 
   uint tot = 0;
   uint blen = 0;
-  uint emitted = 0;
   uint cur = *off;
   uint staged_off = cur;
 
   while(cur < ei->size){
-    if(max_entries > 0 && emitted >= max_entries)
-      break;
-
     uint blk = cur / ext2fs.block_size;
     uint pos = cur % ext2fs.block_size;
     uint bno = ext2_bmap(ei, blk, 0);
@@ -1429,10 +1424,6 @@ ext2_readdir_to_grant(struct ext2_inode *ei, uint64 rcvid, uint *off,
     int stop = 0;
     int err_rc = 0;
     while(pos < ext2fs.block_size){
-      if(max_entries > 0 && emitted >= max_entries){
-        stop = 1;
-        break;
-      }
       struct ext2_dirent *de = (struct ext2_dirent *)(bp->data + pos);
       if(!ext2_dirent_valid(de, pos, ext2fs.block_size)){
         cur = (blk + 1) * ext2fs.block_size;
@@ -1473,7 +1464,6 @@ ext2_readdir_to_grant(struct ext2_inode *ei, uint64 rcvid, uint *off,
       pos = next_pos;
       cur = next_cur;
       staged_off = cur;
-      emitted++;
     }
 
     if(bp != 0)
@@ -1535,8 +1525,7 @@ ext2_op_read(void *ctx, uint64 rcvid, uint inum, uint *off_io, uint n)
 }
 
 static int
-ext2_op_readdir(void *ctx, uint64 rcvid, uint inum, uint *off_io,
-                uint n, uint max_entries)
+ext2_op_readdir(void *ctx, uint64 rcvid, uint inum, uint *off_io, uint n)
 {
   (void)ctx;
   struct ext2_inode *ei = ei_find_pinned(inum);
@@ -1544,7 +1533,7 @@ ext2_op_readdir(void *ctx, uint64 rcvid, uint inum, uint *off_io,
     return FS_ERR_BADF;
   if(ei->type != T_DIR)
     return FS_ERR_NOTDIR;
-  return ext2_readdir_to_grant(ei, rcvid, off_io, n, max_entries);
+  return ext2_readdir_to_grant(ei, rcvid, off_io, n);
 }
 
 static int

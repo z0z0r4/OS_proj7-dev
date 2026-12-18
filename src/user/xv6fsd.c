@@ -1026,8 +1026,7 @@ xv6_readdir_flush(uint64 rcvid, uint *tot_io, uint *blen_io)
 }
 
 static int
-xv6_op_readdir(void *ctx, uint64 rcvid, uint inum, uint *off_io,
-               uint n, uint max_entries)
+xv6_op_readdir(void *ctx, uint64 rcvid, uint inum, uint *off_io, uint n)
 {
   (void)ctx;
   struct xv6_inode *xi = xi_find_pinned(inum);
@@ -1044,13 +1043,9 @@ xv6_op_readdir(void *ctx, uint64 rcvid, uint inum, uint *off_io,
 
   uint tot = 0;
   uint blen = 0;
-  uint emitted = 0;
   uint staged_off = cur;
 
   while(cur < xi->size){
-    if(max_entries > 0 && emitted >= max_entries)
-      break;
-
     struct dirent de;
     int rr = xv6_read_local(xi, (uchar *)&de, cur, sizeof(de));
     if(rr < 0){
@@ -1097,7 +1092,6 @@ xv6_op_readdir(void *ctx, uint64 rcvid, uint inum, uint *off_io,
                            de.name, nlen);
     cur = next_cur;
     staged_off = cur;
-    emitted++;
   }
 
   if(blen > 0){
