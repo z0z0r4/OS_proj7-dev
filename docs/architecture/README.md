@@ -35,8 +35,8 @@ flowchart TB
     end
 
     subgraph Kernel["xv6 纯机制微内核 (TCB — RISC-V Sv39 / LoongArch64 4级页表，零 FS/VFS/块驱动残留)"]
-        K_PROC["进程调度 / 共享 uvm.c 与 COW / NPROC_SVC 服务槽位 / PID 1 防杀\n多订阅者 proc_hook (FORK/EXIT) / 抽象 exec 装载器 (exec_bind)"]
-        K_IPC["纯 IPC 引擎 (Endpoint + Capability + Badge + Call-Scoped Grant\nipc_call_caps / ipc_grant_cap / ipc_reply_recv / ipc_kcall)"]
+        K_PROC["进程调度 / 共享 uvm.c 与 COW / NPROC_SVC 服务槽位 / PID 1 防杀\n进程依赖拓扑定级 (proc_set_tier / proc_get_tier)\n多订阅者 proc_hook (FORK/EXIT) / 抽象 exec 装载器 (exec_bind)"]
+        K_IPC["纯 IPC 引擎 (Endpoint + Capability + Badge + Call-Scoped Grant\nEIPC_TOPO 拓扑截断 / ipc_call_caps / ipc_grant_cap / ipc_reply_recv / ipc_kcall)"]
         K_DEV["默认拒绝 IRQ 路由与独占授权 (irq.c: UART0_IRQ / VIRTIO0_IRQ)\nPFLAG_SERVICE 门控高位 MMIO (dvmmap) + 固定 DMA 页 (pmem) 与硬件 DMA 静默"]
         K_BOOT["只读 initramfs (/boot 嵌入 8 个核心 ELF) + 无锁轮询 early_uart (早期打印与 panic)"]
     end
@@ -58,7 +58,7 @@ flowchart TB
     BLK -->|"dvmmap / pmem_alloc / irq_*"| K_DEV
 ```
 
-- **严格单向依赖（DAG）**：上层服务通过同步 `ipc_call` / `ipc_call_grant` 调用下层（`vfsd` → `xv6fsd` / `ext2d` / `fat32d` → `virtio_diskd`，以及 `vfsd` / `xv6fsd` → `consoled` → `uartd`），下层仅通过持有正交 `CAP_N` 权限的非阻塞 `ipc_notify` 向上层投递异步就绪事件；文件系统后端绝不持有 `CAP_VFSD` 或反向回调 `vfsd`，从根源上消除跨服务循环调用死锁。
+- **严格单向依赖（DAG）与纯进程拓扑层级快速截断（`EIPC_TOPO`）**：上层服务通过同步 `ipc_call` / `ipc_call_grant` 调用下层（`vfsd` → `xv6fsd` / `ext2d` / `fat32d` → `virtio_diskd`，以及 `vfsd` / `xv6fsd` → `consoled` → `uartd`），下层仅通过持有正交 `CAP_N` 权限的非阻塞 `ipc_notify` 向上层投递异步就绪事件；文件系统后端绝不持有 `CAP_VFSD` 或反向回调 `vfsd`。同时，拓扑层级唯一绑定在进程 `struct proc::topo_tier` 上并实行**一次性写入锁定（Write-Once）与高低权限域硬隔离**：`0`（`PROC_TIER_FREE`）为默认未分层进程（`init`、`sh` 及普通用户进程），`[1..99]`（`PROC_TIER_USER_MAX`）供用户态多进程应用一次性自建子拓扑，`[100..255]`（`PROC_TIER_SVC_MIN..PROC_TIER_MAX`）严格仅允许 `initproc`（PID 1）在引导握手签发 `CAP_R` 前通过 `proc_set_tier(pid, tier)` 一次性锁定（`vfsd=110 < *fsd=120 < consoled=130 < virtio_diskd/uartd=140`，一旦定级终生不可修改且跨 `fork`/`exec` 继承保留，确保任何系统常驻服务永远不可能阻塞等待任何普通用户进程）。凡已进入分层（`caller->topo_tier > 0`）的进程，对任何 `caller->topo_tier >= ep->receiver->topo_tier` 的目标发起用户态同步阻塞发送（`ipc_send` / `ipc_call*`）、存活期内核代发同步 RPC（`fork` 的 `PROC_HOOK_FORK` 与磁盘 `exec` 的 `EXEC_OP_*` `ipc_kcall*`）以及父进程自定级后的逆向 `wait()`，一律直接以 `EIPC_TOPO` / `-1` 快速截断；仅在 `kexit()` 完成 `ipc_proc_clear_image` 与 `ipc_proc_close_caps`（关闭全部 `CAP_R` 并唤醒所有调用方，进程入度永久归零）后通过自证零存活能力的专用内核收尾接口 `ipc_kcall_teardown` 投递 `PROC_HOOK_EXIT` 资源回收，从根源上消除跨服务与跨内核 Hook 的循环阻塞死锁。
 - **最小权限能力装配与监管端点保活**：`/boot/init` 通过 `ipc_ep_create()` 创建 7 个纯控制面工厂端点（`CAP_GRANT_R | CAP_GRANT_W`），派生并私自保留监管句柄（`CAP_W | CAP_GRANT_R | CAP_GRANT_W`，**绝不持有 `CAP_R`**）——既保证服务崩溃关闭唯一 `CAP_R` 的瞬间 `ep->receiver` 立刻清空、`ep->receiver_epoch` 归零（唤醒阻塞调用方快速返回 `EIPC_DEAD` 并使旧内核绑定失效），又依靠 `ep->refcnt > 0` 使重启后的新实例无缝接管既有端点并推进新代次。拉起或重启每个服务时，`init` 通过一次性引导端点配合 `ipc_call_caps` + `ipc_grant_cap` 向子服务直接注入唯一的 `CAP_R` 与下游最小权限 `CAP_W` / `CAP_N`（跨 `fork` / `fork_svc` 零 `CAP_R` 与 `CAP_GRANT_*` 继承）；普通用户进程跨 `fork()` 天然只继承连接 `vfsd` 的纯发送能力（槽位 15 `CAP_VFSD`），无法绕过 `vfsd` 直接访问任何文件系统后端、块驱动或硬件资源。
 
 ---
@@ -73,7 +73,7 @@ flowchart TB
 - **Endpoint + Capability 正交分权与唯一接收权模型**：进程通过私有能力表持有端点权限（数据面 `CAP_R` / `CAP_W` / `CAP_N` 与控制面 `CAP_GRANT_R` / `CAP_GRANT_W`）及不可伪造的 `badge`：
   - **纯控制面工厂与唯一 `CAP_R`**：`ipc_ep_create()` 返回纯控制面句柄 `CAP_GRANT_R | CAP_GRANT_W`（仅计入 `ep->refcnt` 保住端点槽位跨重启不释放，不占用接收者、`send_refs` 或代次级内核源计数 `ksources_refs`）；每个端点全系统同一时刻最多只允许存在 **1 个** `CAP_R`（绑定唯一 `ep->receiver` 与全局单调递增的 `ep->receiver_epoch`，有剩余 `CAP_R` 时重复签发返回 `EIPC_BUSY`），在唯一 `CAP_R` 关闭或接收进程执行 `kexec()` 切换镜像时立即清空/推进 `receiver_epoch`、归零代次级 `ksources_refs`、清理旧 `BLOCKED_REPLY` 与定向 `ipc_kcall` 并解绑硬件中断路由（`proc_hook` 与 `exec_bind` 无需跨层回调、凭 `EIPC_DEAD` / `!ipc_ep_epoch_alive` 被动回收），彻底杜绝跨服务重启的 ABA 串台；
   - **数据面正交与 Badge 单调性**：`CAP_W` 对应同步阻塞发送/调用，`CAP_N` 仅允许非阻塞 `ipc_notify`（均计入 `send_refs`，下层向上层仅持 `CAP_N` 物理杜绝上行同步阻塞成环）；`CAP_R` 与 `CAP_GRANT_R` 强制 `badge == 0`，仅 `badge == 0` 的 `CAP_GRANT_W` 可盖上新身份戳，已带非零 `badge` 的句柄严禁改戳；
-  - **`fork()` 最小权限继承与显式 `ipc_grant_cap` 注入**：`fork()` 仅复制纯数据面发送/通知能力（`CAP_W` / `CAP_N`），`CAP_R` 与 `CAP_GRANT_R` / `CAP_GRANT_W` 一律不跨 `fork()` 继承；跨进程能力授予采用调用方显式 opt-in 机制（`ipc_call_caps` 声明接收配额 + 服务端 `ipc_grant_cap` 派生注入，并显式拒绝非可中断 `ipc_kcall`），内核不维护任何静态业务服务端点表。
+  - **`fork()` 最小权限继承与显式 `ipc_grant_cap` 注入**：`fork()` 仅复制纯数据面发送/通知能力（`CAP_W` / `CAP_N`）并继承父进程当前 `topo_tier`（`topo_tier` 一旦非零终生不可修改，且系统服务段 `100..255` 仅允许 `init` 一次性设定），`CAP_R` 与 `CAP_GRANT_R` / `CAP_GRANT_W` 一律不跨 `fork()` 继承；跨进程能力授予采用调用方显式 opt-in 机制（`ipc_call_caps` 声明接收配额 + 服务端 `ipc_grant_cap` 派生注入，并显式拒绝非可中断 `ipc_kcall`），内核不维护任何静态业务服务端点表。
 - **消息分离、无限制延迟应答与循环合并**：请求与应答拆分为独立固定宽度结构（无字段语义重载）；单线程或异步事件驱动服务（如 `vfsd`、`consoled`、`virtio_diskd`）借助基于调用方索引的 `rcvid` 支持任意并发调用方的乱序/延迟应答；全部常驻服务通过共享头文件 `src/user/ipc_loop.h` 将同步/异步应答与下次接收合并为单次 `ipc_reply_recv` 陷入，压缩高频多跳 IPC 陷入开销。
 - **数据面策略（明确不采用 `ipc_forward`）**：
   - 小标量与元数据结果直接走应答内联词返回；

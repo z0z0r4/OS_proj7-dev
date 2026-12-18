@@ -73,6 +73,8 @@ struct mount {
   struct vnode    *mountpoint;
   struct vnode    *parent;
   struct vnode    *root;
+  char             mp_name[DIRSIZ];
+  char             mp_subpath[MAXPATH];
   uint64           close_gen;
   uint64           last_drain_gen;
   int              drain_armed;
@@ -637,6 +639,8 @@ fs_link(struct vnode *ip, struct vnode *dp, const char *name)
   return (fs_call_vnode(dp, &req, &rep, &g, 1) == 0) ? 0 : -1;
 }
 
+static int fs_unmount_volume(struct mount *mnt);
+
 static int
 fs_mount_volume(struct mount *mnt)
 {
@@ -668,22 +672,31 @@ fs_mount_volume(struct mount *mnt)
 
   mnt->root = fs_attach(mnt, (uint)rep.data[0],
                         (short)rep.data[1], (short)rep.data[2], (short)rep.data[3]);
-  return (mnt->root != 0) ? 0 : -1;
+  if(mnt->root == 0){
+    (void)fs_unmount_volume(mnt);
+    return -1;
+  }
+  return 0;
 }
 
-static void
+static int
 fs_unmount_volume(struct mount *mnt)
 {
   int cap = fs_cap_for(mnt->fstype);
   if(cap < 0)
-    return;
+    return -1;
 
   struct ipc_request_msg req;
   struct ipc_reply_msg rep;
   memset(&req, 0, sizeof(req));
   memset(&rep, 0, sizeof(rep));
   req.tag = FS_OP_UNMOUNT;
-  ipc_call(cap, &req, &rep);
+  int rc = ipc_call(cap, &req, &rep);
+  if(rc == EIPC_DEAD)
+    return 0;
+  if(rc != EIPC_OK)
+    return -1;
+  return (rep.status == 0 || rep.status == FS_ERR_UNMOUNTED) ? 0 : -1;
 }
 
 // ---- Process / FD / Pipe / Waiter management ----
@@ -1196,6 +1209,125 @@ vfs_has_child_mount(struct mount *mnt)
 }
 
 static int
+subpath_apply(char *subpath, const char *name)
+{
+  if(name[0] == '.' && name[1] == '\0')
+    return 0;
+  if(name[0] == '.' && name[1] == '.' && name[2] == '\0'){
+    if(subpath[0] == '\0')
+      return -1;
+    int last_slash = -1;
+    for(int i = 0; subpath[i] != '\0'; i++){
+      if(subpath[i] == '/')
+        last_slash = i;
+    }
+    if(last_slash < 0)
+      subpath[0] = '\0';
+    else
+      subpath[last_slash] = '\0';
+    return 0;
+  }
+
+  int slen = 0;
+  while(subpath[slen] != '\0')
+    slen++;
+  int nlen = 0;
+  while(nlen < DIRSIZ && name[nlen] != '\0')
+    nlen++;
+  if(nlen == 0 || slen + (slen > 0 ? 1 : 0) + nlen + 1 > MAXPATH)
+    return -1;
+  if(slen > 0)
+    subpath[slen++] = '/';
+  memmove(subpath + slen, name, (uint)nlen);
+  subpath[slen + nlen] = '\0';
+  return 0;
+}
+
+// Compute the mount-relative subpath (e.g. "sub" or "a/sub") inside the
+// enclosing mount where `path` terminates. When `allow_dead_tail` is set and
+// lookup fails inside a non-root mount (e.g. because that parent FS daemon
+// crashed/restarted), normalizes the remaining components so vfs_do_umount()
+// can still locate a nested child mount beneath the dead parent FS.
+static int
+vfs_resolve_subpath(int pid, char *path, int allow_dead_tail,
+                    struct mount **mnt_out, char *subpath_out)
+{
+  *mnt_out = 0;
+  subpath_out[0] = '\0';
+
+  struct vnode *vp;
+  if(*path == '/'){
+    vp = vfs_root();
+  } else {
+    struct vfs_proc *pr = find_or_alloc_proc(pid);
+    vp = (pr != 0 && pr->cwd != 0) ? vdup(pr->cwd) : vfs_root();
+  }
+  if(vp == 0)
+    return -1;
+
+  int valid = (vp->mnt != 0 && vp == vp->mnt->root);
+  struct mount *base_mnt = valid ? vp->mnt : 0;
+  char elem[DIRSIZ];
+
+  while((path = skipelem(path, elem)) != 0){
+    if(vp->type != T_DIR){
+      vput(vp);
+      return -1;
+    }
+    struct vnode *next = vfs_lookup(vp, elem);
+    if(next == 0){
+      if(!allow_dead_tail || !valid || base_mnt == 0 || base_mnt == &mtable[0]){
+        vput(vp);
+        return -1;
+      }
+      if(subpath_apply(subpath_out, elem) < 0){
+        vput(vp);
+        return -1;
+      }
+      while((path = skipelem(path, elem)) != 0){
+        if(subpath_apply(subpath_out, elem) < 0){
+          vput(vp);
+          return -1;
+        }
+      }
+      vput(vp);
+      if(subpath_out[0] == '\0')
+        return -1;
+      *mnt_out = base_mnt;
+      return 0;
+    }
+
+    if(namecmp(elem, "..") == 0 && vp->mnt != 0 && vp == vp->mnt->root){
+      valid = (next->mnt != 0 && next == next->mnt->root);
+      base_mnt = valid ? next->mnt : 0;
+      subpath_out[0] = '\0';
+    } else if(valid){
+      if(subpath_apply(subpath_out, elem) < 0)
+        valid = 0;
+    }
+
+    vput(vp);
+    if(*path != '\0'){
+      struct vnode *mroot = vfs_mounted_root(next);
+      if(mroot != 0){
+        vput(next);
+        next = mroot;
+        valid = 1;
+        base_mnt = next->mnt;
+        subpath_out[0] = '\0';
+      }
+    }
+    vp = next;
+  }
+
+  vput(vp);
+  if(!valid || base_mnt == 0 || subpath_out[0] == '\0')
+    return -1;
+  *mnt_out = base_mnt;
+  return 0;
+}
+
+static int
 vfs_do_mount(int pid, char *fstype_str, char *path, int dev)
 {
   if(fstype_str == 0 || path == 0 || !vfs_valid_mount_dev(dev))
@@ -1266,6 +1398,14 @@ vfs_do_mount(int pid, char *fstype_str, char *path, int dev)
   mnt->gen = ++mount_gen_seq;
   mnt->mountpoint = mp;
   mnt->parent = parent;
+  memmove(mnt->mp_name, name, DIRSIZ);
+  {
+    struct mount *sub_mnt = 0;
+    char subpath[MAXPATH];
+    if(vfs_resolve_subpath(pid, path, 0, &sub_mnt, subpath) == 0 &&
+       sub_mnt == parent->mnt)
+      memmove(mnt->mp_subpath, subpath, MAXPATH);
+  }
   mnt->state = MOUNTING;
 
   if(fs_mount_volume(mnt) < 0 || mnt->root == 0){
@@ -1287,33 +1427,58 @@ vfs_do_umount(int pid, char *path)
 
   char name[DIRSIZ];
   struct vnode *parent = vfs_nameiparent(pid, path, name);
-  if(parent == 0)
-    return -1;
-  if(namecmp(name, ".") == 0 || namecmp(name, "..") == 0){
-    vput(parent);
-    return -1;
-  }
-
-  struct vnode *mp = vfs_lookup(parent, name);
-  if(mp == 0){
-    vput(parent);
-    return -1;
-  }
-
+  struct vnode *mp = 0;
   struct mount *mnt = 0;
-  for(int i = 1; i < NMOUNT; i++){
-    if(mtable[i].state == MOUNTED &&
-       mtable[i].mountpoint != 0 &&
-       mtable[i].mountpoint->dev == mp->dev &&
-       mtable[i].mountpoint->inum == mp->inum){
-      mnt = &mtable[i];
-      break;
+
+  if(parent != 0){
+    if(namecmp(name, ".") == 0 || namecmp(name, "..") == 0){
+      vput(parent);
+      return -1;
+    }
+
+    mp = vfs_lookup(parent, name);
+    if(mp != 0){
+      for(int i = 1; i < NMOUNT; i++){
+        if(mtable[i].state == MOUNTED &&
+           mtable[i].mountpoint != 0 &&
+           mtable[i].mountpoint->dev == mp->dev &&
+           mtable[i].mountpoint->inum == mp->inum){
+          mnt = &mtable[i];
+          break;
+        }
+      }
+    } else {
+      for(int i = 1; i < NMOUNT; i++){
+        if(mtable[i].state == MOUNTED &&
+           mtable[i].parent == parent &&
+           namecmp(mtable[i].mp_name, name) == 0){
+          mnt = &mtable[i];
+          break;
+        }
+      }
+    }
+  } else {
+    struct mount *dead_mnt = 0;
+    char subpath[MAXPATH];
+    if(vfs_resolve_subpath(pid, path, 1, &dead_mnt, subpath) == 0){
+      for(int i = 1; i < NMOUNT; i++){
+        if(mtable[i].state == MOUNTED &&
+           mtable[i].parent != 0 &&
+           mtable[i].parent->mnt == dead_mnt &&
+           mtable[i].mp_subpath[0] != '\0' &&
+           vfs_strncmp(mtable[i].mp_subpath, subpath, MAXPATH) == 0){
+          mnt = &mtable[i];
+          break;
+        }
+      }
     }
   }
 
   if(mnt == 0 || mnt->root == 0 || vfs_has_child_mount(mnt)){
-    vput(mp);
-    vput(parent);
+    if(mp != 0)
+      vput(mp);
+    if(parent != 0)
+      vput(parent);
     return -1;
   }
 
@@ -1327,8 +1492,10 @@ vfs_do_umount(int pid, char *path)
       mnt->last_drain_gen = mnt->close_gen;
       mnt->drain_armed = 1;
     }
-    vput(mp);
-    vput(parent);
+    if(mp != 0)
+      vput(mp);
+    if(parent != 0)
+      vput(parent);
     return -1;
   }
 
@@ -1339,14 +1506,16 @@ vfs_do_umount(int pid, char *path)
   mnt->parent = 0;
 
   vput(root);
-  fs_unmount_volume(mnt);
+  int um_rc = fs_unmount_volume(mnt);
   memset(mnt, 0, sizeof(*mnt));
 
-  vput(mp);
+  if(mp != 0)
+    vput(mp);
   vput(mountpoint);
-  vput(parent);
+  if(parent != 0)
+    vput(parent);
   vput(mntparent);
-  return 0;
+  return (um_rc == 0) ? 0 : -1;
 }
 
 // ---- Pipe & Console non-blocking pumps ----
@@ -1489,6 +1658,15 @@ console_step_read(uint64 rcvid, uint32 len)
     return 1;
   }
 
+  // Probe caller liveness before polling consoled so a killed waiter never drops input.
+  int probe = ipc_grant_write(rcvid, 0, 0, fs_stage, 0);
+  if(probe == EIPC_DEAD)
+    return 1;
+  if(probe != EIPC_OK){
+    reply_status(rcvid, -1, 0);
+    return 1;
+  }
+
   uint32 ask = len < STAGE_SZ ? len : STAGE_SZ;
   struct ipc_request_msg creq;
   struct ipc_reply_msg cresp;
@@ -1497,6 +1675,7 @@ console_step_read(uint64 rcvid, uint32 len)
   memset(&creq, 0, sizeof(creq));
   memset(&cresp, 0, sizeof(cresp));
   creq.tag = CONSOLE_OP_READ_POLL;
+  creq.data[0] = 1; // peek first; consume only after caller copy succeeds
   cgrant.va = (uint64)fs_stage;
   cgrant.len = ask;
   cgrant.flags = IPC_GRANT_W;
@@ -1511,19 +1690,29 @@ console_step_read(uint64 rcvid, uint32 len)
     reply_status(rcvid, -1, 0);
     return 1;
   }
-  if(cresp.status == 0){
-    reply_status(rcvid, 0, 0);
-    return 1;
-  }
 
   uint32 got = (uint32)cresp.status;
-  int rc = ipc_grant_write(rcvid, 0, 0, fs_stage, got);
-  if(rc == EIPC_DEAD)
-    return 1;
-  if(rc != EIPC_OK){
-    reply_status(rcvid, -1, 0);
-    return 1;
+  uint64 raw_consumed = cresp.data[0];
+  if(got > 0){
+    int rc = ipc_grant_write(rcvid, 0, 0, fs_stage, got);
+    if(rc == EIPC_DEAD)
+      return 1;
+    if(rc != EIPC_OK){
+      reply_status(rcvid, -1, 0);
+      return 1;
+    }
   }
+
+  if(raw_consumed > 0){
+    struct ipc_request_msg ack_req;
+    struct ipc_reply_msg ack_rep;
+    memset(&ack_req, 0, sizeof(ack_req));
+    memset(&ack_rep, 0, sizeof(ack_rep));
+    ack_req.tag = CONSOLE_OP_READ_CONSUME;
+    ack_req.data[0] = raw_consumed;
+    (void)ipc_call(console_cap, &ack_req, &ack_rep);
+  }
+
   reply_status(rcvid, (int)got, 0);
   return 1;
 }
@@ -2210,9 +2399,13 @@ handle_hook_exit(const struct ipc_request_msg *req)
 
   int pid = (int)req->data[0];
 
+  int had_console_waiter = 0;
   for(int i = 0; i < NPROC; i++){
-    if(waiters[i].kind != WAIT_NONE && waiters[i].pid == pid)
+    if(waiters[i].kind != WAIT_NONE && waiters[i].pid == pid){
+      if(waiters[i].kind == WAIT_CONSOLE_READ)
+        had_console_waiter = 1;
       memset(&waiters[i], 0, sizeof(waiters[i]));
+    }
   }
 
   struct vfs_proc *vp = find_proc(pid);
@@ -2231,6 +2424,9 @@ handle_hook_exit(const struct ipc_request_msg *req)
     vp->used = 0;
     vp->pid = 0;
   }
+
+  if(had_console_waiter)
+    pump_console_waiters();
 
   return 0;
 }

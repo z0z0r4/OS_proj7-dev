@@ -38,6 +38,7 @@ struct xv6_log {
   uint           fssize;
   int            active;
   int            err;
+  int            needs_recover;
   xv6_log_msg_fn msg_fn;
   struct xv6_logheader lh;
 };
@@ -46,6 +47,9 @@ struct xv6_log {
 // Returns 0 on success, -1 on corrupt on-disk header or I/O failure.
 int xv6_log_init(struct xv6_log *lg, struct bcache *bc,
                  const struct superblock *sb, xv6_log_msg_fn msg_fn);
+
+// Replay any committed on-disk WAL transaction deferred after an install I/O failure.
+int xv6_log_recover_pending(struct xv6_log *lg);
 
 // Begin a single-threaded WAL transaction.
 int xv6_log_begin(struct xv6_log *lg);

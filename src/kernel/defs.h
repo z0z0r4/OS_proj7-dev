@@ -62,6 +62,8 @@ int             cpuid(void);
 void            kexit(int);
 int             kfork(void);
 int             kfork_svc(void);
+int             kproc_set_tier(int, int);
+int             kproc_get_tier(void);
 int             proc_hook_register(int);
 int             proc_hook_unregister(void);
 int             growproc(int);
@@ -172,6 +174,7 @@ int             ipc_ep_attach_ksource(struct ipc_endpoint *, uint64);
 void            ipc_ep_detach_ksource(struct ipc_endpoint *, uint64);
 void            ipc_ep_notify(struct ipc_endpoint *, uint64);
 int             ipc_kcall(struct ipc_endpoint *, uint64, uint64, const struct ipc_request_msg *, struct ipc_reply_msg *);
+int             ipc_kcall_teardown(struct ipc_endpoint *, uint64, uint64, const struct ipc_request_msg *, struct ipc_reply_msg *);
 int             ipc_kcall_grant(struct ipc_endpoint *, uint64, uint64, const struct ipc_request_msg *, struct ipc_reply_msg *, void *, uint32, uint16);
 
 // irq.c

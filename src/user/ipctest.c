@@ -29,7 +29,8 @@ struct cap_grant_spec {
 // CAP_GRANT_* ever crosses fork()).
 // Returns child PID (> 0) in parent, 0 in child with installed slots in out_slots[].
 static int
-fork_with_caps(const struct cap_grant_spec *specs, int nspecs, int *out_slots)
+fork_with_caps_tiered(const struct cap_grant_spec *specs, int nspecs,
+                      int *out_slots, int tier)
 {
   ASSERT_EQ(nspecs >= 0 && nspecs <= 8, 1, "nspecs within packed bounds");
 
@@ -67,6 +68,8 @@ fork_with_caps(const struct cap_grant_spec *specs, int nspecs, int *out_slots)
   memset(&resp, 0, sizeof(resp));
   ASSERT_EQ(ipc_recv(boot_srv, &req), EIPC_OK, "parent boot recv");
   ASSERT_EQ(req.sender_pid, pid, "boot handshake sender_pid");
+  if(tier > PROC_TIER_FREE)
+    ASSERT_EQ(proc_set_tier(pid, tier), 0, "parent bootstrap proc_set_tier");
 
   uint64 packed = 0;
   for(int i = 0; i < nspecs; i++){
@@ -82,11 +85,17 @@ fork_with_caps(const struct cap_grant_spec *specs, int nspecs, int *out_slots)
   return pid;
 }
 
+static int
+fork_with_caps(const struct cap_grant_spec *specs, int nspecs, int *out_slots)
+{
+  return fork_with_caps_tiered(specs, nspecs, out_slots, PROC_TIER_FREE);
+}
+
 // 1. Test factory ep_create, single-CAP_R uniqueness, badge monotonicity & fork CLOFORK
 static void
 test_cap_permissions_and_badge(void)
 {
-  printf("[1/13] testing single-CAP_R, badge monotonicity & fork CLOFORK... ");
+  printf("[1/14] testing single-CAP_R, badge monotonicity & fork CLOFORK... ");
 
   // ipc_ep_create() returns pure control-plane CAP_GRANT_R | CAP_GRANT_W.
   int master = ipc_ep_create();
@@ -169,7 +178,7 @@ test_cap_permissions_and_badge(void)
 static void
 test_sync_send_recv_eof(void)
 {
-  printf("[2/13] testing sync send/recv & no-sender EOF... ");
+  printf("[2/14] testing sync send/recv & no-sender EOF... ");
 
   int master = ipc_ep_create();
   int recv_only = ipc_cap_mint(master, CAP_R, 0);
@@ -220,7 +229,7 @@ test_sync_send_recv_eof(void)
 static void
 test_concurrent_rpc(void)
 {
-  printf("[3/13] testing 4-client concurrent RPC (ipc_call + ipc_reply_recv)... ");
+  printf("[3/14] testing 4-client concurrent RPC (ipc_call + ipc_reply_recv)... ");
 
   const int NCLIENTS = 4;
   const int NITER = 150;
@@ -307,7 +316,7 @@ test_concurrent_rpc(void)
 static void
 test_chained_three_tier_rpc(void)
 {
-  printf("[4/13] testing 3-tier chained RPC (App -> FS -> Disk)... ");
+  printf("[4/14] testing 3-tier chained RPC (App -> FS -> Disk)... ");
 
   int fs_ep = ipc_ep_create();
   int disk_ep = ipc_ep_create();
@@ -389,7 +398,7 @@ test_chained_three_tier_rpc(void)
 static void
 test_kill_and_crash_recovery(void)
 {
-  printf("[5/13] testing kill() queue unlink & server crash recovery... ");
+  printf("[5/14] testing kill() queue unlink & server crash recovery... ");
 
   int ep = ipc_ep_create();
   int rcap = ipc_cap_mint(ep, CAP_R, 0);
@@ -454,7 +463,7 @@ test_kill_and_crash_recovery(void)
 static void
 test_async_notifications(void)
 {
-  printf("[6/13] testing async notifications (coalescing & wakeup)... ");
+  printf("[6/14] testing async notifications (coalescing & wakeup)... ");
 
   int ep = ipc_ep_create();
   int rcap = ipc_cap_mint(ep, CAP_R, 0);
@@ -508,7 +517,7 @@ test_async_notifications(void)
 static void
 test_deferred_multi_reply_and_aba(void)
 {
-  printf("[7/13] testing multi-caller rcvid (out-of-order, ABA & 18-caller fan-in)... ");
+  printf("[7/14] testing multi-caller rcvid (out-of-order, ABA & 18-caller fan-in)... ");
 
   int ep = ipc_ep_create();
   int rcap = ipc_cap_mint(ep, CAP_R, 0);
@@ -677,7 +686,7 @@ test_deferred_multi_reply_and_aba(void)
 static void
 test_irq_routing_and_bench(void)
 {
-  printf("[8/13] testing IRQ bind/enable/ack/disable/unbind & RPC benchmark... ");
+  printf("[8/14] testing IRQ bind/enable/ack/disable/unbind & RPC benchmark... ");
 
   int ep_raw = ipc_ep_create();
   int ep = ipc_cap_mint(ep_raw, CAP_R, 0);
@@ -836,7 +845,7 @@ test_irq_routing_and_bench(void)
 static void
 test_call_grant_multi_slot_and_fs_pipeline(void)
 {
-  printf("[9/13] testing ipc_call_grant multi-slot grants & nested FS read pipeline... ");
+  printf("[9/14] testing ipc_call_grant multi-slot grants & nested FS read pipeline... ");
 
   const uint LEN = 8192 + 373;
   int ep = ipc_ep_create();
@@ -1040,7 +1049,7 @@ static char cow_shared_page[4096] __attribute__((aligned(4096)));
 static void
 test_ipc_grant_safety_cow_lazy_and_kill(void)
 {
-  printf("[10/13] testing ipc_grant guards, lazy sbrk, COW split & kill race... ");
+  printf("[10/14] testing ipc_grant guards, lazy sbrk, COW split & kill race... ");
 
   int ep = ipc_ep_create();
   int cli_cap = ipc_cap_mint(ep, CAP_W, 1);
@@ -1192,7 +1201,7 @@ test_ipc_grant_safety_cow_lazy_and_kill(void)
 static void
 test_cap_grant_rw_supervisor_isolation(void)
 {
-  printf("[11/13] testing CAP_GRANT_R/W zero-R/W refs, early crash EIPC_DEAD & notify reset... ");
+  printf("[11/14] testing CAP_GRANT_R/W zero-R/W refs, early crash EIPC_DEAD & notify reset... ");
 
   int factory = ipc_ep_create();
   ASSERT_EQ(factory >= 0, 1, "create factory");
@@ -1323,7 +1332,7 @@ test_cap_grant_rw_supervisor_isolation(void)
 static void
 test_ipc_grant_cap_zero_temp_cap_r(void)
 {
-  printf("[12/13] testing ipc_grant_cap opt-in, unique CAP_R & badge monotonicity... ");
+  printf("[12/14] testing ipc_grant_cap opt-in, unique CAP_R & badge monotonicity... ");
 
   int raw = ipc_ep_create();
   int sup = ipc_cap_mint(raw, CAP_W | CAP_GRANT_R | CAP_GRANT_W, 0);
@@ -1459,7 +1468,7 @@ test_ipc_grant_cap_zero_temp_cap_r(void)
 static void
 test_aud02_restart_epoch_aba(void)
 {
-  printf("[13/13] testing AUD-02 restart receiver_epoch ABA & kexec teardown... ");
+  printf("[13/14] testing AUD-02 restart receiver_epoch ABA & kexec teardown... ");
 
   // Part A: Tight SMP race between worker closing sole CAP_R (-> irq_unbind_ep)
   // and supervisor minting successor CAP_R + re-binding IRQ_TIMER on the SAME ep.
@@ -1584,6 +1593,296 @@ test_aud02_restart_epoch_aba(void)
   printf("OK\n");
 }
 
+#define TOPO_CHECK(cond, code) do { if(!(cond)) exit(code); } while(0)
+
+// 14. Test process-bound dependency topology tiers (proc_set_tier/proc_get_tier
+//     monotonicity & parent bootstrap gate, EIPC_TOPO truncation on self/lateral/
+//     upward/user-callback calls, CAP_N upward notification freedom, live vfsd
+//     tier=10 boundary, and kernel ipc_kcall / wait() enforcement)
+static void
+test_ipc_topology_tier_truncation(void)
+{
+  printf("[14/14] testing IPC dependency topology tier truncation... ");
+
+  // Ordinary user processes start untiered (PROC_TIER_FREE == 0) and are
+  // restricted to write-once assignment within [1, PROC_TIER_USER_MAX] (1..99).
+  ASSERT_EQ(proc_get_tier(), PROC_TIER_FREE, "user process default tier == 0");
+  ASSERT_EQ(proc_set_tier(0, PROC_TIER_FREE), -1, "tier == 0 rejected");
+  ASSERT_EQ(proc_set_tier(0, -1), -1, "negative proc tier rejected");
+  ASSERT_EQ(proc_set_tier(0, PROC_TIER_MAX + 1), -1, "overflow proc tier rejected");
+  ASSERT_EQ(proc_set_tier(0, PROC_TIER_SVC_MIN), -1, "user setting service tier 100 rejected");
+  ASSERT_EQ(proc_set_tier(0, 110), -1, "user setting vfsd tier 110 rejected");
+  ASSERT_EQ(proc_set_tier(0, PROC_TIER_MAX), -1, "user setting max service tier rejected");
+  ASSERT_EQ(proc_set_tier(-5, 10), -1, "negative pid rejected");
+  ASSERT_EQ(proc_set_tier(1, 10), -1, "setting init (non-child) tier rejected");
+
+  // Remote proc_set_tier(child_pid, tier) must ONLY succeed while child is frozen
+  // in BLOCKED_REPLY on parent (rejected when child is running/sleeping elsewhere).
+  int free_child = fork();
+  ASSERT_EQ(free_child >= 0, 1, "fork free_child");
+  if(free_child == 0){
+    pause(3);
+    exit(0);
+  }
+  pause(1);
+  ASSERT_EQ(proc_set_tier(free_child, 15), -1, "remote set_tier on non-BLOCKED_REPLY child rejected");
+  int st = 0;
+  wait(&st);
+  ASSERT_EQ(st, 0, "free_child clean exit");
+
+  // Build 3-layer process DAG:
+  //   Untiered Client (parent, tier 0) -> Mid (tier 15) -> Leaf (tier 25),
+  //   plus Sibling (tier 15) and Dead endpoint (no receiver).
+  int mid_ep = ipc_ep_create();
+  int sib_ep = ipc_ep_create();
+  int leaf_ep = ipc_ep_create();
+  int dead_ep = ipc_ep_create();
+  int up_ep = ipc_ep_create();
+
+  int up_recv = ipc_cap_mint(up_ep, CAP_R, 0);
+  ASSERT_EQ(up_recv >= 0, 1, "parent mint untiered up_recv");
+  int mid_cli = ipc_cap_mint(mid_ep, CAP_W, 0x15);
+  int sib_pin = ipc_cap_mint(sib_ep, CAP_W, 0);
+  int leaf_pin = ipc_cap_mint(leaf_ep, CAP_W, 0);
+
+  // Spawn Sibling process at tier 15 (stays alive until sib_pin closes -> EIPC_DEAD).
+  struct cap_grant_spec sib_spec = { sib_ep, CAP_R, 0 };
+  int sib_r = -1;
+  if(fork_with_caps_tiered(&sib_spec, 1, &sib_r, 15) == 0){
+    TOPO_CHECK(proc_get_tier() == 15, 10);
+    // Write-once: neither same-tier, raising, nor lowering is allowed once set!
+    TOPO_CHECK(proc_set_tier(0, 15) == -1, 11);
+    TOPO_CHECK(proc_set_tier(0, 20) == -1, 12);
+    TOPO_CHECK(proc_set_tier(0, 14) == -1, 13);
+    struct ipc_request_msg sreq;
+    int rc = ipc_recv(sib_r, &sreq);
+    TOPO_CHECK(rc == EIPC_DEAD, 14);
+    ipc_close(sib_r);
+    exit(0);
+  }
+
+  // Spawn Leaf process at tier 25: tests upward truncation (25->15, 25->untiered(0)),
+  // EIPC_DEAD precedence on dead_ep, and legal upward CAP_N notification.
+  struct cap_grant_spec leaf_specs[5] = {
+    { leaf_ep, CAP_R, 0 },
+    { mid_ep,  CAP_W, 0x2515 },
+    { up_ep,   CAP_W, 0x2500 },
+    { up_ep,   CAP_N, 0 },
+    { dead_ep, CAP_W, 0 },
+  };
+  int leaf_slots[5];
+  if(fork_with_caps_tiered(leaf_specs, 5, leaf_slots, 25) == 0){
+    TOPO_CHECK(proc_get_tier() == 25, 20);
+    TOPO_CHECK(proc_set_tier(0, 25) == -1, 21);
+    TOPO_CHECK(proc_set_tier(0, 30) == -1, 22);
+    TOPO_CHECK(proc_set_tier(0, 15) == -1, 23);
+
+    struct ipc_request_msg lreq, bad_req;
+    struct ipc_reply_msg bad_rep, lrep;
+    TOPO_CHECK(ipc_recv(leaf_slots[0], &lreq) == EIPC_OK, 24);
+    TOPO_CHECK(lreq.tag == 0x1525, 25);
+
+    memset(&bad_req, 0, sizeof(bad_req));
+    memset(&bad_rep, 0, sizeof(bad_rep));
+    bad_req.tag = 0xBAD1;
+    // Upward blocking calls/sends from tier 25 -> tier 15 must truncate with EIPC_TOPO.
+    TOPO_CHECK(ipc_call(leaf_slots[1], &bad_req, &bad_rep) == EIPC_TOPO, 26);
+    TOPO_CHECK(ipc_send(leaf_slots[1], &bad_req) == EIPC_TOPO, 27);
+    // Upward blocking call/send to untiered parent process (tier 0) must also truncate!
+    TOPO_CHECK(ipc_call(leaf_slots[2], &bad_req, &bad_rep) == EIPC_TOPO, 28);
+    TOPO_CHECK(ipc_send(leaf_slots[2], &bad_req) == EIPC_TOPO, 29);
+    // Endpoint with no CAP_R receiver must still return EIPC_DEAD before EIPC_TOPO.
+    TOPO_CHECK(ipc_call(leaf_slots[4], &bad_req, &bad_rep) == EIPC_DEAD, 30);
+    // Upward non-blocking ipc_notify (CAP_N) must succeed!
+    TOPO_CHECK(ipc_notify(leaf_slots[3], 0xA5ULL) == EIPC_OK, 31);
+
+    memset(&lrep, 0, sizeof(lrep));
+    lrep.status = 0;
+    lrep.data[0] = lreq.data[0] + 0x2500;
+    TOPO_CHECK(ipc_reply(lreq.rcvid, &lrep) == EIPC_OK, 32);
+
+    for(int i = 0; i < 5; i++)
+      ipc_close(leaf_slots[i]);
+    exit(0);
+  }
+
+  // Spawn Mid process at tier 15: tests self-call (15->15), lateral sibling call
+  // (15->15) across ipc_call/ipc_call_grant/ipc_call_caps/ipc_send, upward call
+  // to untiered parent (15->0), and valid downward call (15->25).
+  struct cap_grant_spec mid_specs[5] = {
+    { mid_ep,  CAP_R, 0 },
+    { mid_ep,  CAP_W, 0 },
+    { sib_ep,  CAP_W, 0 },
+    { up_ep,   CAP_W, 0 },
+    { leaf_ep, CAP_W, 0x1525 },
+  };
+  int mid_slots[5];
+  if(fork_with_caps_tiered(mid_specs, 5, mid_slots, 15) == 0){
+    TOPO_CHECK(proc_get_tier() == 15, 40);
+
+    struct ipc_request_msg mreq, dreq;
+    struct ipc_reply_msg drep, mrep;
+    TOPO_CHECK(ipc_recv(mid_slots[0], &mreq) == EIPC_OK, 42);
+
+    memset(&dreq, 0, sizeof(dreq));
+    memset(&drep, 0, sizeof(drep));
+    dreq.tag = 0xBAD2;
+    uint64 dummy_word = 0x1234;
+    struct ipc_grant g = { (uint64)&dummy_word, sizeof(dummy_word), IPC_GRANT_R };
+
+    // Self-call (15 -> 15) truncated.
+    TOPO_CHECK(ipc_call(mid_slots[1], &dreq, &drep) == EIPC_TOPO, 43);
+    TOPO_CHECK(ipc_send(mid_slots[1], &dreq) == EIPC_TOPO, 44);
+    // Lateral sibling call (15 -> 15) truncated across all blocking send variants.
+    TOPO_CHECK(ipc_call(mid_slots[2], &dreq, &drep) == EIPC_TOPO, 45);
+    TOPO_CHECK(ipc_call_grant(mid_slots[2], &dreq, &drep, &g, 1) == EIPC_TOPO, 46);
+    TOPO_CHECK(ipc_call_caps(mid_slots[2], &dreq, &drep, 1) == EIPC_TOPO, 47);
+    TOPO_CHECK(ipc_send(mid_slots[2], &dreq) == EIPC_TOPO, 48);
+    // Upward call to untiered parent process (15 -> 0) truncated.
+    TOPO_CHECK(ipc_call(mid_slots[3], &dreq, &drep) == EIPC_TOPO, 49);
+    TOPO_CHECK(ipc_send(mid_slots[3], &dreq) == EIPC_TOPO, 50);
+
+    // Valid downward call (15 -> 25) succeeds.
+    dreq.tag = 0x1525;
+    dreq.data[0] = mreq.data[0] + 0x150;
+    TOPO_CHECK(ipc_call(mid_slots[4], &dreq, &drep) == EIPC_OK, 52);
+    TOPO_CHECK(drep.status == 0, 53);
+
+    memset(&mrep, 0, sizeof(mrep));
+    mrep.status = 0;
+    mrep.data[0] = drep.data[0] + 1;
+    TOPO_CHECK(ipc_reply(mreq.rcvid, &mrep) == EIPC_OK, 54);
+
+    for(int i = 0; i < 5; i++)
+      ipc_close(mid_slots[i]);
+    exit(0);
+  }
+
+  ipc_close(mid_ep);
+  ipc_close(sib_ep);
+  ipc_close(leaf_ep);
+  ipc_close(dead_ep);
+  ipc_close(up_ep);
+  ipc_close(leaf_pin);
+
+  struct ipc_request_msg creq, nmsg;
+  struct ipc_reply_msg cresp;
+  memset(&creq, 0, sizeof(creq));
+  memset(&cresp, 0, sizeof(cresp));
+  creq.tag = 0x0115;
+  creq.data[0] = 7;
+  ASSERT_EQ(ipc_call(mid_cli, &creq, &cresp), EIPC_OK, "client (0) -> mid (15) -> leaf (25)");
+  ASSERT_EQ(cresp.status, 0, "3-layer DAG status");
+  ASSERT_EQ(cresp.data[0], 7 + 0x150 + 0x2500 + 1, "3-layer DAG payload");
+
+  memset(&nmsg, 0, sizeof(nmsg));
+  ASSERT_EQ(ipc_recv(up_recv, &nmsg), EIPC_OK, "parent recv upward CAP_N notify from leaf");
+  ASSERT_EQ(nmsg.tag, IPC_TAG_NOTIFY, "upward notify tag");
+  ASSERT_EQ(nmsg.notify, 0xA5ULL, "upward notify bitmask");
+
+  ipc_close(mid_cli);
+  ipc_close(sib_pin);
+  ipc_close(up_recv);
+
+  for(int i = 0; i < 3; i++){
+    wait(&st);
+    ASSERT_EQ(st, 0, "DAG child clean exit");
+  }
+
+  // Verify write-once immutability across fork(), user domain ceiling (99 < vfsd 110),
+  // parent remote bootstrap domain gate (< 100), and upward wait() rejection.
+  int boot_gate_raw = ipc_ep_create();
+  int boot_gate_srv = ipc_cap_mint(boot_gate_raw, CAP_R, 0);
+  int boot_gate_cli = ipc_cap_mint(boot_gate_raw, CAP_W, 0);
+  ipc_close(boot_gate_raw);
+  int bg_pid = fork();
+  ASSERT_EQ(bg_pid >= 0, 1, "fork boot_gate child");
+  if(bg_pid == 0){
+    ipc_close(boot_gate_srv);
+    struct ipc_request_msg hreq;
+    struct ipc_reply_msg hrep;
+    memset(&hreq, 0, sizeof(hreq));
+    memset(&hrep, 0, sizeof(hrep));
+    hreq.tag = 1;
+    TOPO_CHECK(ipc_call(boot_gate_cli, &hreq, &hrep) == EIPC_OK, 58);
+    ipc_close(boot_gate_cli);
+    TOPO_CHECK(proc_get_tier() == PROC_TIER_USER_MAX, 59);
+    TOPO_CHECK(proc_set_tier(0, PROC_TIER_USER_MAX) == -1, 60);
+    exit(0);
+  }
+  ipc_close(boot_gate_cli);
+  struct ipc_request_msg bg_req;
+  struct ipc_reply_msg bg_rep;
+  memset(&bg_req, 0, sizeof(bg_req));
+  memset(&bg_rep, 0, sizeof(bg_rep));
+  ASSERT_EQ(ipc_recv(boot_gate_srv, &bg_req), EIPC_OK, "recv boot_gate handshake");
+  // Non-init parent cannot assign service tier >= 100 even to BLOCKED_REPLY child!
+  ASSERT_EQ(proc_set_tier(bg_pid, PROC_TIER_SVC_MIN), -1, "remote service tier 100 rejected");
+  ASSERT_EQ(proc_set_tier(bg_pid, PROC_TIER_USER_MAX), 0, "remote user max tier 99 allowed once");
+  ASSERT_EQ(proc_set_tier(bg_pid, PROC_TIER_USER_MAX), -1, "second remote set_tier rejected (write-once)");
+  ASSERT_EQ(ipc_reply(bg_req.rcvid, &bg_rep), EIPC_OK, "reply boot_gate handshake");
+  ipc_close(boot_gate_srv);
+  wait(&st);
+  ASSERT_EQ(st, 0, "boot_gate child clean exit");
+
+  int p1 = fork();
+  ASSERT_EQ(p1 >= 0, 1, "fork user ceiling & upward-wait probe");
+  if(p1 == 0){
+    TOPO_CHECK(proc_get_tier() == PROC_TIER_FREE, 61);
+    // Fork an untiered live child (tier 0) BEFORE locking p1 itself to tier 99!
+    int p_up = fork();
+    TOPO_CHECK(p_up >= 0, 62);
+    if(p_up == 0){
+      pause(3);
+      exit(0);
+    }
+
+    TOPO_CHECK(proc_set_tier(0, PROC_TIER_USER_MAX) == 0, 63);
+    TOPO_CHECK(proc_get_tier() == PROC_TIER_USER_MAX, 64);
+    // Write-once: cannot re-set or alter after locking!
+    TOPO_CHECK(proc_set_tier(0, PROC_TIER_USER_MAX) == -1, 65);
+    TOPO_CHECK(proc_set_tier(0, 50) == -1, 66);
+    // Upward wait() on live tier-0 child while p1 is tier 99 must fail (-1)!
+    int gst = 0;
+    TOPO_CHECK(wait(&gst) == -1, 67);
+
+    // At max user tier 99 (< vfsd 110), VFS IPC, fork(), and disk exec() still work,
+    // and forked grandchild inherits locked tier 99!
+    struct ipc_request_msg vreq;
+    struct ipc_reply_msg vrep;
+    memset(&vreq, 0, sizeof(vreq));
+    memset(&vrep, 0, sizeof(vrep));
+    vreq.tag = VFS_OP_PING;
+    TOPO_CHECK(ipc_call(CAP_VFSD, &vreq, &vrep) == EIPC_OK && vrep.status == 0, 68);
+
+    int p2 = fork();
+    TOPO_CHECK(p2 >= 0, 69);
+    if(p2 == 0){
+      TOPO_CHECK(proc_get_tier() == PROC_TIER_USER_MAX, 70);
+      TOPO_CHECK(proc_set_tier(0, PROC_TIER_USER_MAX) == -1, 71);
+      TOPO_CHECK(proc_set_tier(0, 10) == -1, 72);
+      close(1);
+      char *eargv[] = { "echo", 0 };
+      exec("echo", eargv);
+      exit(73);
+    }
+    // Wait until p_up (tier 0) has also exited to ZOMBIE so non-blocking reaping succeeds.
+    pause(4);
+    int reaped = 0;
+    for(int i = 0; i < 2; i++){
+      int w = wait(&gst);
+      TOPO_CHECK(w > 0 && gst == 0, 74);
+      reaped++;
+    }
+    TOPO_CHECK(reaped == 2, 75);
+    exit(0);
+  }
+  wait(&st);
+  ASSERT_EQ(st, 0, "write-once user ceiling & service domain isolation");
+
+  printf("OK\n");
+}
+
 int
 main(void)
 {
@@ -1601,6 +1900,7 @@ main(void)
   test_cap_grant_rw_supervisor_isolation();
   test_ipc_grant_cap_zero_temp_cap_r();
   test_aud02_restart_epoch_aba();
+  test_ipc_topology_tier_truncation();
   printf("=== ALL IPC TESTS PASSED! ===\n");
   exit(0);
 }

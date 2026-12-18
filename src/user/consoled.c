@@ -26,11 +26,11 @@ static uint console_r;
 static uint console_w;
 static uint console_e;
 
-static void
+static int
 uart_send_bytes(const char *buf, int n)
 {
   if(n <= 0)
-    return;
+    return 0;
   struct ipc_request_msg req;
   struct ipc_reply_msg resp;
   struct ipc_grant grant;
@@ -42,19 +42,22 @@ uart_send_bytes(const char *buf, int n)
   grant.len = (uint32)n;
   grant.flags = IPC_GRANT_R;
 
-  ipc_call_grant(uart_cap, &req, &resp, &grant, 1);
+  if(ipc_call_grant(uart_cap, &req, &resp, &grant, 1) != EIPC_OK ||
+     resp.status < 0)
+    return -1;
+  return resp.status;
 }
 
 static void
 echo_backspace(void)
 {
-  uart_send_bytes("\b \b", 3);
+  (void)uart_send_bytes("\b \b", 3);
 }
 
 static void
 echo_char(char c)
 {
-  uart_send_bytes(&c, 1);
+  (void)uart_send_bytes(&c, 1);
 }
 
 static int
@@ -97,11 +100,13 @@ process_rx_char(uchar raw)
   return committed;
 }
 
-static void
+static int
 pull_uart_rx(void)
 {
   uchar raw[128];
   int notify_vfs = 0;
+  int pulled_any = 0;
+  int err = 0;
 
   for(;;){
     struct ipc_request_msg req;
@@ -115,9 +120,17 @@ pull_uart_rx(void)
     grant.len = sizeof(raw);
     grant.flags = IPC_GRANT_W;
 
-    if(ipc_call_grant(uart_cap, &req, &resp, &grant, 1) != EIPC_OK || resp.status <= 0)
+    int rc = ipc_call_grant(uart_cap, &req, &resp, &grant, 1);
+    if(rc != EIPC_OK || resp.status < 0){
+      err = -1;
+      if(rc == EIPC_DEAD)
+        notify_vfs = 1;
+      break;
+    }
+    if(resp.status == 0)
       break;
 
+    pulled_any = 1;
     int got = resp.status;
     for(int i = 0; i < got; i++){
       if(process_rx_char(raw[i]))
@@ -129,6 +142,7 @@ pull_uart_rx(void)
 
   if(notify_vfs && vfs_notify_cap >= 0)
     ipc_notify(vfs_notify_cap, VFS_NOTIFY_CONSOLE_RX);
+  return pulled_any ? 0 : err;
 }
 
 static struct ipc_loop srv_loop;
@@ -162,11 +176,18 @@ handle_write(const struct ipc_request_msg *req)
       ipc_loop_reply(&srv_loop, req->rcvid, &rep);
       return;
     }
-    uart_send_bytes(stage, (int)chunk);
-    off += chunk;
+    int sent = uart_send_bytes(stage, (int)chunk);
+    if(sent < 0){
+      rep.status = (off > 0) ? (int)off : -1;
+      ipc_loop_reply(&srv_loop, req->rcvid, &rep);
+      return;
+    }
+    off += (uint32)sent;
+    if((uint32)sent < chunk)
+      break;
   }
 
-  rep.status = (int)n;
+  rep.status = (int)off;
   ipc_loop_reply(&srv_loop, req->rcvid, &rep);
 }
 
@@ -176,8 +197,12 @@ handle_read_poll(const struct ipc_request_msg *req)
   struct ipc_reply_msg rep;
   memset(&rep, 0, sizeof(rep));
 
-  if(console_r == console_w)
-    pull_uart_rx();
+  int peek = (req->data[0] != 0);
+  int rx_err = 0;
+  if(console_r == console_w){
+    if(pull_uart_rx() < 0)
+      rx_err = 1;
+  }
 
   uint32 target = req->grant_len[0];
   if(target == 0){
@@ -191,23 +216,24 @@ handle_read_poll(const struct ipc_request_msg *req)
     return;
   }
   if(console_r == console_w){
-    rep.status = CONSOLE_AGAIN;
+    rep.status = rx_err ? -1 : CONSOLE_AGAIN;
     ipc_loop_reply(&srv_loop, req->rcvid, &rep);
     return;
   }
 
+  uint cur_r = console_r;
   uint32 copied = 0;
   char stage[128];
   uint32 slen = 0;
 
-  while(copied + slen < target && console_r != console_w){
-    uint rpos = console_r++;
+  while(copied + slen < target && cur_r != console_w){
+    uint rpos = cur_r++;
     char c = console_buf[rpos % INPUT_BUF_SIZE];
 
     if(c == C('D')){
       if(copied + slen > 0){
         // Leave Ctrl-D for the next read() so caller observes a 0-byte EOF next.
-        console_r--;
+        cur_r--;
       }
       break;
     }
@@ -215,8 +241,9 @@ handle_read_poll(const struct ipc_request_msg *req)
     stage[slen++] = c;
     if(slen == sizeof(stage) || c == '\n'){
       if(ipc_grant_write(req->rcvid, 0, copied, stage, slen) != EIPC_OK){
-        console_r = rpos + 1 - slen;
-        rep.status = (copied > 0) ? (int)copied : -1;
+        if(!peek)
+          console_r = rpos + 1 - slen;
+        rep.status = (!peek && copied > 0) ? (int)copied : -1;
         ipc_loop_reply(&srv_loop, req->rcvid, &rep);
         return;
       }
@@ -229,15 +256,35 @@ handle_read_poll(const struct ipc_request_msg *req)
 
   if(slen > 0){
     if(ipc_grant_write(req->rcvid, 0, copied, stage, slen) != EIPC_OK){
-      console_r -= slen;
-      rep.status = (copied > 0) ? (int)copied : -1;
+      if(!peek)
+        console_r = cur_r - slen;
+      rep.status = (!peek && copied > 0) ? (int)copied : -1;
       ipc_loop_reply(&srv_loop, req->rcvid, &rep);
       return;
     }
     copied += slen;
   }
 
+  uint32 raw_consumed = cur_r - console_r;
+  if(!peek)
+    console_r = cur_r;
   rep.status = (int)copied;
+  rep.data[0] = (uint64)raw_consumed;
+  ipc_loop_reply(&srv_loop, req->rcvid, &rep);
+}
+
+static void
+handle_read_consume(const struct ipc_request_msg *req)
+{
+  struct ipc_reply_msg rep;
+  memset(&rep, 0, sizeof(rep));
+
+  uint32 n = (uint32)req->data[0];
+  uint32 avail = console_w - console_r;
+  if(n > avail)
+    n = avail;
+  console_r += n;
+  rep.status = (int)n;
   ipc_loop_reply(&srv_loop, req->rcvid, &rep);
 }
 
@@ -265,12 +312,16 @@ main(int argc, char *argv[])
       memset(&rep, 0, sizeof(rep));
       rep.status = 0;
       ipc_loop_reply(&srv_loop, req.rcvid, &rep);
+      (void)pull_uart_rx();
     } else if(req.tag == CONSOLE_OP_WRITE){
       if(req.rcvid != 0)
         handle_write(&req);
     } else if(req.tag == CONSOLE_OP_READ_POLL){
       if(req.rcvid != 0)
         handle_read_poll(&req);
+    } else if(req.tag == CONSOLE_OP_READ_CONSUME){
+      if(req.rcvid != 0)
+        handle_read_consume(&req);
     } else if(req.rcvid != 0){
       struct ipc_reply_msg rep;
       memset(&rep, 0, sizeof(rep));
