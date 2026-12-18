@@ -121,24 +121,31 @@ write_head(struct xv6_log *lg)
   return rc;
 }
 
+// Static batch buffer for contiguous WAL log writes (off the 4 KiB user stack).
+static uchar log_io_batch[BLK_MAX_IO_BLOCKS * BSIZE];
+
 static int
 write_log(struct xv6_log *lg)
 {
-  for(int tail = 0; tail < lg->lh.n; tail++){
-    struct bbuf *from = bcache_read(lg->bc, (uint64)(uint)lg->lh.block[tail]);
-    if(from == 0)
-      return -1;
-    struct bbuf *to = bcache_get(lg->bc, (uint64)(lg->start + (uint)tail + 1));
-    if(to == 0){
+  int tail = 0;
+  while(tail < lg->lh.n){
+    uint run = (uint)(lg->lh.n - tail);
+    if(run > BLK_MAX_IO_BLOCKS)
+      run = BLK_MAX_IO_BLOCKS;
+
+    for(uint k = 0; k < run; k++){
+      struct bbuf *from = bcache_read(lg->bc, (uint64)(uint)lg->lh.block[tail + (int)k]);
+      if(from == 0)
+        return -1;
+      memmove(log_io_batch + (uint64)k * BSIZE, from->data, BSIZE);
       bcache_relse(lg->bc, from);
-      return -1;
     }
-    memmove(to->data, from->data, BSIZE);
-    int rc = bcache_write(lg->bc, to);
-    bcache_relse(lg->bc, from);
-    bcache_relse(lg->bc, to);
-    if(rc < 0)
+
+    if(bcache_write_contig(lg->bc, (uint64)(lg->start + (uint)tail + 1),
+                           log_io_batch, run) < 0)
       return -1;
+
+    tail += (int)run;
   }
   return 0;
 }
@@ -150,26 +157,28 @@ install_trans(struct xv6_log *lg, int recovering)
     if(recovering)
       emit_recover_msg(lg, tail, lg->lh.block[tail]);
 
-    struct bbuf *lbuf = bcache_read(lg->bc, (uint64)(lg->start + (uint)tail + 1));
-    if(lbuf == 0){
-      if(!recovering)
-        unpin_range(lg, tail, 1);
-      return -1;
-    }
-
     struct bbuf *dbuf = bcache_get(lg->bc, (uint64)(uint)lg->lh.block[tail]);
     if(dbuf == 0){
-      bcache_relse(lg->bc, lbuf);
       if(!recovering)
         unpin_range(lg, tail, 1);
       return -1;
     }
 
-    memmove(dbuf->data, lbuf->data, BSIZE);
+    if(recovering || !dbuf->valid){
+      struct bbuf *lbuf = bcache_read(lg->bc, (uint64)(lg->start + (uint)tail + 1));
+      if(lbuf == 0){
+        bcache_relse(lg->bc, dbuf);
+        if(!recovering)
+          unpin_range(lg, tail, 1);
+        return -1;
+      }
+      memmove(dbuf->data, lbuf->data, BSIZE);
+      bcache_relse(lg->bc, lbuf);
+    }
+
     int rc = bcache_write(lg->bc, dbuf);
     if(!recovering)
       bcache_unpin(lg->bc, dbuf);
-    bcache_relse(lg->bc, lbuf);
     bcache_relse(lg->bc, dbuf);
     if(rc < 0){
       if(!recovering)
