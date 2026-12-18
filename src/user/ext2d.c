@@ -281,13 +281,23 @@ ext2_read_dinode(uint inum, struct ext2_dinode *di)
 }
 
 static int
+ext2_commit_flush(void)
+{
+  if(bcache_flush(&bc) < 0){
+    ext2fs.faulted = 1;
+    return -1;
+  }
+  return 0;
+}
+
+static int
 ext2_write_dinode(uint inum, const struct ext2_dinode *di)
 {
   if(inum == 0 || inum > ext2fs.sb.s_inodes_count)
     return -1;
   uint index = inum - 1;
   uint off = ext2_block_offset(ext2fs.gd.bg_inode_table) + index * ext2fs.inode_size;
-  return bcache_write_bytes(&bc, off, (const uchar *)di, sizeof(*di)) ==
+  return bcache_write_bytes_dirty(&bc, off, (const uchar *)di, sizeof(*di)) ==
          (int)sizeof(*di) ? 0 : -1;
 }
 
@@ -355,8 +365,8 @@ ext2_sync_inode(const struct ext2_inode *ei)
 static int
 ext2_write_super(void)
 {
-  return bcache_write_bytes(&bc, EXT2_SUPER_OFFSET,
-                            (const uchar *)&ext2fs.sb, sizeof(ext2fs.sb)) ==
+  return bcache_write_bytes_dirty(&bc, EXT2_SUPER_OFFSET,
+                                  (const uchar *)&ext2fs.sb, sizeof(ext2fs.sb)) ==
          (int)sizeof(ext2fs.sb) ? 0 : -1;
 }
 
@@ -364,8 +374,8 @@ static int
 ext2_write_group(void)
 {
   uint gd_block = ext2fs.sb.s_first_data_block + 1;
-  return bcache_write_bytes(&bc, ext2_block_offset(gd_block),
-                            (const uchar *)&ext2fs.gd, sizeof(ext2fs.gd)) ==
+  return bcache_write_bytes_dirty(&bc, ext2_block_offset(gd_block),
+                                  (const uchar *)&ext2fs.gd, sizeof(ext2fs.gd)) ==
          (int)sizeof(ext2fs.gd) ? 0 : -1;
 }
 
@@ -392,7 +402,7 @@ ext2_write_u32(uint bno, uint idx, uint val)
   if(bp == 0)
     return -1;
   ((uint *)bp->data)[idx] = val;
-  int rc = bcache_write(&bc, bp);
+  int rc = bcache_mark_dirty(&bc, bp);
   bcache_relse(&bc, bp);
   return rc;
 }
@@ -414,7 +424,7 @@ ext2_alloc_block(void)
     if(!ext2_test_bit(bitmap, i)){
       ext2_set_bit(bitmap, i);
       uint blockno = start + i;
-      int rc = bcache_write(&bc, bp);
+      int rc = bcache_mark_dirty(&bc, bp);
       bcache_relse(&bc, bp);
       if(rc < 0)
         return 0;
@@ -434,7 +444,7 @@ ext2_alloc_block(void)
         return 0;
       }
       memset(dbp->data, 0, BLK_BSIZE);
-      rc = bcache_write(&bc, dbp);
+      rc = bcache_mark_dirty(&bc, dbp);
       bcache_relse(&bc, dbp);
       if(rc < 0){
         ext2fs.faulted = 1;
@@ -465,7 +475,7 @@ ext2_free_block(uint blockno)
   int freed = 0;
   if(ext2_test_bit(bp->data, bit)){
     ext2_clear_bit(bp->data, bit);
-    if(bcache_write(&bc, bp) < 0){
+    if(bcache_mark_dirty(&bc, bp) < 0){
       bcache_relse(&bc, bp);
       return -1;
     }
@@ -502,7 +512,7 @@ ext2_alloc_inode(void)
     if(!ext2_test_bit(bp->data, i)){
       ext2_set_bit(bp->data, i);
       uint inum = i + 1;
-      int rc = bcache_write(&bc, bp);
+      int rc = bcache_mark_dirty(&bc, bp);
       bcache_relse(&bc, bp);
       if(rc < 0)
         return 0;
@@ -539,7 +549,7 @@ ext2_free_inode(uint inum)
   int freed = 0;
   if(ext2_test_bit(bp->data, bit)){
     ext2_clear_bit(bp->data, bit);
-    if(bcache_write(&bc, bp) < 0){
+    if(bcache_mark_dirty(&bc, bp) < 0){
       bcache_relse(&bc, bp);
       return -1;
     }
@@ -1044,6 +1054,7 @@ ext2_teardown_session(void)
       if(itable[i].used && itable[i].nlink == 0)
         ext2_reclaim_inode(&itable[i]);
     }
+    (void)bcache_flush(&bc);
     bcache_invalidate(&bc);
     memset(&ext2fs, 0, sizeof(ext2fs));
     memset(itable, 0, sizeof(itable));
@@ -1236,6 +1247,11 @@ ext2_op_create(void *ctx, uint dir_inum, const char *name, uint nlen,
   ei->nblocks = (type == T_DIR) ? 1 : 0;
   ei->addrs[0] = bno;
 
+  if(ext2_commit_flush() < 0){
+    ei_free_slot(ei);
+    return FS_ERR_IO;
+  }
+
   ext2_fill_node(ei, out);
   return FS_OK;
 }
@@ -1298,6 +1314,8 @@ ext2_op_unlink(void *ctx, uint dir_inum, const char *name, uint nlen)
     ei_free_slot(target);
   }
 
+  if(ext2_commit_flush() < 0)
+    return FS_ERR_IO;
   return FS_OK;
 }
 
@@ -1335,9 +1353,12 @@ ext2_op_link(void *ctx, uint target_inum, uint dir_inum,
     target->nlink--;
     if(ext2_sync_inode(target) < 0)
       ext2fs.faulted = 1;
+    (void)ext2_commit_flush();
     return FS_ERR_IO;
   }
 
+  if(ext2_commit_flush() < 0)
+    return FS_ERR_IO;
   return FS_OK;
 }
 
@@ -1559,7 +1580,7 @@ ext2_op_write(void *ctx, uint64 rcvid, uint inum, uint off, uint n)
       break;
     }
     memmove(bp->data + (off % ext2fs.block_size), buf, m);
-    int wrc = bcache_write(&bc, bp);
+    int wrc = bcache_mark_dirty(&bc, bp);
     bcache_relse(&bc, bp);
     if(wrc < 0){
       err = FS_ERR_IO;
@@ -1572,10 +1593,12 @@ ext2_op_write(void *ctx, uint64 rcvid, uint inum, uint off, uint n)
   if(off > ei->size)
     ei->size = off;
   if(tot > 0 || !err){
-    if(ext2_sync_inode(ei) < 0){
+    if(ext2_sync_inode(ei) < 0 || ext2_commit_flush() < 0){
       ext2fs.faulted = 1;
       return FS_ERR_IO;
     }
+  } else {
+    (void)ext2_commit_flush();
   }
   if(tot > 0)
     return (int)tot;
@@ -1605,7 +1628,9 @@ ext2_op_trunc(void *ctx, uint inum)
   struct ext2_inode *ei = ei_find_pinned(inum);
   if(ei == 0)
     return FS_ERR_BADF;
-  return (ext2_itrunc_blocks(ei) < 0) ? FS_ERR_IO : FS_OK;
+  if(ext2_itrunc_blocks(ei) < 0)
+    return FS_ERR_IO;
+  return (ext2_commit_flush() < 0) ? FS_ERR_IO : FS_OK;
 }
 
 static void
@@ -1620,8 +1645,10 @@ ext2_op_forget(void *ctx, uint inum, uint64 nlookup)
       ei->vfs_refs -= nlookup;
 
     if(ei->vfs_refs == 0){
-      if(ei->nlink == 0)
+      if(ei->nlink == 0){
         ext2_reclaim_inode(ei);
+        (void)ext2_commit_flush();
+      }
       ei_free_slot(ei);
     }
   }
