@@ -13,7 +13,7 @@ Preserve baseline return values, partial side effects, and final file offsets ac
 - invalid, read-only, or unmapped user buffers and cross-page I/O;
 - shared offsets across `fork`/`dup`, and `unlink` while open (in FAT32, clear the inode's directory-entry offset tracking on unlink so subsequent writes to an unlinked open FD cannot corrupt a reused slot);
 - mount-root `..`, busy `umount`, mountpoint unlink rejection enforced in VFS (no backend-to-VFS reverse callbacks), failed mount rollback, and nested mounts;
-- `kexec()` bare-name `"/" + path` lookup fallback and `test-xv6.py crash` log markers (`^recovering`, `^ireclaim`).
+- user-space `$PATH` lookup via `execvp`/`sh` (no `"/" + path` fallback in `vfsd`) and `test-xv6.py crash` log markers (`^recovering`, `^ireclaim`).
 
 ## 2. Resource Exhaustion & Allocation Ordering
 
