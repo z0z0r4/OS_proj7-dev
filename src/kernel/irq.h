@@ -3,7 +3,7 @@
 
 #include "param.h"
 
-// Virtual timer IRQ slot (0 = virtual timer, 1..NIRQ-1 = external IRQs)
-#define IRQ_TIMER   0
+// Valid external hardware IRQ range: [1, NIRQ - 1].
+// IRQ 0 is reserved/invalid and never routable to user space.
 
 #endif // _KERNEL_IRQ_H_

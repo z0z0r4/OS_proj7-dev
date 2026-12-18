@@ -682,77 +682,70 @@ test_deferred_multi_reply_and_aba(void)
   printf("OK\n");
 }
 
-// 8. Test orthogonal IRQ routing (bind/enable/ack/disable/unbind) & benchmark
+// 8. Test default-deny hardware IRQ authorization & RPC benchmark
 static void
 test_irq_routing_and_bench(void)
 {
-  printf("[8/14] testing IRQ bind/enable/ack/disable/unbind & RPC benchmark... ");
+  printf("[8/14] testing default-deny hardware IRQ authorization & RPC benchmark... ");
 
   int ep_raw = ipc_ep_create();
   int ep = ipc_cap_mint(ep_raw, CAP_R, 0);
-  int ep_n = ipc_cap_mint(ep_raw, CAP_N, 0);
+  int ep_w = ipc_cap_mint(ep_raw, CAP_W, 0);
   ipc_close(ep_raw);
-  const uint64 TIMER_BIT = (1ULL << 16);
-  const uint64 PROBE_BIT = (1ULL << 1);
 
-  ASSERT_EQ(irq_bind(IRQ_TIMER, ep, TIMER_BIT), EIPC_OK, "bind timer IRQ");
-  ASSERT_EQ(irq_bind(IRQ_TIMER, ep, TIMER_BIT), EIPC_BUSY, "double bind rejected");
-  ASSERT_EQ(irq_ack(IRQ_TIMER, ep), EIPC_INVAL, "ack while disabled rejected");
+  // Unprivileged processes cannot grant any IRQ (valid, service-owned, or invalid).
+  ASSERT_EQ(irq_grant(getpid(), -1), -1, "unprivileged irq_grant(-1) denied");
+  ASSERT_EQ(irq_grant(getpid(), 0), -1, "unprivileged irq_grant(0) denied");
+  ASSERT_EQ(irq_grant(getpid(), UART0_IRQ), -1, "unprivileged irq_grant(UART0_IRQ) denied");
+  ASSERT_EQ(irq_grant(getpid(), VIRTIO0_IRQ), -1, "unprivileged irq_grant(VIRTIO0_IRQ) denied");
+  ASSERT_EQ(irq_grant(getpid(), 15), -1, "unprivileged irq_grant(15) denied");
+  ASSERT_EQ(irq_grant(getpid(), NIRQ), -1, "unprivileged irq_grant(NIRQ) denied");
 
-  pause(2);
-  ASSERT_EQ(ipc_notify(ep_n, PROBE_BIT), EIPC_OK, "probe notify before enable");
-  struct ipc_request_msg msg;
-  ASSERT_EQ(ipc_recv(ep, &msg), EIPC_OK, "recv probe before enable");
-  ASSERT_EQ(msg.badge, 0, "badge zero on probe notify");
-  ASSERT_EQ(msg.notify, PROBE_BIT, "no timer IRQ delivered before irq_enable");
-
-  ASSERT_EQ(irq_enable(IRQ_TIMER, ep), EIPC_OK, "enable timer IRQ");
+  // Invalid IRQ numbers (0, -1, NIRQ), bad capabilities, and zero notify bits must fail.
+  int bad_irqs[3] = { -1, 0, NIRQ };
   for(int i = 0; i < 3; i++){
-    ASSERT_EQ(ipc_recv(ep, &msg), EIPC_OK, "recv timer IRQ notification");
-    ASSERT_EQ(msg.tag, IPC_TAG_NOTIFY, "ISR notification tag");
-    ASSERT_EQ(msg.badge, 0, "ISR notification badge zero");
-    ASSERT_EQ(msg.notify, TIMER_BIT, "ISR notification bit");
-    ASSERT_EQ(irq_ack(IRQ_TIMER, ep), EIPC_OK, "ack timer IRQ");
+    int irq = bad_irqs[i];
+    ASSERT_EQ(irq_bind(irq, ep, 1ULL), EIPC_INVAL, "irq_bind invalid irq rejected");
+    ASSERT_EQ(irq_enable(irq, ep), EIPC_INVAL, "irq_enable invalid irq rejected");
+    ASSERT_EQ(irq_ack(irq, ep), EIPC_INVAL, "irq_ack invalid irq rejected");
+    ASSERT_EQ(irq_disable(irq, ep), EIPC_INVAL, "irq_disable invalid irq rejected");
+    ASSERT_EQ(irq_unbind(irq, ep), EIPC_INVAL, "irq_unbind invalid irq rejected");
+  }
+  ASSERT_EQ(irq_bind(15, -1, 1ULL), EIPC_INVAL, "irq_bind bad cap rejected");
+  ASSERT_EQ(irq_bind(15, ep_w, 1ULL), EIPC_PERM, "irq_bind non-CAP_R cap rejected");
+  ASSERT_EQ(irq_bind(15, ep, 0ULL), EIPC_INVAL, "irq_bind zero bit rejected");
+
+  // Active service-owned hardware IRQs (UART0_IRQ, VIRTIO0_IRQ) cannot be hijacked or manipulated.
+  int svc_irqs[2] = { UART0_IRQ, VIRTIO0_IRQ };
+  for(int i = 0; i < 2; i++){
+    int irq = svc_irqs[i];
+    ASSERT_EQ(irq_bind(irq, ep, 1ULL), EIPC_BUSY, "active driver IRQ bind rejected");
+    ASSERT_EQ(irq_enable(irq, ep), EIPC_PERM, "active driver IRQ enable denied");
+    ASSERT_EQ(irq_ack(irq, ep), EIPC_PERM, "active driver IRQ ack denied");
+    ASSERT_EQ(irq_disable(irq, ep), EIPC_PERM, "active driver IRQ disable denied");
+    ASSERT_EQ(irq_unbind(irq, ep), EIPC_PERM, "active driver IRQ unbind denied");
   }
 
-  ASSERT_EQ(irq_disable(IRQ_TIMER, ep), EIPC_OK, "disable timer IRQ");
-  ASSERT_EQ(ipc_notify(ep_n, PROBE_BIT), EIPC_OK, "drain notify after disable");
-  ASSERT_EQ(ipc_recv(ep, &msg), EIPC_OK, "recv drain after disable");
-  pause(2);
-  ASSERT_EQ(ipc_notify(ep_n, PROBE_BIT), EIPC_OK, "probe notify while disabled");
-  ASSERT_EQ(ipc_recv(ep, &msg), EIPC_OK, "recv probe while disabled");
-  ASSERT_EQ(msg.notify, PROBE_BIT, "no timer IRQ delivered after irq_disable");
+  // Unbound hardware IRQs remain strictly default-deny for unprivileged processes.
+  int ungranted_irqs[2] = { 15, NIRQ - 1 };
+  for(int i = 0; i < 2; i++){
+    int irq = ungranted_irqs[i];
+    ASSERT_EQ(irq_bind(irq, ep, (1ULL << i)), EIPC_PERM, "ungranted hw IRQ bind denied");
+    ASSERT_EQ(irq_enable(irq, ep), EIPC_INVAL, "unbound hw IRQ enable rejected");
+    ASSERT_EQ(irq_ack(irq, ep), EIPC_INVAL, "unbound hw IRQ ack rejected");
+    ASSERT_EQ(irq_disable(irq, ep), EIPC_INVAL, "unbound hw IRQ disable rejected");
+    ASSERT_EQ(irq_unbind(irq, ep), EIPC_INVAL, "unbound hw IRQ unbind rejected");
+  }
 
-  ASSERT_EQ(irq_bind(IRQ_TIMER, -1, TIMER_BIT), EIPC_INVAL, "bind with -1 rejected");
-  int other_raw = ipc_ep_create();
-  int other_ep = ipc_cap_mint(other_raw, CAP_R, 0);
-  ipc_close(other_raw);
-  ASSERT_EQ(irq_enable(IRQ_TIMER, other_ep), EIPC_PERM, "enable with wrong ep rejected");
-  ASSERT_EQ(irq_disable(IRQ_TIMER, other_ep), EIPC_PERM, "disable with wrong ep rejected");
-  ASSERT_EQ(irq_ack(IRQ_TIMER, other_ep), EIPC_PERM, "ack with wrong ep rejected");
-  ASSERT_EQ(irq_unbind(IRQ_TIMER, other_ep), EIPC_PERM, "unbind with wrong ep rejected");
-  ASSERT_EQ(irq_bind(UART0_IRQ, other_ep, 1), EIPC_BUSY, "uartd-owned IRQ protected");
-  ipc_close(other_ep);
+  ASSERT_EQ(ipc_close(ep_w), EIPC_OK, "close ep_w");
+  ASSERT_EQ(ipc_close(ep), EIPC_OK, "close ep");
 
-  ASSERT_EQ(irq_unbind(IRQ_TIMER, ep), EIPC_OK, "unbind timer IRQ");
-  ASSERT_EQ(irq_bind(15, ep, (1ULL << 15)), EIPC_PERM, "ungranted hw IRQ 15 denied");
-  ASSERT_EQ(irq_bind(IRQ_TIMER, ep, TIMER_BIT), EIPC_OK, "re-bind timer IRQ for close test");
-  ASSERT_EQ(irq_enable(IRQ_TIMER, ep), EIPC_OK, "enable timer IRQ for close test");
-  ASSERT_EQ(ipc_close(ep_n), EIPC_OK, "close ep_n");
-  ASSERT_EQ(ipc_close(ep), EIPC_OK, "close ep auto-disables & unbinds timer IRQ");
-
+  // Isolated CAP_R with zero send_refs and zero ksources_refs returns EIPC_DEAD immediately.
   int ep2_raw = ipc_ep_create();
   int ep2 = ipc_cap_mint(ep2_raw, CAP_R, 0);
   ipc_close(ep2_raw);
-  ASSERT_EQ(ipc_recv(ep2, &msg), EIPC_DEAD, "isolated CAP_R EOF before ksource attach");
-  ASSERT_EQ(irq_bind(IRQ_TIMER, ep2, TIMER_BIT), EIPC_OK, "re-bind timer IRQ after close");
-  ASSERT_EQ(irq_enable(IRQ_TIMER, ep2), EIPC_OK, "enable timer IRQ on isolated CAP_R");
-  ASSERT_EQ(ipc_recv(ep2, &msg), EIPC_OK, "isolated zero-CAP_W CAP_R blocks & receives via ksources_refs");
-  ASSERT_EQ(msg.tag, IPC_TAG_NOTIFY, "isolated CAP_R timer notify tag");
-  ASSERT_EQ(msg.notify, TIMER_BIT, "isolated CAP_R timer notify bit");
-  ASSERT_EQ(irq_ack(IRQ_TIMER, ep2), EIPC_OK, "ack timer IRQ on isolated CAP_R");
-  ASSERT_EQ(irq_unbind(IRQ_TIMER, ep2), EIPC_OK, "unbind timer IRQ");
-  ASSERT_EQ(ipc_recv(ep2, &msg), EIPC_DEAD, "isolated CAP_R EOF once ksources_refs drops to 0");
+  struct ipc_request_msg msg;
+  ASSERT_EQ(ipc_recv(ep2, &msg), EIPC_DEAD, "isolated CAP_R EOF with zero senders/ksources");
   ipc_close(ep2);
   printf("OK\n");
 
@@ -1464,14 +1457,14 @@ test_ipc_grant_cap_zero_temp_cap_r(void)
 }
 
 // 13. Regression test for AUD-02 (same-endpoint restart receiver_epoch ABA) &
-//     AUD-07 (kexec cancels BLOCKED_REPLY callers and unbinds pre-exec IRQ route)
+//     AUD-07 (kexec cancels BLOCKED_REPLY callers and advances receiver_epoch)
 static void
 test_aud02_restart_epoch_aba(void)
 {
   printf("[13/14] testing AUD-02 restart receiver_epoch ABA & kexec teardown... ");
 
-  // Part A: Tight SMP race between worker closing sole CAP_R (-> irq_unbind_ep)
-  // and supervisor minting successor CAP_R + re-binding IRQ_TIMER on the SAME ep.
+  // Part A: Tight SMP race between worker closing sole CAP_R and supervisor
+  // minting successor CAP_R + delivering notifications on the SAME ep.
   int ep = ipc_ep_create();
   int sup_n = ipc_cap_mint(ep, CAP_N, 0);
 
@@ -1498,9 +1491,8 @@ test_aud02_restart_epoch_aba(void)
         break;
       int srv1 = r.status;
       ASSERT_EQ(srv1 >= 0, 1, "worker granted srv1");
-      ASSERT_EQ(irq_bind(IRQ_TIMER, srv1, 1ULL), EIPC_OK, "worker bind IRQ_TIMER");
 
-      // Notify parent that srv1 bound IRQ_TIMER, then race ipc_close(srv1)!
+      // Notify parent that srv1 is installed, then race ipc_close(srv1)!
       ASSERT_EQ(ipc_send(done_cli, &m), EIPC_OK, "worker signal ready");
       if((iter & 3) == 0)
         for(volatile int k = 0; k < 150; k++) ;
@@ -1524,28 +1516,22 @@ test_aud02_restart_epoch_aba(void)
     r.status = gslot;
     ASSERT_EQ(ipc_reply(m.rcvid, &r), EIPC_OK, "parent reply srv1");
 
-    ASSERT_EQ(ipc_recv(done_srv, &m), EIPC_OK, "parent wait srv1 bound");
+    ASSERT_EQ(ipc_recv(done_srv, &m), EIPC_OK, "parent wait srv1 ready");
     // Spin until the exact moment worker's ipc_close(srv1) clears ep->receiver = 0
-    // (while worker may still be racing toward irq_unbind_ep(ep, dead_epoch)).
+    // (while worker may still be racing in teardown).
     while(ipc_notify(sup_n, 1ULL) != EIPC_DEAD)
       ;
 
     int srv2 = ipc_cap_mint(ep, CAP_R, 0);
     ASSERT_EQ(srv2 >= 0, 1, "parent mint successor srv2 on same ep");
-    ASSERT_EQ(irq_bind(IRQ_TIMER, srv2, 2ULL), EIPC_OK, "srv2 bind IRQ_TIMER without ABA/BUSY");
+    ASSERT_EQ(ipc_notify(sup_n, 2ULL), EIPC_OK, "notify successor srv2 on same ep");
 
-    // Wait until worker's ipc_close(srv1) -> irq_unbind_ep() has fully returned.
+    // Wait until worker's ipc_close(srv1) has fully returned.
     ASSERT_EQ(ipc_recv(done_srv, &m), EIPC_OK, "parent wait worker close complete");
 
-    if(iter == ITERS - 1){
-      // Verify live timer IRQ actually fires on srv2's surviving route!
-      ASSERT_EQ(irq_enable(IRQ_TIMER, srv2), EIPC_OK, "enable surviving srv2 IRQ_TIMER");
-      ASSERT_EQ(ipc_recv(srv2, &m), EIPC_OK, "recv real timer IRQ on srv2");
-      ASSERT_EQ(m.tag, IPC_TAG_NOTIFY, "srv2 IRQ notify tag");
-      ASSERT_EQ(m.notify, 2ULL, "srv2 IRQ notify bit");
-      ASSERT_EQ(irq_ack(IRQ_TIMER, srv2), EIPC_OK, "ack srv2 IRQ_TIMER");
-    }
-    ASSERT_EQ(irq_unbind(IRQ_TIMER, srv2), EIPC_OK, "srv2 IRQ route survived delayed unbind");
+    ASSERT_EQ(ipc_recv(srv2, &m), EIPC_OK, "recv notification on surviving srv2");
+    ASSERT_EQ(m.tag, IPC_TAG_NOTIFY, "srv2 notify tag");
+    ASSERT_EQ(m.notify, 2ULL, "srv2 notify bit");
     ASSERT_EQ(ipc_close(srv2), EIPC_OK, "parent close srv2");
   }
 
@@ -1557,14 +1543,14 @@ test_aud02_restart_epoch_aba(void)
   ipc_close(sup_n);
   ipc_close(ep);
 
-  // Part B: Server holding CAP_R + IRQ_TIMER + unanswered BLOCKED_REPLY caller
-  // calls exec("echo"): caller must wake with EIPC_DEAD and IRQ_TIMER must unbind.
+  // Part B: Server holding CAP_R + unanswered BLOCKED_REPLY caller calls
+  // exec("echo"): caller must wake with EIPC_DEAD, and once the exec'd child
+  // exits, the endpoint cleanly accepts a new CAP_R receiver generation.
   int exec_ep = ipc_ep_create();
   int exec_cli = ipc_cap_mint(exec_ep, CAP_W, 0);
   struct cap_grant_spec xspec = { exec_ep, CAP_R, 0 };
   int xsrv = -1;
   if(fork_with_caps(&xspec, 1, &xsrv) == 0){
-    ASSERT_EQ(irq_bind(IRQ_TIMER, xsrv, 4ULL), EIPC_OK, "pre-exec bind IRQ_TIMER");
     struct ipc_request_msg xreq;
     ASSERT_EQ(ipc_recv(xsrv, &xreq), EIPC_OK, "pre-exec accept caller into BLOCKED_REPLY");
     // Replace image via exec() WITHOUT replying or closing xsrv!
@@ -1573,21 +1559,19 @@ test_aud02_restart_epoch_aba(void)
     exec("echo", eargv);
     exit(2);
   }
-  ipc_close(exec_ep);
 
   memset(&m, 0, sizeof(m));
   memset(&r, 0, sizeof(r));
   m.tag = 0x999;
   ASSERT_EQ(ipc_call(exec_cli, &m, &r), EIPC_DEAD, "kexec cancels orphan BLOCKED_REPLY caller");
-  ipc_close(exec_cli);
   wait(&st);
   ASSERT_EQ(st, 0, "exec server clean exit");
 
-  int probe_raw = ipc_ep_create();
-  int probe_r = ipc_cap_mint(probe_raw, CAP_R, 0);
-  ipc_close(probe_raw);
-  ASSERT_EQ(irq_bind(IRQ_TIMER, probe_r, 8ULL), EIPC_OK, "kexec unbound pre-exec IRQ_TIMER");
-  ASSERT_EQ(irq_unbind(IRQ_TIMER, probe_r), EIPC_OK, "unbind probe IRQ_TIMER");
+  int probe_r = ipc_cap_mint(exec_ep, CAP_R, 0);
+  ASSERT_EQ(probe_r >= 0, 1, "mint successor CAP_R after exec child exit");
+  ipc_close(exec_cli);
+  ipc_close(exec_ep);
+  ASSERT_EQ(ipc_recv(probe_r, &m), EIPC_DEAD, "successor CAP_R clean EOF");
   ipc_close(probe_r);
 
   printf("OK\n");

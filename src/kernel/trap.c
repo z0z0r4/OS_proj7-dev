@@ -174,7 +174,6 @@ clockintr()
     ticks++;
     wakeup(&ticks);
     release(&tickslock);
-    irq_dispatch(IRQ_TIMER);
   }
 
   // ask for the next timer interrupt. this also clears

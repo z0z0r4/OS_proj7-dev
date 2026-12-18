@@ -182,7 +182,6 @@ clockintr()
   ticks++;
   wakeup(&ticks);
   release(&tickslock);
-  irq_dispatch(IRQ_TIMER);
 }
 
 int
