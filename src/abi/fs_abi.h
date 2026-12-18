@@ -75,10 +75,27 @@
 #define FS_OP_TRUNC       13
 #define FS_OP_FORGET      14
 
+// Structured filesystem backend error codes (distinct from EIPC_* [-7..-1]).
+// Positive / zero status carries success or byte counts; negative values
+// identify concrete storage, lookup, capacity, or lifecycle failures.
+#define FS_OK              0
+#define FS_ERR_IO         (-10)  // Underlying block/storage I/O failure
+#define FS_ERR_NOENT      (-11)  // Directory entry or node does not exist
+#define FS_ERR_EXIST      (-12)  // Target entry already exists
+#define FS_ERR_NOTDIR     (-13)  // Expected a directory node
+#define FS_ERR_ISDIR      (-14)  // Unexpected directory node
+#define FS_ERR_INVAL      (-15)  // Invalid argument, name, offset, or range
+#define FS_ERR_NOSPC      (-16)  // Out of disk blocks, inodes, or clusters
+#define FS_ERR_NOMEM      (-17)  // Backend in-memory node/cache table full
+#define FS_ERR_BUSY       (-18)  // Volume busy (pinned nodes or duplicate mount)
+#define FS_ERR_NOTEMPTY   (-19)  // Directory is not empty
 // Backend reply status when a volume operation arrives before FS_OP_MOUNT
 // (e.g., after the filesystem daemon crashed and was restarted by init).
 // Allows vfsd to distinguish an unmounted restarted root daemon from ordinary
-// ENOENT/EINVAL (-1) without extra steady-state ping RPCs.
+// ENOENT/EINVAL without extra steady-state ping RPCs.
 #define FS_ERR_UNMOUNTED  (-20)
+#define FS_ERR_BADF       (-21)  // Unknown or unpinned backend node handle
+#define FS_ERR_NOSYS      (-22)  // Operation unsupported by this backend
+#define FS_ERR_ROFS       (-23)  // Volume faulted/read-only after I/O error
 
 #endif // _ABI_FS_ABI_H_
