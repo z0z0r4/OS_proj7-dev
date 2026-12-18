@@ -821,11 +821,38 @@ ext2_find_dirent(struct ext2_inode *dei, const char *name, uint qlen,
 static int
 ext2_remove_dirent(uint entry_off)
 {
-  struct ext2_dirent de;
-  if(bcache_read_bytes(&bc, entry_off, (uchar *)&de, 8) != 8)
+  uint bno = entry_off / ext2fs.block_size;
+  uint target_pos = entry_off % ext2fs.block_size;
+  struct bbuf *bp = bcache_read(&bc, bno);
+  if(bp == 0)
     return -1;
-  de.inode = 0;
-  return bcache_write_bytes(&bc, entry_off, (const uchar *)&de, 8) == 8 ? 0 : -1;
+
+  struct ext2_dirent *prev = 0;
+  for(uint pos = 0; pos < ext2fs.block_size; ){
+    struct ext2_dirent *de = (struct ext2_dirent *)(bp->data + pos);
+    if(de->rec_len < 8 || pos + de->rec_len > ext2fs.block_size)
+      break;
+    if(pos == target_pos){
+      de->inode = 0;
+      uint next_pos = pos + de->rec_len;
+      if(next_pos < ext2fs.block_size){
+        struct ext2_dirent *nxt = (struct ext2_dirent *)(bp->data + next_pos);
+        if(nxt->rec_len >= 8 && next_pos + nxt->rec_len <= ext2fs.block_size &&
+           nxt->inode == 0)
+          de->rec_len = (ushort)(de->rec_len + nxt->rec_len);
+      }
+      if(prev != 0)
+        prev->rec_len = (ushort)(prev->rec_len + de->rec_len);
+      int rc = bcache_mark_dirty(&bc, bp);
+      bcache_relse(&bc, bp);
+      return rc;
+    }
+    prev = de;
+    pos += de->rec_len;
+  }
+
+  bcache_relse(&bc, bp);
+  return -1;
 }
 
 static int
@@ -890,7 +917,7 @@ ext2_dir_add(struct ext2_inode *dei, const char *name, uint namelen,
         de->name_len = (uchar)namelen;
         de->file_type = file_type;
         memmove(de->name, name, namelen);
-        int rc = bcache_write(&bc, bp);
+        int rc = bcache_mark_dirty(&bc, bp);
         bcache_relse(&bc, bp);
         return rc;
       }
@@ -902,7 +929,7 @@ ext2_dir_add(struct ext2_inode *dei, const char *name, uint namelen,
         newde->file_type = file_type;
         memmove(newde->name, name, namelen);
         de->rec_len = (ushort)actual;
-        int rc = bcache_write(&bc, bp);
+        int rc = bcache_mark_dirty(&bc, bp);
         bcache_relse(&bc, bp);
         return rc;
       }
@@ -926,7 +953,7 @@ ext2_dir_add(struct ext2_inode *dei, const char *name, uint namelen,
   de->name_len = (uchar)namelen;
   de->file_type = file_type;
   memmove(de->name, name, namelen);
-  int rc = bcache_write(&bc, bp);
+  int rc = bcache_mark_dirty(&bc, bp);
   bcache_relse(&bc, bp);
   if(rc < 0)
     return -1;
@@ -959,7 +986,7 @@ ext2_init_dir(uint inum, uint parent, uint bno)
   de->name[0] = '.';
   de->name[1] = '.';
 
-  int rc = bcache_write(&bc, bp);
+  int rc = bcache_mark_dirty(&bc, bp);
   bcache_relse(&bc, bp);
   return rc;
 }
