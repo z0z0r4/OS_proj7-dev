@@ -451,6 +451,34 @@ handle_dup(const struct ipc_request_msg *req)
 }
 
 static int
+handle_stat(const struct ipc_request_msg *req)
+{
+  if((req->grant_flags[1] & IPC_GRANT_W) == 0 ||
+     req->grant_len[1] < sizeof(struct stat))
+    return -1;
+
+  char path[MAXPATH];
+  if(extract_path_grant(req, 0, path, MAXPATH) < 0)
+    return -1;
+
+  char lname[MAXPATH];
+  int eagain = 0;
+  struct vnode *vn = namex_ext(req->sender_pid, path, 0, lname, 1, &eagain);
+  if(vn == 0)
+    return eagain ? VFS_EAGAIN : -1;
+
+  struct stat st;
+  int rc = fs_stat(vn, &st);
+  vput(vn);
+  if(rc < 0)
+    return -1;
+
+  if(ipc_grant_write(req->rcvid, 1, 0, &st, sizeof(st)) != EIPC_OK)
+    return -1;
+  return 0;
+}
+
+static int
 handle_fstat(const struct ipc_request_msg *req)
 {
   int fd = (int)req->data[0];
@@ -809,6 +837,9 @@ main(int argc, char *argv[])
       break;
     case VFS_OP_GETDENTS:
       status = handle_getdents(&req);
+      break;
+    case VFS_OP_STAT:
+      status = handle_stat(&req);
       break;
     case EXEC_OP_OPEN:
       status = handle_exec_open(&req, &d0);

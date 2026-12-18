@@ -434,15 +434,28 @@ gets(char *buf, int max)
 int
 stat(const char *n, struct stat *st)
 {
-  int fd;
-  int r;
+  struct ipc_request_msg req;
+  struct ipc_reply_msg resp;
+  struct ipc_grant grants[2];
 
-  fd = open(n, O_RDONLY);
-  if(fd < 0)
-    return -1;
-  r = fstat(fd, st);
-  close(fd);
-  return r;
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = VFS_OP_STAT;
+
+  grants[0].va = (uint64)n;
+  grants[0].len = MAXPATH;
+  grants[0].flags = IPC_GRANT_R;
+  grants[1].va = (uint64)st;
+  grants[1].len = sizeof(struct stat);
+  grants[1].flags = IPC_GRANT_W;
+
+  for(;;){
+    if(ipc_call_grant(CAP_VFSD, &req, &resp, grants, 2) != EIPC_OK)
+      return -1;
+    if(resp.status != VFS_EAGAIN)
+      return resp.status;
+    pause(1);
+  }
 }
 
 int
