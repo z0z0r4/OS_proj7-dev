@@ -170,6 +170,7 @@ tags: $(OBJS)
 
 ULIB = $(BUILD)/$U/ulib.o $(BUILD)/$U/usys.o $(BUILD)/$U/printf.o $(BUILD)/$U/umalloc.o $(BUILD)/$U/env.o
 BCACHE_LIB = $(BUILD)/$U/bcache.o
+VFSD_OBJS = $(BUILD)/$U/vfsd.o $(BUILD)/$U/vfs_fs.o $(BUILD)/$U/vfs_mount.o $(BUILD)/$U/vfs_fd.o
 FS_SERVER_LIB = $(BUILD)/$U/fs_server.o
 
 $(BUILD)/$U/_%: $(BUILD)/$U/%.o $(ULIB) $(USER_LD)
@@ -224,6 +225,12 @@ $(BUILD)/$U/_bcachetest: $(BUILD)/$U/bcachetest.o $(BCACHE_LIB) $(ULIB) $(USER_L
 	$(LD) $(LDFLAGS) -T $(USER_LD) -o $@ $(BUILD)/$U/bcachetest.o $(BCACHE_LIB) $(ULIB)
 	$(OBJDUMP) -S $@ > $(BUILD)/$U/bcachetest.asm
 	$(OBJDUMP) -t $@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $(BUILD)/$U/bcachetest.sym
+
+$(BUILD)/$U/_vfsd: $(VFSD_OBJS) $(ULIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(LD) $(LDFLAGS) -T $(USER_LD) -o $@ $(VFSD_OBJS) $(ULIB)
+	$(OBJDUMP) -S $@ > $(BUILD)/$U/vfsd.asm
+	$(OBJDUMP) -t $@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $(BUILD)/$U/vfsd.sym
 
 $(BUILD)/$U/_xv6fsd: $(BUILD)/$U/xv6fsd.o $(BUILD)/$U/xv6fs_log.o $(FS_SERVER_LIB) $(BCACHE_LIB) $(ULIB) $(USER_LD)
 	@mkdir -p $(dir $@)

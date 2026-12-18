@@ -1,0 +1,244 @@
+// SPDX-License-Identifier: BSD-2-Clause
+//
+// Internal data structures and cross-module interfaces for vfsd.
+//
+
+#ifndef _USER_VFS_INTERNAL_H_
+#define _USER_VFS_INTERNAL_H_
+
+#include "kernel/types.h"
+#include "kernel/param.h"
+#include "include/fs_param.h"
+#include "include/stat.h"
+#include "include/fcntl.h"
+#include "include/file.h"
+#include "kernel/ipc.h"
+#include "abi/console_abi.h"
+#include "abi/proc_hook_abi.h"
+#include "abi/fs_abi.h"
+#include "abi/vfs_abi.h"
+#include "abi/exec_abi.h"
+#include "user/user.h"
+#include "user/ipc_loop.h"
+
+#define STAGE_SZ     4096
+#define VFS_DEFERRED (-0x40000000)
+
+_Static_assert(CAP_VFSD < NOIPC, "CAP_VFSD must fit in NOIPC");
+_Static_assert(MAXPATH <= FS_MAXNAME + 1, "MAXPATH component must fit in FS_MAXNAME");
+
+enum fs_type {
+  FS_NONE  = 0,
+  FS_XV6   = 1,
+  FS_EXT2  = 2,
+  FS_FAT32 = 3,
+  FS_MAX   = 4
+};
+
+enum mount_state {
+  MOUNT_FREE = 0,
+  MOUNTING,
+  MOUNTED,
+  MOUNT_UNMOUNTING
+};
+
+struct mount;
+
+struct vnode {
+  uint          dev;
+  uint          inum;
+  int           ref;
+  int           unhashed;
+  int           valid;
+  uint64        nlookup;
+  uint64        mnt_gen;
+  struct mount *mnt;
+  short         type;
+  short         major;
+  short         minor;
+};
+
+struct mount {
+  enum mount_state state;
+  enum fs_type     fstype;
+  uint             dev;
+  uint64           gen;
+  struct vnode    *mountpoint;
+  struct vnode    *parent;
+  struct vnode    *root;
+  char             mp_name[MAXPATH];
+  char             mp_subpath[MAXPATH];
+  uint64           close_gen;
+  uint64           last_drain_gen;
+  int              drain_armed;
+  int              drain_budget;
+};
+
+enum vf_type {
+  VF_NONE = 0,
+  VF_INODE,
+  VF_CONSOLE,
+  VF_PIPE
+};
+
+struct vfs_file {
+  enum vf_type  type;
+  int           refcnt;
+  char          readable;
+  char          writable;
+  short         pipe_id;
+  struct vnode *vp;
+  uint64        mnt_gen;
+  uint          off;
+};
+
+struct vfs_proc {
+  int           used;
+  int           pid;
+  short         ofile[NOFILE];
+  struct vnode *cwd;
+};
+
+struct vfs_pipe {
+  int  used;
+  int  readopen;
+  int  writeopen;
+  uint nread;
+  uint nwrite;
+  char data[PIPESIZE];
+};
+
+enum wait_kind {
+  WAIT_NONE = 0,
+  WAIT_CONSOLE_READ,
+  WAIT_PIPE_READ,
+  WAIT_PIPE_WRITE
+};
+
+struct io_waiter {
+  enum wait_kind kind;
+  int            pid;
+  int            pipe_id;
+  uint64         rcvid;
+  uint32         len;
+  uint32         off;
+  uint64         seq;
+};
+
+struct exec_handle {
+  int           used;
+  uint64        gen;
+  struct vnode *vp;
+};
+
+// Shared daemon state (single-threaded vfsd)
+extern int                vfs_recv_cap;
+extern int                vfs_console_cap;
+extern int                vfs_fs_caps[FS_MAX];
+extern struct ipc_loop    vfs_srv_loop;
+extern uchar              vfs_stage[STAGE_SZ];
+
+extern struct mount       mtable[NMOUNT];
+extern struct vnode       vtable[NVNODE];
+extern struct vfs_proc    procs[NPROC];
+extern struct vfs_file    vfiles[NFILE];
+extern struct vfs_pipe    pipes[NPIPE];
+extern struct io_waiter   waiters[NPROC];
+extern struct exec_handle exec_slots[NEXEC_SLOT];
+
+static inline int
+vfs_strncmp(const char *p, const char *q, uint n)
+{
+  while(n > 0 && *p && *p == *q){
+    n--;
+    p++;
+    q++;
+  }
+  if(n == 0)
+    return 0;
+  return (uchar)*p - (uchar)*q;
+}
+
+static inline int
+namecmp(const char *s, const char *t)
+{
+  return vfs_strncmp(s, t, MAXPATH);
+}
+
+static inline uint32
+fs_namelen(const char *name)
+{
+  if(name == 0)
+    return 0;
+  uint32 n = 0;
+  while(n < MAXPATH - 1 && name[n] != '\0')
+    n++;
+  return n;
+}
+
+// vfs_fs.c: Vnode cache & backend FS RPC client
+int           fs_cap_for(enum fs_type fstype);
+int           vp_is_live(const struct vnode *vp);
+struct vnode *vget(struct mount *mnt, uint inum);
+struct vnode *vdup(struct vnode *vp);
+void          vput(struct vnode *vp);
+int           vfs_mount_busy(struct mount *mnt);
+
+int           fs_read(struct vnode *vp, void *dst, uint off, uint n);
+int           fs_readdir(struct vnode *vp, void *dst, uint *off, uint n, uint max_entries);
+int           fs_write(struct vnode *vp, const void *src, uint off, uint n);
+int           fs_stat(struct vnode *vp, struct stat *st);
+int           fs_trunc(struct vnode *vp);
+struct vnode *fs_lookup(struct vnode *dp, const char *name);
+struct vnode *fs_create(struct vnode *dp, const char *name, short type,
+                        short major, short minor, int open_existing);
+int           fs_unlink(struct vnode *dp, const char *name);
+int           fs_link(struct vnode *ip, struct vnode *dp, const char *name);
+int           fs_mount_volume(struct mount *mnt);
+int           fs_unmount_volume(struct mount *mnt);
+
+// vfs_mount.c: Mount table & pathname resolution
+void          vfs_mark_root_stale(void);
+int           vfs_remount_root(void);
+int           vfs_mount_root(void);
+struct vnode *vfs_root(void);
+struct mount *vfs_mountpoint(struct vnode *vp);
+struct vnode *vfs_mounted_root(struct vnode *vp);
+struct vnode *vfs_lookup(struct vnode *dp, const char *name);
+int           pid_holds_fd_on_mount(int pid, const struct mount *mnt);
+struct vnode *namex_ext(int pid, char *path, int nameiparent, char *name,
+                        int open_gate, int *eagain_out);
+struct vnode *namex(int pid, char *path, int nameiparent, char *name);
+struct vnode *vfs_namei(int pid, char *path);
+struct vnode *vfs_nameiparent(int pid, char *path, char *name);
+struct vnode *vfs_create_path_ext(int pid, char *path, short type,
+                                  short major, short minor, int open_existing,
+                                  int open_gate, int *eagain_out);
+struct vnode *vfs_create_path(int pid, char *path, short type,
+                              short major, short minor, int open_existing);
+int           vfs_unlink_path(int pid, char *path);
+int           vfs_link_path(int pid, char *oldpath, char *newpath);
+int           vfs_do_mount(int pid, char *fstype_str, char *path, int dev);
+int           vfs_do_umount(int pid, char *path);
+
+// vfs_fd.c: Process / FD / Pipe / Console pumps & lifecycle hooks
+void             vfs_reply_status(uint64 rcvid, int status, uint64 d0);
+struct vfs_proc *find_proc(int pid);
+struct vfs_proc *find_or_alloc_proc(int pid);
+int              alloc_fd(struct vfs_proc *vp, int vf_idx);
+int              alloc_vfile(void);
+int              alloc_pipe_slot(void);
+int              park_waiter(enum wait_kind kind, int pid, int pipe_id,
+                             uint64 rcvid, uint32 len, uint32 off);
+int              has_console_waiters(void);
+struct io_waiter *oldest_waiter(enum wait_kind kind, int pipe_id);
+void             vfile_close(int vf_idx);
+int              pipe_step_read(struct vfs_pipe *pi, uint64 rcvid, uint32 n);
+int              pipe_step_write(struct vfs_pipe *pi, uint64 rcvid, uint32 n, uint32 *io_off);
+void             pump_pipe(int pipe_id);
+int              console_step_read(uint64 rcvid, uint32 len);
+void             pump_console_waiters(void);
+int              handle_hook_fork(const struct ipc_request_msg *req);
+int              handle_hook_exit(const struct ipc_request_msg *req);
+
+#endif // _USER_VFS_INTERNAL_H_
