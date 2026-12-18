@@ -38,3 +38,5 @@
 #define SYS_findpid              52
 #define SYS_ipc_grant_cap        53
 #define SYS_ipc_call_caps        54
+#define SYS_proc_set_tier        55
+#define SYS_proc_get_tier        56

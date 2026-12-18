@@ -462,17 +462,38 @@ ipc_ep_release_send(struct ipc_endpoint *ep)
   release(&ep->lock);
 }
 
+// Enforce strict process-bound DAG dependency topology order on blocking IPC:
+// - Untiered processes (topo_tier == PROC_TIER_FREE) may freely communicate among
+//   themselves and call down into tiered services.
+// - Tiered processes (topo_tier > PROC_TIER_FREE) may ONLY block on strictly
+//   higher-numbered downstream receiver processes (caller_tier < recv_tier),
+//   truncating lateral same-tier, upward service, and upward user callbacks.
+// Caller must hold ep->lock and have verified ep->receiver != 0.
+static int
+ipc_check_topo_locked(struct proc *self, struct ipc_endpoint *ep)
+{
+  int caller_tier = __atomic_load_n(&self->topo_tier, __ATOMIC_RELAXED);
+  if(caller_tier == PROC_TIER_FREE)
+    return EIPC_OK;
+  int recv_tier = __atomic_load_n(&ep->receiver->topo_tier, __ATOMIC_ACQUIRE);
+  if(caller_tier >= recv_tier)
+    return EIPC_TOPO;
+  return EIPC_OK;
+}
+
 // Non-interruptible synchronous kernel-originated RPC (sender_pid = 0).
 static void drain_and_clear_grants_locked(struct proc *self);
 
 // Synchronous kernel-originated RPC with an optional single memory grant.
 // When is_kgrant != 0, buf_va is a kernel buffer copied via uvm_copy_kbuf();
 // when is_kgrant == 0, buf_va is a user virtual address in myproc() copied via
-// uvm_copy_between(). Non-interruptible by user kill().
+// uvm_copy_between(). When check_topo != 0, enforces myproc()->topo_tier DAG order.
+// Non-interruptible by user kill().
 static int
 ipc_kcall_grant_common(struct ipc_endpoint *ep, uint64 ep_gen, uint64 badge,
                        const struct ipc_request_msg *req, struct ipc_reply_msg *resp,
-                       uint64 buf_va, uint32 len, uint16 flags, int is_kgrant)
+                       uint64 buf_va, uint32 len, uint16 flags, int is_kgrant,
+                       int check_topo)
 {
   if(ep == 0 || req == 0 || resp == 0)
     return EIPC_INVAL;
@@ -504,6 +525,10 @@ ipc_kcall_grant_common(struct ipc_endpoint *ep, uint64 ep_gen, uint64 badge,
   if(ep_gen == 0 || ep->receiver == 0 || ep->receiver_epoch != ep_gen){
     release(&ep->lock);
     return EIPC_DEAD;
+  }
+  if(check_topo && ipc_check_topo_locked(self_proc, ep) != EIPC_OK){
+    release(&ep->lock);
+    return EIPC_TOPO;
   }
 
   struct proc *srv_proc = take_recv_waiter_locked(ep);
@@ -588,14 +613,29 @@ ipc_kcall_grant(struct ipc_endpoint *ep, uint64 ep_gen, uint64 badge,
                 void *kbuf, uint32 klen, uint16 kflags)
 {
   return ipc_kcall_grant_common(ep, ep_gen, badge, req, resp,
-                                (uint64)kbuf, klen, kflags, 1);
+                                (uint64)kbuf, klen, kflags, 1, 1);
 }
 
 int
 ipc_kcall(struct ipc_endpoint *ep, uint64 ep_gen, uint64 badge,
           const struct ipc_request_msg *req, struct ipc_reply_msg *resp)
 {
-  return ipc_kcall_grant_common(ep, ep_gen, badge, req, resp, 0, 0, 0, 1);
+  return ipc_kcall_grant_common(ep, ep_gen, badge, req, resp, 0, 0, 0, 1, 1);
+}
+
+// Post-capability-teardown kernel RPC used exclusively by kexit() -> proc_notify_exit()
+// AFTER proc_clear_ipc_image() and ipc_proc_close_caps() have closed all capabilities
+// and cancelled all pending callers (proving myproc() has zero incoming wait edges).
+int
+ipc_kcall_teardown(struct ipc_endpoint *ep, uint64 ep_gen, uint64 badge,
+                   const struct ipc_request_msg *req, struct ipc_reply_msg *resp)
+{
+  struct proc *self = myproc();
+  for(int i = 0; i < NOIPC; i++){
+    if(self->ipc_caps[i].used)
+      panic("ipc_kcall_teardown: live cap");
+  }
+  return ipc_kcall_grant_common(ep, ep_gen, badge, req, resp, 0, 0, 0, 1, 0);
 }
 
 // Close one capability slot of process p.
@@ -646,6 +686,7 @@ ipc_close_slot(struct proc *p, int cap)
 void
 ipc_proc_init(struct proc *p)
 {
+  __atomic_store_n(&p->topo_tier, PROC_TIER_FREE, __ATOMIC_RELEASE);
   memset(p->ipc_caps, 0, sizeof(p->ipc_caps));
   memset(&p->ipc_buf, 0, sizeof(p->ipc_buf));
   memset(&p->ipc_reply_buf, 0, sizeof(p->ipc_reply_buf));
@@ -667,6 +708,9 @@ ipc_proc_init(struct proc *p)
 void
 ipc_proc_fork(struct proc *parent, struct proc *child)
 {
+  int ptier = __atomic_load_n(&parent->topo_tier, __ATOMIC_ACQUIRE);
+  __atomic_store_n(&child->topo_tier, ptier, __ATOMIC_RELEASE);
+
   for(int i = 0; i < NOIPC; i++){
     if(!parent->ipc_caps[i].used)
       continue;
@@ -880,6 +924,10 @@ do_ipc_send(struct proc *self, struct ipc_endpoint *ep, uint64 badge,
   if(ep->receiver == 0){
     release(&ep->lock);
     return EIPC_DEAD;
+  }
+  if(ipc_check_topo_locked(self, ep) != EIPC_OK){
+    release(&ep->lock);
+    return EIPC_TOPO;
   }
 
   // Fast path for one-way ipc_send (does not consume a server reply slot).
