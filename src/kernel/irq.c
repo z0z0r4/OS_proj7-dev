@@ -475,35 +475,3 @@ sys_irq_ack(void)
   release(&irq_lock);
   return EIPC_OK;
 }
-
-// Return 1 if process p holds CAP_R on the endpoint currently bound to irq
-// and, for a delegated IRQ, also holds its exclusive authority. An ordinary
-// fork child that merely inherited a CAP_R is therefore not the UART owner.
-// Non-delegated IRQs keep the pre-existing CAP_R-only rule.
-int
-irq_is_owner(int irq, struct proc *p)
-{
-  if(p == 0 || irq < 0 || irq >= NIRQ)
-    return 0;
-
-  if(!proc_irq_authorized(p, irq))
-    return 0;
-
-  acquire(&irq_lock);
-  if(!irq_routes[irq].active || irq_routes[irq].ep == 0){
-    release(&irq_lock);
-    return 0;
-  }
-  struct ipc_endpoint *ep = irq_routes[irq].ep;
-  uint64 ep_gen = irq_routes[irq].ep_gen;
-  release(&irq_lock);
-
-  for(int i = 0; i < NOIPC; i++){
-    struct ipc_endpoint *cap_ep = 0;
-    uint64 cap_gen = 0;
-    if(ipc_cap_resolve(p, i, CAP_R, &cap_ep, &cap_gen, 0) == EIPC_OK &&
-       cap_ep == ep && cap_gen == ep_gen)
-      return 1;
-  }
-  return 0;
-}

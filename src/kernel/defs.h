@@ -181,7 +181,6 @@ int             ipc_kcall_grant(struct ipc_endpoint *, uint64, uint64, const str
 void            irqinit(void);
 int             irq_dispatch(int);
 void            irq_unbind_ep(struct ipc_endpoint *, uint64);
-int             irq_is_owner(int, struct proc *);
 int             irq_route_bound(int);
 int             irq_authority_grant(struct proc *, int);
 int             irq_grant_pid(int, int);
