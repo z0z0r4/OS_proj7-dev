@@ -216,7 +216,7 @@ go(int which_child)
         exit(1);
       }
       if(st.ino > 200){
-        printf("grind: fstat reports crazy i-number %d\n", st.ino);
+        printf("grind: fstat reports crazy i-number %lu\n", st.ino);
         exit(1);
       }
       close(fd1);

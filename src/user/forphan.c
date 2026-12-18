@@ -33,7 +33,7 @@ main(int argc, char **argv)
     printf("%s: open successed\n", s);
     exit(1);
   }
-  printf("wait for kill and reclaim %d\n", st.ino);
+  printf("wait for kill and reclaim %lu\n", st.ino);
   // sit around until killed
   for(;;) pause(1000);
 }

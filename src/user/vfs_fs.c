@@ -26,7 +26,7 @@ vp_is_live(const struct vnode *vp)
 }
 
 static void
-fs_forget_raw(enum fs_type fstype, uint inum, uint64 nlookup)
+fs_forget_raw(enum fs_type fstype, uint64 inum, uint64 nlookup)
 {
   int cap = fs_cap_for(fstype);
   if(cap < 0 || nlookup == 0)
@@ -36,7 +36,7 @@ fs_forget_raw(enum fs_type fstype, uint inum, uint64 nlookup)
   memset(&req, 0, sizeof(req));
   memset(&rep, 0, sizeof(rep));
   req.tag = FS_OP_FORGET;
-  req.data[0] = (uint64)inum;
+  req.data[0] = inum;
   req.data[1] = nlookup;
   if(ipc_call(cap, &req, &rep) == EIPC_DEAD && fstype == FS_XV6)
     vfs_mark_root_stale();
@@ -53,7 +53,7 @@ vnode_evict_inactive(struct vnode *vp, int send_forget)
   uint64 nlookup = vp->nlookup;
   int live = send_forget && vp_is_live(vp);
   enum fs_type fstype = vp->mnt ? vp->mnt->fstype : FS_NONE;
-  uint inum = vp->inum;
+  uint64 inum = vp->inum;
 
   vp->unhashed = 1;
   vp->valid = 0;
@@ -79,7 +79,7 @@ vnode_purge_inactive_mount(struct mount *mnt, int send_forget)
 }
 
 struct vnode *
-vget(struct mount *mnt, uint inum)
+vget(struct mount *mnt, uint64 inum)
 {
   if(mnt == 0 || mnt->gen == 0)
     return 0;
@@ -166,7 +166,7 @@ vput(struct vnode *vp)
 }
 
 struct vnode *
-fs_attach(struct mount *mnt, uint inum, short type, short major, short minor)
+fs_attach(struct mount *mnt, uint64 inum, short type, short major, short minor)
 {
   struct vnode *vp = vget(mnt, inum);
   if(vp == 0){
@@ -406,7 +406,7 @@ fs_lookup(struct vnode *dp, const char *name)
   if(st != 0)
     return 0;
 
-  return fs_attach(mnt, (uint)rep.data[0],
+  return fs_attach(mnt, rep.data[0],
                    (short)rep.data[1], (short)rep.data[2], (short)rep.data[3]);
 }
 
@@ -451,7 +451,7 @@ fs_create(struct vnode *dp, const char *name, short type,
   if(st != 0)
     return 0;
 
-  return fs_attach(mnt, (uint)rep.data[0],
+  return fs_attach(mnt, rep.data[0],
                    (short)rep.data[1], (short)rep.data[2], (short)rep.data[3]);
 }
 
@@ -516,7 +516,7 @@ fs_mount_volume(struct mount *mnt)
   if(ipc_call(cap, &req, &rep) != EIPC_OK || rep.status != 0)
     return -1;
 
-  mnt->root = fs_attach(mnt, (uint)rep.data[0],
+  mnt->root = fs_attach(mnt, rep.data[0],
                         (short)rep.data[1], (short)rep.data[2], (short)rep.data[3]);
   if(mnt->root == 0){
     (void)fs_unmount_volume(mnt);

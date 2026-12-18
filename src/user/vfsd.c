@@ -440,7 +440,7 @@ handle_fstat(const struct ipc_request_msg *req)
   if(vf->type == VF_CONSOLE){
     memset(&st, 0, sizeof(st));
     st.dev = (int)vf->dev;
-    st.ino = (uint)vf->ino;
+    st.ino = vf->ino;
     st.type = T_DEVICE;
     st.nlink = 1;
     st.size = 0;

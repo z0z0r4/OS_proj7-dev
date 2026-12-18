@@ -90,10 +90,12 @@ xv6_copy_name(const char *raw, uint nlen, char out[DIRSIZ])
 // ---- Inode cache management ----
 
 static struct xv6_inode *
-xi_find(uint inum)
+xi_find(uint64 inum)
 {
+  if(inum == 0 || inum > 0xffffffffULL)
+    return 0;
   for(int i = 0; i < NINODE; i++){
-    if(itable[i].used && itable[i].inum == inum)
+    if(itable[i].used && (uint64)itable[i].inum == inum)
       return &itable[i];
   }
   return 0;
@@ -155,7 +157,7 @@ xv6_tx_end(void)
 }
 
 static struct xv6_inode *
-xi_find_pinned(uint inum)
+xi_find_pinned(uint64 inum)
 {
   struct xv6_inode *xi = xi_find(inum);
   if(xi == 0 || xi->vfs_refs == 0)
@@ -628,7 +630,7 @@ xv6_op_mount(void *ctx, uint dev, uint64 vblocks, struct fs_node_info *root_out)
 }
 
 static int
-xv6_op_lookup(void *ctx, uint dir_inum, const char *raw_name, uint nlen,
+xv6_op_lookup(void *ctx, uint64 dir_inum, const char *raw_name, uint nlen,
               struct fs_node_info *out)
 {
   (void)ctx;
@@ -653,7 +655,7 @@ xv6_op_lookup(void *ctx, uint dir_inum, const char *raw_name, uint nlen,
 }
 
 static int
-xv6_create_common(uint dir_inum, const char *raw_name, uint nlen,
+xv6_create_common(uint64 dir_inum, const char *raw_name, uint nlen,
                   short type, short major, short minor, int open_existing,
                   struct fs_node_info *out)
 {
@@ -779,7 +781,7 @@ fail:
 }
 
 static int
-xv6_op_create(void *ctx, uint dir_inum, const char *name, uint nlen,
+xv6_op_create(void *ctx, uint64 dir_inum, const char *name, uint nlen,
               short type, int open_existing, struct fs_node_info *out)
 {
   (void)ctx;
@@ -787,7 +789,7 @@ xv6_op_create(void *ctx, uint dir_inum, const char *name, uint nlen,
 }
 
 static int
-xv6_op_mknod(void *ctx, uint dir_inum, const char *name, uint nlen,
+xv6_op_mknod(void *ctx, uint64 dir_inum, const char *name, uint nlen,
              short major, short minor, struct fs_node_info *out)
 {
   (void)ctx;
@@ -795,7 +797,7 @@ xv6_op_mknod(void *ctx, uint dir_inum, const char *name, uint nlen,
 }
 
 static int
-xv6_op_unlink(void *ctx, uint dir_inum, const char *raw_name, uint nlen)
+xv6_op_unlink(void *ctx, uint64 dir_inum, const char *raw_name, uint nlen)
 {
   (void)ctx;
   struct xv6_inode *dp = xi_find_pinned(dir_inum);
@@ -879,7 +881,7 @@ xv6_op_unlink(void *ctx, uint dir_inum, const char *raw_name, uint nlen)
 }
 
 static int
-xv6_op_link(void *ctx, uint target_inum, uint dir_inum,
+xv6_op_link(void *ctx, uint64 target_inum, uint64 dir_inum,
             const char *raw_name, uint nlen)
 {
   (void)ctx;
@@ -920,7 +922,7 @@ xv6_op_link(void *ctx, uint target_inum, uint dir_inum,
 }
 
 static int
-xv6_op_read(void *ctx, uint64 rcvid, uint inum, uint *off_io, uint n)
+xv6_op_read(void *ctx, uint64 rcvid, uint64 inum, uint *off_io, uint n)
 {
   (void)ctx;
   struct xv6_inode *xi = xi_find_pinned(inum);
@@ -971,7 +973,7 @@ xv6_readdir_flush(uint64 rcvid, uint *tot_io, uint *blen_io)
 }
 
 static int
-xv6_op_readdir(void *ctx, uint64 rcvid, uint inum, uint *off_io, uint n)
+xv6_op_readdir(void *ctx, uint64 rcvid, uint64 inum, uint *off_io, uint n)
 {
   (void)ctx;
   struct xv6_inode *xi = xi_find_pinned(inum);
@@ -1050,7 +1052,7 @@ xv6_op_readdir(void *ctx, uint64 rcvid, uint inum, uint *off_io, uint n)
 }
 
 static int
-xv6_op_write(void *ctx, uint64 rcvid, uint inum, uint off, uint n)
+xv6_op_write(void *ctx, uint64 rcvid, uint64 inum, uint off, uint n)
 {
   (void)ctx;
   struct xv6_inode *xi = xi_find_pinned(inum);
@@ -1137,7 +1139,7 @@ xv6_op_write(void *ctx, uint64 rcvid, uint inum, uint off, uint n)
 }
 
 static int
-xv6_op_stat(void *ctx, uint inum, struct fs_stat_info *out)
+xv6_op_stat(void *ctx, uint64 inum, struct fs_stat_info *out)
 {
   (void)ctx;
   struct xv6_inode *xi = xi_find_pinned(inum);
@@ -1151,7 +1153,7 @@ xv6_op_stat(void *ctx, uint inum, struct fs_stat_info *out)
 }
 
 static int
-xv6_op_trunc(void *ctx, uint inum)
+xv6_op_trunc(void *ctx, uint64 inum)
 {
   (void)ctx;
   struct xv6_inode *xi = xi_find_pinned(inum);
@@ -1169,7 +1171,7 @@ xv6_op_trunc(void *ctx, uint inum)
 }
 
 static void
-xv6_op_forget(void *ctx, uint inum, uint64 nlookup)
+xv6_op_forget(void *ctx, uint64 inum, uint64 nlookup)
 {
   (void)ctx;
   struct xv6_inode *xi = xi_find(inum);

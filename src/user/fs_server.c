@@ -46,7 +46,7 @@ reply_node(struct fs_server *srv, uint64 rcvid, const struct fs_node_info *ni)
   struct ipc_reply_msg rep;
   memset(&rep, 0, sizeof(rep));
   rep.status = FS_OK;
-  rep.data[0] = (uint64)ni->inum;
+  rep.data[0] = ni->inum;
   rep.data[1] = (uint64)(ushort)ni->type;
   rep.data[2] = (uint64)(ushort)ni->major;
   rep.data[3] = (uint64)(ushort)ni->minor;
@@ -212,13 +212,13 @@ dispatch_read_common(struct fs_server *srv, const struct ipc_request_msg *req,
     return;
   }
 
-  int (*op)(void *, uint64, uint, uint *, uint) =
+  int (*op)(void *, uint64, uint64, uint *, uint) =
     is_readdir ? srv->ops->readdir : srv->ops->read;
   if(op == 0){
     reply_status(srv, req->rcvid, FS_ERR_NOSYS);
     return;
   }
-  int rc = op(srv->ctx, req->rcvid, (uint)req->data[0], &off, n);
+  int rc = op(srv->ctx, req->rcvid, req->data[0], &off, n);
 
   if(rc < 0)
     reply_status(srv, req->rcvid, rc);
@@ -244,7 +244,7 @@ dispatch_write(struct fs_server *srv, const struct ipc_request_msg *req)
     return;
   }
 
-  int rc = srv->ops->write(srv->ctx, req->rcvid, (uint)req->data[0], off, n);
+  int rc = srv->ops->write(srv->ctx, req->rcvid, req->data[0], off, n);
   reply_status(srv, req->rcvid, rc);
 }
 
@@ -302,7 +302,7 @@ fs_server_run(struct fs_server *srv)
       }
       struct fs_node_info ni;
       memset(&ni, 0, sizeof(ni));
-      int rc = srv->ops->lookup(srv->ctx, (uint)req.data[0],
+      int rc = srv->ops->lookup(srv->ctx, req.data[0],
                                 srv->name_buf, nlen, &ni);
       if(rc == FS_OK)
         reply_node(srv, req.rcvid, &ni);
@@ -323,7 +323,7 @@ fs_server_run(struct fs_server *srv)
       }
       struct fs_node_info ni;
       memset(&ni, 0, sizeof(ni));
-      int rc = srv->ops->create(srv->ctx, (uint)req.data[0],
+      int rc = srv->ops->create(srv->ctx, req.data[0],
                                 srv->name_buf, nlen,
                                 (short)req.data[1], (int)req.data[2], &ni);
       if(rc == FS_OK)
@@ -345,7 +345,7 @@ fs_server_run(struct fs_server *srv)
       }
       struct fs_node_info ni;
       memset(&ni, 0, sizeof(ni));
-      int rc = srv->ops->mknod(srv->ctx, (uint)req.data[0],
+      int rc = srv->ops->mknod(srv->ctx, req.data[0],
                                srv->name_buf, nlen,
                                (short)req.data[1], (short)req.data[2], &ni);
       if(rc == FS_OK)
@@ -365,7 +365,7 @@ fs_server_run(struct fs_server *srv)
         reply_status(srv, req.rcvid, FS_ERR_INVAL);
         break;
       }
-      int rc = srv->ops->unlink(srv->ctx, (uint)req.data[0], srv->name_buf, nlen);
+      int rc = srv->ops->unlink(srv->ctx, req.data[0], srv->name_buf, nlen);
       reply_status(srv, req.rcvid, rc);
       break;
     }
@@ -380,7 +380,7 @@ fs_server_run(struct fs_server *srv)
         reply_status(srv, req.rcvid, FS_ERR_INVAL);
         break;
       }
-      int rc = srv->ops->link(srv->ctx, (uint)req.data[0], (uint)req.data[1],
+      int rc = srv->ops->link(srv->ctx, req.data[0], req.data[1],
                               srv->name_buf, nlen);
       reply_status(srv, req.rcvid, rc);
       break;
@@ -401,7 +401,7 @@ fs_server_run(struct fs_server *srv)
       }
       struct fs_stat_info st;
       memset(&st, 0, sizeof(st));
-      int rc = srv->ops->stat(srv->ctx, (uint)req.data[0], &st);
+      int rc = srv->ops->stat(srv->ctx, req.data[0], &st);
       if(rc == FS_OK)
         reply_stat(srv, req.rcvid, &st);
       else
@@ -413,13 +413,13 @@ fs_server_run(struct fs_server *srv)
         reply_status(srv, req.rcvid, FS_ERR_NOSYS);
         break;
       }
-      int rc = srv->ops->trunc(srv->ctx, (uint)req.data[0]);
+      int rc = srv->ops->trunc(srv->ctx, req.data[0]);
       reply_status(srv, req.rcvid, rc);
       break;
     }
     case FS_OP_FORGET:
       if(srv->ops->forget != 0)
-        srv->ops->forget(srv->ctx, (uint)req.data[0], req.data[1]);
+        srv->ops->forget(srv->ctx, req.data[0], req.data[1]);
       reply_status(srv, req.rcvid, FS_OK);
       break;
     default:

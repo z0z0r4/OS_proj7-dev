@@ -47,7 +47,7 @@ struct mount;
 
 struct vnode {
   uint          dev;
-  uint          inum;
+  uint64        inum;
   int           ref;
   int           unhashed;
   int           valid;
@@ -179,8 +179,8 @@ fs_namelen(const char *name)
 // vfs_fs.c: Vnode cache & backend FS RPC client
 int           fs_cap_for(enum fs_type fstype);
 int           vp_is_live(const struct vnode *vp);
-struct vnode *vget(struct mount *mnt, uint inum);
-struct vnode *fs_attach(struct mount *mnt, uint inum, short type,
+struct vnode *vget(struct mount *mnt, uint64 inum);
+struct vnode *fs_attach(struct mount *mnt, uint64 inum, short type,
                         short major, short minor);
 struct vnode *vdup(struct vnode *vp);
 void          vput(struct vnode *vp);

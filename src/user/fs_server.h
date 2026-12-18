@@ -23,10 +23,10 @@ uint fs_dirent_pack(void *dst, uint64 ino, uint8 type,
                     const char *name, uint namelen);
 
 struct fs_node_info {
-  uint  inum;
-  short type;
-  short major;
-  short minor;
+  uint64 inum;
+  short  type;
+  short  major;
+  short  minor;
 };
 
 struct fs_stat_info {
@@ -50,29 +50,29 @@ struct fs_ops {
   // Unmount the volume when unreferenced. Optional (NULL => FS_ERR_NOSYS).
   int  (*unmount)(void *ctx);
 
-  int  (*lookup)(void *ctx, uint dir_inum, const char *name, uint nlen,
+  int  (*lookup)(void *ctx, uint64 dir_inum, const char *name, uint nlen,
                  struct fs_node_info *out);
-  int  (*create)(void *ctx, uint dir_inum, const char *name, uint nlen,
+  int  (*create)(void *ctx, uint64 dir_inum, const char *name, uint nlen,
                  short type, int open_existing, struct fs_node_info *out);
-  int  (*mknod)(void *ctx, uint dir_inum, const char *name, uint nlen,
+  int  (*mknod)(void *ctx, uint64 dir_inum, const char *name, uint nlen,
                 short major, short minor, struct fs_node_info *out);
-  int  (*unlink)(void *ctx, uint dir_inum, const char *name, uint nlen);
-  int  (*link)(void *ctx, uint target_inum, uint dir_inum,
+  int  (*unlink)(void *ctx, uint64 dir_inum, const char *name, uint nlen);
+  int  (*link)(void *ctx, uint64 target_inum, uint64 dir_inum,
                const char *name, uint nlen);
 
   // Read / readdir write payload directly to caller grant slot 0 via rcvid
   // (readdir packs backend-neutral struct fs_dirent records).
   // Return byte count (>= 0) and update *off_io on success, or FS_ERR_*.
-  int  (*read)(void *ctx, uint64 rcvid, uint inum, uint *off_io, uint n);
-  int  (*readdir)(void *ctx, uint64 rcvid, uint inum, uint *off_io, uint n);
+  int  (*read)(void *ctx, uint64 rcvid, uint64 inum, uint *off_io, uint n);
+  int  (*readdir)(void *ctx, uint64 rcvid, uint64 inum, uint *off_io, uint n);
 
   // Write reads payload from caller grant slot 0 via rcvid.
   // Return bytes written (>= 0) on success, or FS_ERR_*.
-  int  (*write)(void *ctx, uint64 rcvid, uint inum, uint off, uint n);
+  int  (*write)(void *ctx, uint64 rcvid, uint64 inum, uint off, uint n);
 
-  int  (*stat)(void *ctx, uint inum, struct fs_stat_info *out);
-  int  (*trunc)(void *ctx, uint inum);
-  void (*forget)(void *ctx, uint inum, uint64 nlookup);
+  int  (*stat)(void *ctx, uint64 inum, struct fs_stat_info *out);
+  int  (*trunc)(void *ctx, uint64 inum);
+  void (*forget)(void *ctx, uint64 inum, uint64 nlookup);
 };
 
 struct fs_server {

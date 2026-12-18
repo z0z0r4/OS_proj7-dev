@@ -123,7 +123,7 @@ crash_vfsd(const char *label)
   return new_pid;
 }
 
-static uint
+static uint64
 stat_ino(const char *path)
 {
   int fd = open(path, O_RDONLY);
@@ -136,7 +136,7 @@ stat_ino(const char *path)
   return st.ino;
 }
 
-static uint
+static uint64
 create_and_write(const char *path, const char *payload)
 {
   int len = strlen(payload);
@@ -152,7 +152,7 @@ create_and_write(const char *path, const char *payload)
   return st.ino;
 }
 
-static uint
+static uint64
 create_empty(const char *path)
 {
   int fd = open(path, O_CREATE | O_WRONLY | O_TRUNC);
@@ -454,7 +454,7 @@ test_orphan_reclaim(void)
 
   // 1. Prepare ext2 open-but-unlinked 16 KiB orphan (12 direct + 1 indirect +
   //    4 indirect data blocks).
-  uint e_scratch_ino = create_empty(EXT2_MNT "/vrec_scratch");
+  uint64 e_scratch_ino = create_empty(EXT2_MNT "/vrec_scratch");
   if(unlink(EXT2_MNT "/vrec_scratch") < 0)
     fail("unlink ext2 scratch failed");
 
@@ -476,8 +476,8 @@ test_orphan_reclaim(void)
   //    the two lowest free FAT clusters in O(1) without filling 64 MiB.
   if(mkdir(FAT_MNT "/VSCR1") < 0 || mkdir(FAT_MNT "/VSCR2") < 0)
     fail("mkdir fat32 scratch dirs failed");
-  uint f_clus1 = stat_ino(FAT_MNT "/VSCR1");
-  uint f_clus2 = stat_ino(FAT_MNT "/VSCR2");
+  uint64 f_clus1 = stat_ino(FAT_MNT "/VSCR1");
+  uint64 f_clus2 = stat_ino(FAT_MNT "/VSCR2");
   if(unlink(FAT_MNT "/VSCR1") < 0 || unlink(FAT_MNT "/VSCR2") < 0)
     fail("unlink fat32 scratch dirs failed");
 
@@ -490,7 +490,7 @@ test_orphan_reclaim(void)
     fail("unlink fat32 orphan failed");
 
   // 3. Prepare root xv6fs open-but-unlinked orphan, then fill root volume.
-  uint r_scratch_ino = create_empty("/vrec_scratch");
+  uint64 r_scratch_ino = create_empty("/vrec_scratch");
   if(unlink("/vrec_scratch") < 0)
     fail("unlink root scratch failed");
 

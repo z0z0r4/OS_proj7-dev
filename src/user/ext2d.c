@@ -223,17 +223,19 @@ ext2_fill_node(const struct ext2_inode *ei, struct fs_node_info *out)
 // ---- Inode cache management ----
 
 static struct ext2_inode *
-ei_find(uint inum)
+ei_find(uint64 inum)
 {
+  if(inum == 0 || inum > 0xffffffffULL)
+    return 0;
   for(int i = 0; i < NINODE; i++){
-    if(itable[i].used && itable[i].inum == inum)
+    if(itable[i].used && (uint64)itable[i].inum == inum)
       return &itable[i];
   }
   return 0;
 }
 
 static struct ext2_inode *
-ei_find_pinned(uint inum)
+ei_find_pinned(uint64 inum)
 {
   struct ext2_inode *ei = ei_find(inum);
   if(ei == 0 || ei->vfs_refs == 0)
@@ -1136,7 +1138,7 @@ ext2_op_unmount(void *ctx)
 }
 
 static int
-ext2_op_lookup(void *ctx, uint dir_inum, const char *name, uint nlen,
+ext2_op_lookup(void *ctx, uint64 dir_inum, const char *name, uint nlen,
                struct fs_node_info *out)
 {
   (void)ctx;
@@ -1158,7 +1160,7 @@ ext2_op_lookup(void *ctx, uint dir_inum, const char *name, uint nlen,
 }
 
 static int
-ext2_op_create(void *ctx, uint dir_inum, const char *name, uint nlen,
+ext2_op_create(void *ctx, uint64 dir_inum, const char *name, uint nlen,
                short type, int open_existing, struct fs_node_info *out)
 {
   (void)ctx;
@@ -1264,7 +1266,7 @@ ext2_op_create(void *ctx, uint dir_inum, const char *name, uint nlen,
 }
 
 static int
-ext2_op_unlink(void *ctx, uint dir_inum, const char *name, uint nlen)
+ext2_op_unlink(void *ctx, uint64 dir_inum, const char *name, uint nlen)
 {
   (void)ctx;
   if(ext2fs.faulted)
@@ -1327,7 +1329,7 @@ ext2_op_unlink(void *ctx, uint dir_inum, const char *name, uint nlen)
 }
 
 static int
-ext2_op_link(void *ctx, uint target_inum, uint dir_inum,
+ext2_op_link(void *ctx, uint64 target_inum, uint64 dir_inum,
              const char *name, uint nlen)
 {
   (void)ctx;
@@ -1485,7 +1487,7 @@ ext2_readdir_to_grant(struct ext2_inode *ei, uint64 rcvid, uint *off, uint n)
 }
 
 static int
-ext2_op_read(void *ctx, uint64 rcvid, uint inum, uint *off_io, uint n)
+ext2_op_read(void *ctx, uint64 rcvid, uint64 inum, uint *off_io, uint n)
 {
   (void)ctx;
   struct ext2_inode *ei = ei_find_pinned(inum);
@@ -1525,7 +1527,7 @@ ext2_op_read(void *ctx, uint64 rcvid, uint inum, uint *off_io, uint n)
 }
 
 static int
-ext2_op_readdir(void *ctx, uint64 rcvid, uint inum, uint *off_io, uint n)
+ext2_op_readdir(void *ctx, uint64 rcvid, uint64 inum, uint *off_io, uint n)
 {
   (void)ctx;
   struct ext2_inode *ei = ei_find_pinned(inum);
@@ -1537,7 +1539,7 @@ ext2_op_readdir(void *ctx, uint64 rcvid, uint inum, uint *off_io, uint n)
 }
 
 static int
-ext2_op_write(void *ctx, uint64 rcvid, uint inum, uint off, uint n)
+ext2_op_write(void *ctx, uint64 rcvid, uint64 inum, uint off, uint n)
 {
   (void)ctx;
   if(ext2fs.faulted)
@@ -1602,7 +1604,7 @@ ext2_op_write(void *ctx, uint64 rcvid, uint inum, uint off, uint n)
 }
 
 static int
-ext2_op_stat(void *ctx, uint inum, struct fs_stat_info *out)
+ext2_op_stat(void *ctx, uint64 inum, struct fs_stat_info *out)
 {
   (void)ctx;
   struct ext2_inode *ei = ei_find_pinned(inum);
@@ -1616,7 +1618,7 @@ ext2_op_stat(void *ctx, uint inum, struct fs_stat_info *out)
 }
 
 static int
-ext2_op_trunc(void *ctx, uint inum)
+ext2_op_trunc(void *ctx, uint64 inum)
 {
   (void)ctx;
   if(ext2fs.faulted)
@@ -1630,7 +1632,7 @@ ext2_op_trunc(void *ctx, uint inum)
 }
 
 static void
-ext2_op_forget(void *ctx, uint inum, uint64 nlookup)
+ext2_op_forget(void *ctx, uint64 inum, uint64 nlookup)
 {
   (void)ctx;
   struct ext2_inode *ei = ei_find(inum);

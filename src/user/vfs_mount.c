@@ -68,7 +68,7 @@ vfs_remount_root(void)
   root->dev = ROOTDEV;
   root->gen = ++mount_gen_seq;
 
-  struct vnode *new_root = fs_attach(root, (uint)rep.data[0],
+  struct vnode *new_root = fs_attach(root, rep.data[0],
                                      (short)rep.data[1], (short)rep.data[2],
                                      (short)rep.data[3]);
   if(new_root == 0){
