@@ -24,7 +24,7 @@
 #include "abi/console_abi.h"
 #include "abi/fs_abi.h"
 #include "user/user.h"
-#include "user/ipc_loop.h"
+#include "user/fs_server.h"
 #include "user/bcache.h"
 #include "user/xv6fs_log.h"
 
@@ -43,12 +43,9 @@ struct xv6_inode {
   uint   addrs[NDIRECT + 1];
 };
 
-static int recv_cap = -1;
 static int blk_cap = -1;
 static int console_cap = -1;
 
-static int mounted;
-static uint64 client_badge;       // Capability badge of the VFS session owning this mount
 static uint64 vol_blocks;
 static struct superblock sb;
 
@@ -57,6 +54,7 @@ static struct bcache bc;
 static struct xv6_log xlog;
 static struct xv6_inode itable[NINODE];
 static uchar io_buf[BSIZE];
+static struct fs_server fs_srv;
 
 // ---- Direct consoled diagnostic logger (never uses CAP_VFSD) ----
 
@@ -107,37 +105,16 @@ console_log_ireclaim(uint inum)
   console_log_str(buf);
 }
 
-// ---- IPC reply helpers ----
-
-static struct ipc_loop srv_loop;
+// ---- Name & node helpers ----
 
 static void
-reply_status(uint64 rcvid, int status)
+xv6_fill_node(const struct xv6_inode *xi, struct fs_node_info *out)
 {
-  if(rcvid == 0)
-    return;
-  struct ipc_reply_msg rep;
-  memset(&rep, 0, sizeof(rep));
-  rep.status = status;
-  ipc_loop_reply(&srv_loop, rcvid, &rep);
+  out->inum = xi->inum;
+  out->type = xi->type;
+  out->major = xi->major;
+  out->minor = xi->minor;
 }
-
-static void
-reply_node(uint64 rcvid, const struct xv6_inode *xi)
-{
-  if(rcvid == 0)
-    return;
-  struct ipc_reply_msg rep;
-  memset(&rep, 0, sizeof(rep));
-  rep.status = 0;
-  rep.data[0] = (uint64)xi->inum;
-  rep.data[1] = (uint64)(ushort)xi->type;
-  rep.data[2] = (uint64)(ushort)xi->major;
-  rep.data[3] = (uint64)(ushort)xi->minor;
-  ipc_loop_reply(&srv_loop, rcvid, &rep);
-}
-
-// ---- Name helpers ----
 
 static int
 xv6_namecmp(const char *s, const char *t)
@@ -153,27 +130,12 @@ xv6_namecmp(const char *s, const char *t)
   return 0;
 }
 
-static int
-read_name_grant(const struct ipc_request_msg *req, char out[DIRSIZ])
+static void
+xv6_copy_name(const char *raw, uint nlen, char out[DIRSIZ])
 {
-  uint32 glen = req->grant_len[0];
-  if((req->grant_flags[0] & IPC_GRANT_R) == 0 ||
-     glen == 0 || glen > FS_MAXNAME)
-    return -1;
-
-  char raw[FS_MAXNAME];
-  if(ipc_grant_read(req->rcvid, 0, raw, 0, glen) != EIPC_OK)
-    return -1;
-
-  for(uint32 i = 0; i < glen; i++){
-    if(raw[i] == '\0' || raw[i] == '/')
-      return -1;
-  }
-
   memset(out, 0, DIRSIZ);
-  uint32 copy_len = (glen < DIRSIZ) ? glen : DIRSIZ;
+  uint copy_len = (nlen < DIRSIZ) ? nlen : DIRSIZ;
   memmove(out, raw, copy_len);
-  return 0;
 }
 
 // ---- Inode cache management ----
@@ -671,77 +633,37 @@ xv6_ireclaim(void)
   }
 }
 
-// ---- FS_OP_* RPC handlers ----
-
-static int
-check_session(const struct ipc_request_msg *req)
-{
-  if(!mounted)
-    return FS_ERR_UNMOUNTED;
-  if(req->badge == 0 || req->badge != client_badge)
-    return -1;
-  return 0;
-}
+// ---- FS_OP_* backend callbacks ----
 
 static void
-handle_mount(const struct ipc_request_msg *req)
+xv6_op_teardown(void *ctx)
 {
-  if(req->badge == 0 || req->badge < client_badge){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  (void)ctx;
+  memset(itable, 0, sizeof(itable));
+}
 
-  if(mounted){
-    if(req->badge == client_badge){
-      // A single VFS instance mounts this volume at most once.
-      reply_status(req->rcvid, -1);
-      return;
-    }
-    // init mints a strictly monotonic non-zero CAP_W badge for each vfsd
-    // incarnation (init's own PING handle uses badge == 0).  req->badge >
-    // client_badge therefore identifies a replacement VFS session after the
-    // previous vfsd died.  The mount path below rebuilds the cache, drops old
-    // in-memory pins, replays the WAL, and runs xv6_ireclaim() to free any
-    // orphaned disk inodes left behind by the dead client.
-    mounted = 0;
-    client_badge = req->badge;
-  }
+static int
+xv6_op_mount(void *ctx, uint dev, uint64 vblocks, struct fs_node_info *root_out)
+{
+  (void)ctx;
+  (void)dev;
+  vol_blocks = vblocks;
 
-  struct ipc_request_msg breq;
-  struct ipc_reply_msg brep;
-  memset(&breq, 0, sizeof(breq));
-  memset(&brep, 0, sizeof(brep));
-  breq.tag = BLK_OP_INFO;
-  if(ipc_call(blk_cap, &breq, &brep) != EIPC_OK || brep.status < 0 ||
-     brep.data[1] != BSIZE || brep.data[3] != req->data[0]){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-  vol_blocks = brep.data[0];
-
-  if(bcache_init(&bc, bbufs, NBUF, blk_cap) < 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  if(bcache_init(&bc, bbufs, NBUF, blk_cap) < 0)
+    return FS_ERR_IO;
   memset(itable, 0, sizeof(itable));
 
   struct bbuf *sbp = bcache_read(&bc, 1);
-  if(sbp == 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  if(sbp == 0)
+    return FS_ERR_IO;
   memmove(&sb, sbp->data, sizeof(sb));
   bcache_relse(&bc, sbp);
 
-  if(validate_superblock(&sb) < 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  if(validate_superblock(&sb) < 0)
+    return FS_ERR_INVAL;
 
-  if(xv6_log_init(&xlog, &bc, &sb, console_log_str) < 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  if(xv6_log_init(&xlog, &bc, &sb, console_log_str) < 0)
+    return FS_ERR_IO;
 
   xv6_ireclaim();
 
@@ -751,93 +673,79 @@ handle_mount(const struct ipc_request_msg *req)
       root->vfs_refs = 0;
       xi_free_slot(root);
     }
-    reply_status(req->rcvid, -1);
-    return;
+    return FS_ERR_IO;
   }
 
-  mounted = 1;
-  client_badge = req->badge;
-  reply_node(req->rcvid, root);
+  xv6_fill_node(root, root_out);
+  return FS_OK;
 }
 
-static void
-handle_lookup(const struct ipc_request_msg *req)
+static int
+xv6_op_lookup(void *ctx, uint dir_inum, const char *raw_name, uint nlen,
+              struct fs_node_info *out)
 {
-  struct xv6_inode *dp = xi_find_pinned((uint)req->data[0]);
-  if(dp == 0 || dp->type != T_DIR){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  (void)ctx;
+  struct xv6_inode *dp = xi_find_pinned(dir_inum);
+  if(dp == 0)
+    return FS_ERR_BADF;
+  if(dp->type != T_DIR)
+    return FS_ERR_NOTDIR;
 
   char name[DIRSIZ];
-  if(read_name_grant(req, name) < 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  xv6_copy_name(raw_name, nlen, name);
 
   uint inum = xv6_dirlookup_inum(dp, name, 0);
-  if(inum == 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  if(inum == 0)
+    return FS_ERR_NOENT;
 
   struct xv6_inode *xi = xi_load(inum, 1);
-  if(xi == 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-  reply_node(req->rcvid, xi);
+  if(xi == 0)
+    return FS_ERR_NOMEM;
+  xv6_fill_node(xi, out);
+  return FS_OK;
 }
 
-static void
-handle_create_common(const struct ipc_request_msg *req,
-                     short type, short major, short minor, int open_existing)
+static int
+xv6_create_common(uint dir_inum, const char *raw_name, uint nlen,
+                  short type, short major, short minor, int open_existing,
+                  struct fs_node_info *out)
 {
-  struct xv6_inode *dp = xi_find_pinned((uint)req->data[0]);
-  if(dp == 0 || dp->type != T_DIR || dp->nlink < 1){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  struct xv6_inode *dp = xi_find_pinned(dir_inum);
+  if(dp == 0)
+    return FS_ERR_BADF;
+  if(dp->type != T_DIR)
+    return FS_ERR_NOTDIR;
+  if(dp->nlink < 1)
+    return FS_ERR_NOENT;
 
   char name[DIRSIZ];
-  if(read_name_grant(req, name) < 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-  if(xv6_namecmp(name, ".") == 0 || xv6_namecmp(name, "..") == 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  xv6_copy_name(raw_name, nlen, name);
+  if(xv6_namecmp(name, ".") == 0 || xv6_namecmp(name, "..") == 0)
+    return FS_ERR_INVAL;
 
   uint existing_inum = xv6_dirlookup_inum(dp, name, 0);
   if(existing_inum != 0){
     struct xv6_inode *ex = xi_load(existing_inum, 0);
-    if(ex == 0){
-      reply_status(req->rcvid, -1);
-      return;
-    }
+    if(ex == 0)
+      return FS_ERR_NOMEM;
     if(open_existing && type == T_FILE &&
        (ex->type == T_FILE || ex->type == T_DEVICE)){
       ex->vfs_refs++;
-      reply_node(req->rcvid, ex);
-      return;
+      xv6_fill_node(ex, out);
+      return FS_OK;
     }
     xi_release_temp(ex);
-    reply_status(req->rcvid, -1);
-    return;
+    return FS_ERR_EXIST;
   }
 
   // Reserve in-memory tracking slot BEFORE mutating on-disk state.
   struct xv6_inode *xi = xi_alloc_slot();
-  if(xi == 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  if(xi == 0)
+    return FS_ERR_NOMEM;
 
   if(xv6_log_begin(&xlog) < 0){
     xi_free_slot(xi);
-    reply_status(req->rcvid, -1);
-    return;
+    return FS_ERR_IO;
   }
 
   uint new_inum = 0;
@@ -847,8 +755,7 @@ handle_create_common(const struct ipc_request_msg *req,
       xlog.err = 1;
       xv6_tx_end();
       xi_free_slot(xi);
-      reply_status(req->rcvid, -1);
-      return;
+      return FS_ERR_IO;
     }
     struct dinode *dip = (struct dinode *)bp->data + (inum % IPB);
     if(dip->type == 0){
@@ -863,8 +770,7 @@ handle_create_common(const struct ipc_request_msg *req,
         xlog.err = 1;
         xv6_tx_end();
         xi_free_slot(xi);
-        reply_status(req->rcvid, -1);
-        return;
+        return FS_ERR_IO;
       }
       new_inum = inum;
       break;
@@ -877,8 +783,7 @@ handle_create_common(const struct ipc_request_msg *req,
     xv6_tx_end();
     xi_free_slot(xi);
     console_log_str("ialloc: no inodes\n");
-    reply_status(req->rcvid, -1);
-    return;
+    return FS_ERR_NOSPC;
   }
 
   xi->inum = new_inum;
@@ -914,61 +819,74 @@ handle_create_common(const struct ipc_request_msg *req,
 
   if(xv6_tx_end() < 0){
     xi_free_slot(xi);
-    reply_status(req->rcvid, -1);
-    return;
+    return FS_ERR_IO;
   }
 
-  reply_node(req->rcvid, xi);
-  return;
+  xv6_fill_node(xi, out);
+  return FS_OK;
 
 fail:
   xlog.err = 1;
   xv6_tx_end();
   xi_free_slot(xi);
-  reply_status(req->rcvid, -1);
+  return FS_ERR_IO;
 }
 
-static void
-handle_unlink(const struct ipc_request_msg *req)
+static int
+xv6_op_create(void *ctx, uint dir_inum, const char *name, uint nlen,
+              short type, int open_existing, struct fs_node_info *out)
 {
-  struct xv6_inode *dp = xi_find_pinned((uint)req->data[0]);
-  if(dp == 0 || dp->type != T_DIR || dp->nlink < 1){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  (void)ctx;
+  return xv6_create_common(dir_inum, name, nlen, type, 0, 0, open_existing, out);
+}
+
+static int
+xv6_op_mknod(void *ctx, uint dir_inum, const char *name, uint nlen,
+             short major, short minor, struct fs_node_info *out)
+{
+  (void)ctx;
+  return xv6_create_common(dir_inum, name, nlen, T_DEVICE, major, minor, 0, out);
+}
+
+static int
+xv6_op_unlink(void *ctx, uint dir_inum, const char *raw_name, uint nlen)
+{
+  (void)ctx;
+  struct xv6_inode *dp = xi_find_pinned(dir_inum);
+  if(dp == 0)
+    return FS_ERR_BADF;
+  if(dp->type != T_DIR)
+    return FS_ERR_NOTDIR;
+  if(dp->nlink < 1)
+    return FS_ERR_NOENT;
 
   char name[DIRSIZ];
-  if(read_name_grant(req, name) < 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-  if(xv6_namecmp(name, ".") == 0 || xv6_namecmp(name, "..") == 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  xv6_copy_name(raw_name, nlen, name);
+  if(xv6_namecmp(name, ".") == 0 || xv6_namecmp(name, "..") == 0)
+    return FS_ERR_INVAL;
 
   uint off = 0;
   uint inum = xv6_dirlookup_inum(dp, name, &off);
-  if(inum == 0 || inum == dp->inum){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  if(inum == 0)
+    return FS_ERR_NOENT;
+  if(inum == dp->inum)
+    return FS_ERR_INVAL;
 
   struct xv6_inode *target = xi_load(inum, 0);
-  if(target == 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-  if(target->nlink < 1 || (target->type == T_DIR && !xv6_isdirempty(target))){
+  if(target == 0)
+    return FS_ERR_NOMEM;
+  if(target->nlink < 1){
     xi_release_temp(target);
-    reply_status(req->rcvid, -1);
-    return;
+    return FS_ERR_IO;
+  }
+  if(target->type == T_DIR && !xv6_isdirempty(target)){
+    xi_release_temp(target);
+    return FS_ERR_NOTEMPTY;
   }
 
   if(xv6_log_begin(&xlog) < 0){
     xi_release_temp(target);
-    reply_status(req->rcvid, -1);
-    return;
+    return FS_ERR_IO;
   }
 
   struct dirent de;
@@ -977,8 +895,7 @@ handle_unlink(const struct ipc_request_msg *req)
     xlog.err = 1;
     xv6_tx_end();
     xi_release_temp(target);
-    reply_status(req->rcvid, -1);
-    return;
+    return FS_ERR_IO;
   }
 
   if(target->type == T_DIR){
@@ -987,8 +904,7 @@ handle_unlink(const struct ipc_request_msg *req)
       xlog.err = 1;
       xv6_tx_end();
       xi_release_temp(target);
-      reply_status(req->rcvid, -1);
-      return;
+      return FS_ERR_IO;
     }
   }
 
@@ -997,14 +913,12 @@ handle_unlink(const struct ipc_request_msg *req)
     xlog.err = 1;
     xv6_tx_end();
     xi_release_temp(target);
-    reply_status(req->rcvid, -1);
-    return;
+    return FS_ERR_IO;
   }
 
   if(xv6_tx_end() < 0){
     xi_release_temp(target);
-    reply_status(req->rcvid, -1);
-    return;
+    return FS_ERR_IO;
   }
 
   // If no VFS vnode currently references target, reclaim its disk blocks now
@@ -1015,85 +929,62 @@ handle_unlink(const struct ipc_request_msg *req)
     xi_free_slot(target);
   }
 
-  reply_status(req->rcvid, 0);
+  return FS_OK;
 }
 
-static void
-handle_link(const struct ipc_request_msg *req)
+static int
+xv6_op_link(void *ctx, uint target_inum, uint dir_inum,
+            const char *raw_name, uint nlen)
 {
-  struct xv6_inode *target = xi_find_pinned((uint)req->data[0]);
-  struct xv6_inode *dp = xi_find_pinned((uint)req->data[1]);
-  if(target == 0 || dp == 0 ||
-     target->type == T_DIR || target->nlink < 1 ||
-     dp->type != T_DIR || dp->nlink < 1){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  (void)ctx;
+  struct xv6_inode *target = xi_find_pinned(target_inum);
+  struct xv6_inode *dp = xi_find_pinned(dir_inum);
+  if(target == 0 || dp == 0)
+    return FS_ERR_BADF;
+  if(target->type == T_DIR)
+    return FS_ERR_ISDIR;
+  if(dp->type != T_DIR)
+    return FS_ERR_NOTDIR;
+  if(target->nlink < 1 || dp->nlink < 1)
+    return FS_ERR_NOENT;
 
   char name[DIRSIZ];
-  if(read_name_grant(req, name) < 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  xv6_copy_name(raw_name, nlen, name);
 
-  if(xv6_log_begin(&xlog) < 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  if(xv6_log_begin(&xlog) < 0)
+    return FS_ERR_IO;
 
   target->nlink++;
   if(xv6_iupdate(target) < 0){
     xlog.err = 1;
     xv6_tx_end();
-    reply_status(req->rcvid, -1);
-    return;
+    return FS_ERR_IO;
   }
 
   if(xv6_dirlink_tx(dp, name, target->inum) < 0){
     xlog.err = 1;
     xv6_tx_end();
-    reply_status(req->rcvid, -1);
-    return;
+    return FS_ERR_EXIST;
   }
 
-  if(xv6_tx_end() < 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  if(xv6_tx_end() < 0)
+    return FS_ERR_IO;
 
-  reply_status(req->rcvid, 0);
+  return FS_OK;
 }
 
-static void
-handle_read_common(const struct ipc_request_msg *req, int is_readdir)
+static int
+xv6_read_common(uint64 rcvid, uint inum, uint *off_io, uint n, int is_readdir)
 {
-  struct xv6_inode *xi = xi_find_pinned((uint)req->data[0]);
-  if(xi == 0 || (is_readdir && xi->type != T_DIR)){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  struct xv6_inode *xi = xi_find_pinned(inum);
+  if(xi == 0)
+    return FS_ERR_BADF;
+  if(is_readdir && xi->type != T_DIR)
+    return FS_ERR_NOTDIR;
 
-  if(req->data[1] > 0xffffffffULL || req->data[2] > 0x7fffffffULL){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-  uint off = (uint)req->data[1];
-  uint n = (uint)req->data[2];
-
-  if(n > 0 && ((req->grant_flags[0] & IPC_GRANT_W) == 0 || req->grant_len[0] < n)){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-
-  struct ipc_reply_msg rep;
-  memset(&rep, 0, sizeof(rep));
-
-  if(off > xi->size || off + n < off){
-    rep.status = 0;
-    rep.data[0] = (uint64)off;
-    ipc_loop_reply(&srv_loop, req->rcvid, &rep);
-    return;
-  }
+  uint off = *off_io;
+  if(off > xi->size || off + n < off)
+    return 0;
   if(off + n > xi->size)
     n = xi->size - off;
 
@@ -1104,65 +995,61 @@ handle_read_common(const struct ipc_request_msg *req, int is_readdir)
     if(addr == 0)
       break;
     struct bbuf *bp = bcache_read(&bc, addr);
-    if(bp == 0){
-      reply_status(req->rcvid, -1);
-      return;
-    }
+    if(bp == 0)
+      return FS_ERR_IO;
     uint m = min_u(n - tot, BSIZE - (cur_off % BSIZE));
-    int rc = ipc_grant_write(req->rcvid, 0, tot, bp->data + (cur_off % BSIZE), m);
+    int rc = ipc_grant_write(rcvid, 0, tot, bp->data + (cur_off % BSIZE), m);
     bcache_relse(&bc, bp);
-    if(rc != EIPC_OK){
-      reply_status(req->rcvid, -1);
-      return;
-    }
+    if(rc != EIPC_OK)
+      return FS_ERR_INVAL;
     tot += m;
     cur_off += m;
   }
 
-  rep.status = (int)tot;
-  rep.data[0] = (uint64)cur_off;
-  ipc_loop_reply(&srv_loop, req->rcvid, &rep);
+  *off_io = cur_off;
+  return (int)tot;
 }
 
-static void
-handle_write(const struct ipc_request_msg *req)
+static int
+xv6_op_read(void *ctx, uint64 rcvid, uint inum, uint *off_io, uint n)
 {
-  struct xv6_inode *xi = xi_find_pinned((uint)req->data[0]);
-  if(xi == 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  (void)ctx;
+  return xv6_read_common(rcvid, inum, off_io, n, 0);
+}
 
-  if(req->data[1] > 0xffffffffULL || req->data[2] > 0x7fffffffULL){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-  uint off = (uint)req->data[1];
-  uint n = (uint)req->data[2];
+static int
+xv6_op_readdir(void *ctx, uint64 rcvid, uint inum, uint *off_io, uint n)
+{
+  (void)ctx;
+  return xv6_read_common(rcvid, inum, off_io, n, 1);
+}
 
-  if(n == 0){
-    reply_status(req->rcvid, 0);
-    return;
-  }
-  if((req->grant_flags[0] & IPC_GRANT_R) == 0 || req->grant_len[0] < n){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-  if(off > xi->size || off + n < off || off + n > MAXFILE * BSIZE){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+static int
+xv6_op_write(void *ctx, uint64 rcvid, uint inum, uint off, uint n)
+{
+  (void)ctx;
+  struct xv6_inode *xi = xi_find_pinned(inum);
+  if(xi == 0)
+    return FS_ERR_BADF;
+
+  if(n == 0)
+    return 0;
+  if(off > xi->size || off + n < off || off + n > MAXFILE * BSIZE)
+    return FS_ERR_INVAL;
 
   const uint max_tx = (uint)(((MAXOPBLOCKS - 1 - 1 - 2) / 2) * BSIZE);
   uint done = 0;
+  int last_err = FS_ERR_IO;
 
   while(done < n){
     uint n1 = n - done;
     if(n1 > max_tx)
       n1 = max_tx;
 
-    if(xv6_log_begin(&xlog) < 0)
+    if(xv6_log_begin(&xlog) < 0){
+      last_err = FS_ERR_IO;
       break;
+    }
 
     uint tot = 0;
     uint cur_off = off + done;
@@ -1172,21 +1059,27 @@ handle_write(const struct ipc_request_msg *req)
       uint m = min_u(n1 - tot, BSIZE - (cur_off % BSIZE));
       // Copy caller payload BEFORE allocating disk blocks so invalid user
       // buffers cannot leak or mutate disk blocks.
-      if(ipc_grant_read(req->rcvid, 0, io_buf, done + tot, m) != EIPC_OK){
+      if(ipc_grant_read(rcvid, 0, io_buf, done + tot, m) != EIPC_OK){
         copy_err = 1;
+        last_err = FS_ERR_INVAL;
         break;
       }
 
       uint addr = xv6_bmap(xi, cur_off / BSIZE, 1);
-      if(addr == 0)
+      if(addr == 0){
+        last_err = FS_ERR_NOSPC;
         break;
+      }
 
       struct bbuf *bp = bcache_read(&bc, addr);
-      if(bp == 0)
+      if(bp == 0){
+        last_err = FS_ERR_IO;
         break;
+      }
       memmove(bp->data + (cur_off % BSIZE), io_buf, m);
       if(xv6_log_write(&xlog, bp) < 0){
         bcache_relse(&bc, bp);
+        last_err = FS_ERR_IO;
         break;
       }
       bcache_relse(&bc, bp);
@@ -1200,65 +1093,60 @@ handle_write(const struct ipc_request_msg *req)
       if(xv6_iupdate(xi) < 0){
         xlog.err = 1;
         xv6_tx_end();
+        last_err = FS_ERR_IO;
         break;
       }
     }
 
-    if(xv6_tx_end() < 0)
+    if(xv6_tx_end() < 0){
+      last_err = FS_ERR_IO;
       break;
+    }
 
     done += tot;
     if(copy_err || tot != n1)
       break;
   }
 
-  reply_status(req->rcvid, (done > 0) ? (int)done : -1);
+  return (done > 0) ? (int)done : last_err;
 }
 
-static void
-handle_stat(const struct ipc_request_msg *req)
+static int
+xv6_op_stat(void *ctx, uint inum, struct fs_stat_info *out)
 {
-  struct xv6_inode *xi = xi_find_pinned((uint)req->data[0]);
-  if(xi == 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  (void)ctx;
+  struct xv6_inode *xi = xi_find_pinned(inum);
+  if(xi == 0)
+    return FS_ERR_BADF;
 
-  struct ipc_reply_msg rep;
-  memset(&rep, 0, sizeof(rep));
-  rep.status = 0;
-  rep.data[0] = (uint64)(ushort)xi->type;
-  rep.data[1] = (uint64)(ushort)xi->nlink;
-  rep.data[2] = (uint64)xi->size;
-  ipc_loop_reply(&srv_loop, req->rcvid, &rep);
+  out->type = xi->type;
+  out->nlink = xi->nlink;
+  out->size = (uint64)xi->size;
+  return FS_OK;
 }
 
-static void
-handle_trunc(const struct ipc_request_msg *req)
+static int
+xv6_op_trunc(void *ctx, uint inum)
 {
-  struct xv6_inode *xi = xi_find_pinned((uint)req->data[0]);
-  if(xi == 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  (void)ctx;
+  struct xv6_inode *xi = xi_find_pinned(inum);
+  if(xi == 0)
+    return FS_ERR_BADF;
 
-  if(xv6_log_begin(&xlog) < 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  if(xv6_log_begin(&xlog) < 0)
+    return FS_ERR_IO;
   int rc = xv6_itrunc_tx(xi);
   if(rc < 0)
     xlog.err = 1;
   if(xv6_tx_end() < 0)
-    rc = -1;
-  reply_status(req->rcvid, rc);
+    return FS_ERR_IO;
+  return (rc < 0) ? FS_ERR_IO : FS_OK;
 }
 
 static void
-handle_forget(const struct ipc_request_msg *req)
+xv6_op_forget(void *ctx, uint inum, uint64 nlookup)
 {
-  uint inum = (uint)req->data[0];
-  uint64 nlookup = req->data[1];
+  (void)ctx;
   struct xv6_inode *xi = xi_find(inum);
   if(xi != 0 && nlookup > 0){
     if(nlookup >= xi->vfs_refs)
@@ -1272,8 +1160,24 @@ handle_forget(const struct ipc_request_msg *req)
       xi_free_slot(xi);
     }
   }
-  reply_status(req->rcvid, 0);
 }
+
+static const struct fs_ops xv6_ops = {
+  .teardown = xv6_op_teardown,
+  .mount    = xv6_op_mount,
+  .unmount  = 0,
+  .lookup   = xv6_op_lookup,
+  .create   = xv6_op_create,
+  .mknod    = xv6_op_mknod,
+  .unlink   = xv6_op_unlink,
+  .link     = xv6_op_link,
+  .read     = xv6_op_read,
+  .readdir  = xv6_op_readdir,
+  .write    = xv6_op_write,
+  .stat     = xv6_op_stat,
+  .trunc    = xv6_op_trunc,
+  .forget   = xv6_op_forget,
+};
 
 int
 main(int argc, char *argv[])
@@ -1281,80 +1185,13 @@ main(int argc, char *argv[])
   if(argc < 3)
     exit(1);
 
-  recv_cap = atoi(argv[1]);
+  int recv_cap = atoi(argv[1]);
   blk_cap = atoi(argv[2]);
   if(argc >= 4)
     console_cap = atoi(argv[3]);
 
-  ipc_loop_init(&srv_loop, recv_cap);
-  struct ipc_request_msg req;
-  while(ipc_loop_next(&srv_loop, &req) == EIPC_OK){
-    if(req.tag == IPC_TAG_NOTIFY)
-      continue;
-    if(req.rcvid == 0)
-      continue;
-
-    if(req.tag == FS_OP_PING){
-      reply_status(req.rcvid, 0);
-      continue;
-    }
-    if(req.tag == FS_OP_MOUNT){
-      handle_mount(&req);
-      continue;
-    }
-    if(req.tag < FS_OP_UNMOUNT || req.tag > FS_OP_FORGET){
-      reply_status(req.rcvid, EIPC_INVAL);
-      continue;
-    }
-
-    int src = check_session(&req);
-    if(src < 0){
-      reply_status(req.rcvid, (req.tag == FS_OP_FORGET) ? 0 : src);
-      continue;
-    }
-
-    switch(req.tag){
-    case FS_OP_UNMOUNT:
-      reply_status(req.rcvid, -1);
-      break;
-    case FS_OP_LOOKUP:
-      handle_lookup(&req);
-      break;
-    case FS_OP_CREATE:
-      handle_create_common(&req, (short)req.data[1], 0, 0, (int)req.data[2]);
-      break;
-    case FS_OP_MKNOD:
-      handle_create_common(&req, T_DEVICE, (short)req.data[1], (short)req.data[2], 0);
-      break;
-    case FS_OP_UNLINK:
-      handle_unlink(&req);
-      break;
-    case FS_OP_LINK:
-      handle_link(&req);
-      break;
-    case FS_OP_READ:
-      handle_read_common(&req, 0);
-      break;
-    case FS_OP_READDIR:
-      handle_read_common(&req, 1);
-      break;
-    case FS_OP_WRITE:
-      handle_write(&req);
-      break;
-    case FS_OP_STAT:
-      handle_stat(&req);
-      break;
-    case FS_OP_TRUNC:
-      handle_trunc(&req);
-      break;
-    case FS_OP_FORGET:
-      handle_forget(&req);
-      break;
-    default:
-      reply_status(req.rcvid, EIPC_INVAL);
-      break;
-    }
-  }
-
+  if(fs_server_init(&fs_srv, recv_cap, blk_cap, &xv6_ops, 0) < 0)
+    exit(1);
+  fs_server_run(&fs_srv);
   exit(0);
 }

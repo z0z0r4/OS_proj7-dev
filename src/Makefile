@@ -225,9 +225,9 @@ $(BUILD)/$U/_bcachetest: $(BUILD)/$U/bcachetest.o $(BCACHE_LIB) $(ULIB) $(USER_L
 	$(OBJDUMP) -S $@ > $(BUILD)/$U/bcachetest.asm
 	$(OBJDUMP) -t $@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $(BUILD)/$U/bcachetest.sym
 
-$(BUILD)/$U/_xv6fsd: $(BUILD)/$U/xv6fsd.o $(BUILD)/$U/xv6fs_log.o $(BCACHE_LIB) $(ULIB) $(USER_LD)
+$(BUILD)/$U/_xv6fsd: $(BUILD)/$U/xv6fsd.o $(BUILD)/$U/xv6fs_log.o $(FS_SERVER_LIB) $(BCACHE_LIB) $(ULIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(LD) $(LDFLAGS) -T $(USER_LD) -o $@ $(BUILD)/$U/xv6fsd.o $(BUILD)/$U/xv6fs_log.o $(BCACHE_LIB) $(ULIB)
+	$(LD) $(LDFLAGS) -T $(USER_LD) -o $@ $(BUILD)/$U/xv6fsd.o $(BUILD)/$U/xv6fs_log.o $(FS_SERVER_LIB) $(BCACHE_LIB) $(ULIB)
 	$(OBJDUMP) -S $@ > $(BUILD)/$U/xv6fsd.asm
 	$(OBJDUMP) -t $@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $(BUILD)/$U/xv6fsd.sym
 
