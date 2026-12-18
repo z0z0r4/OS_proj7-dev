@@ -102,6 +102,12 @@ test_ext2d_recovery(void)
 
   wait_restart("ext2d", old_pid);
 
+  // Child mount /mnt/sub (fat32d) remains reachable by parent vnode object
+  // identity even while parent /mnt (ext2d) is unmounted/stale after restart.
+  write_and_verify("/mnt/sub/NESTED.TXT", "FAT32_CHILD_REACHABLE");
+  if(unlink("/mnt/sub/NESTED.TXT") < 0)
+    fail("unlink nested /mnt/sub probe failed");
+
   // Parent /mnt cannot unmount while child /mnt/sub is still mounted, yet
   // /mnt/sub MUST unmount cleanly even though parent ext2d restarted (AUD-12).
   if(umount("/mnt") >= 0)

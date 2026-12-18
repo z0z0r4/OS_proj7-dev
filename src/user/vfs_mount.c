@@ -101,6 +101,27 @@ vfs_mounted_root(struct vnode *vp)
   return 0;
 }
 
+static struct mount *
+vfs_child_mount_by_name(const struct vnode *dp, const char *name)
+{
+  if(dp == 0 || name == 0 || name[0] == '\0' ||
+     namecmp(name, ".") == 0 || namecmp(name, "..") == 0)
+    return 0;
+  if(dp->mnt != 0 && dp->mnt_gen != dp->mnt->gen)
+    return 0;
+  for(int i = 1; i < NMOUNT; i++){
+    struct mount *mnt = &mtable[i];
+    if(mnt->state == MOUNTED &&
+       mnt->parent != 0 &&
+       mnt->mountpoint != 0 &&
+       mnt->parent->dev == dp->dev &&
+       mnt->parent->inum == dp->inum &&
+       namecmp(mnt->mp_name, name) == 0)
+      return mnt;
+  }
+  return 0;
+}
+
 struct vnode *
 vfs_lookup(struct vnode *dp, const char *name)
 {
@@ -115,6 +136,10 @@ vfs_lookup(struct vnode *dp, const char *name)
         return vdup(mnt->parent);
     }
   }
+
+  struct mount *cmnt = vfs_child_mount_by_name(dp, name);
+  if(cmnt != 0)
+    return vdup(cmnt->mountpoint);
 
   return fs_lookup(dp, name);
 }
@@ -301,121 +326,6 @@ vfs_has_child_mount(struct mount *mnt)
   return 0;
 }
 
-static int
-subpath_apply(char *subpath, const char *name)
-{
-  if(name[0] == '.' && name[1] == '\0')
-    return 0;
-  if(name[0] == '.' && name[1] == '.' && name[2] == '\0'){
-    if(subpath[0] == '\0')
-      return -1;
-    int last_slash = -1;
-    for(int i = 0; subpath[i] != '\0'; i++){
-      if(subpath[i] == '/')
-        last_slash = i;
-    }
-    if(last_slash < 0)
-      subpath[0] = '\0';
-    else
-      subpath[last_slash] = '\0';
-    return 0;
-  }
-
-  int slen = 0;
-  while(subpath[slen] != '\0')
-    slen++;
-  int nlen = 0;
-  while(nlen < MAXPATH - 1 && name[nlen] != '\0')
-    nlen++;
-  if(nlen == 0 || slen + (slen > 0 ? 1 : 0) + nlen + 1 > MAXPATH)
-    return -1;
-  if(slen > 0)
-    subpath[slen++] = '/';
-  memmove(subpath + slen, name, (uint)nlen);
-  subpath[slen + nlen] = '\0';
-  return 0;
-}
-
-static int
-vfs_resolve_subpath(int pid, char *path, int allow_dead_tail,
-                    struct mount **mnt_out, char *subpath_out)
-{
-  *mnt_out = 0;
-  subpath_out[0] = '\0';
-
-  struct vnode *vp;
-  if(*path == '/'){
-    vp = vfs_root();
-  } else {
-    struct vfs_proc *pr = find_or_alloc_proc(pid);
-    vp = (pr != 0 && pr->cwd != 0) ? vdup(pr->cwd) : vfs_root();
-  }
-  if(vp == 0)
-    return -1;
-
-  int valid = (vp->mnt != 0 && vp == vp->mnt->root);
-  struct mount *base_mnt = valid ? vp->mnt : 0;
-  char elem[FS_MAXNAME + 1];
-  int too_long = 0;
-
-  while((path = skipelem(path, elem, &too_long)) != 0){
-    if(vp->type != T_DIR){
-      vput(vp);
-      return -1;
-    }
-    struct vnode *next = vfs_lookup(vp, elem);
-    if(next == 0){
-      if(!allow_dead_tail || !valid || base_mnt == 0 || base_mnt == &mtable[0]){
-        vput(vp);
-        return -1;
-      }
-      if(subpath_apply(subpath_out, elem) < 0){
-        vput(vp);
-        return -1;
-      }
-      while((path = skipelem(path, elem, &too_long)) != 0){
-        if(subpath_apply(subpath_out, elem) < 0){
-          vput(vp);
-          return -1;
-        }
-      }
-      vput(vp);
-      if(too_long || subpath_out[0] == '\0')
-        return -1;
-      *mnt_out = base_mnt;
-      return 0;
-    }
-
-    if(namecmp(elem, "..") == 0 && vp->mnt != 0 && vp == vp->mnt->root){
-      valid = (next->mnt != 0 && next == next->mnt->root);
-      base_mnt = valid ? next->mnt : 0;
-      subpath_out[0] = '\0';
-    } else if(valid){
-      if(subpath_apply(subpath_out, elem) < 0)
-        valid = 0;
-    }
-
-    vput(vp);
-    if(*path != '\0'){
-      struct vnode *mroot = vfs_mounted_root(next);
-      if(mroot != 0){
-        vput(next);
-        next = mroot;
-        valid = 1;
-        base_mnt = next->mnt;
-        subpath_out[0] = '\0';
-      }
-    }
-    vp = next;
-  }
-
-  vput(vp);
-  if(too_long || !valid || base_mnt == 0 || subpath_out[0] == '\0')
-    return -1;
-  *mnt_out = base_mnt;
-  return 0;
-}
-
 int
 vfs_do_mount(int pid, char *fstype_str, char *path, int dev)
 {
@@ -490,13 +400,6 @@ vfs_do_mount(int pid, char *fstype_str, char *path, int dev)
   mnt->mountpoint = mp;
   mnt->parent = parent;
   memmove(mnt->mp_name, name, fs_namelen(name) + 1);
-  {
-    struct mount *sub_mnt = 0;
-    char subpath[MAXPATH];
-    if(vfs_resolve_subpath(pid, path, 0, &sub_mnt, subpath) == 0 &&
-       sub_mnt == parent->mnt)
-      memmove(mnt->mp_subpath, subpath, MAXPATH);
-  }
   mnt->state = MOUNTING;
 
   if(fs_mount_volume(mnt) < 0 || mnt->root == 0){
@@ -518,51 +421,21 @@ vfs_do_umount(int pid, char *path)
 
   char name[MAXPATH];
   struct vnode *parent = vfs_nameiparent(pid, path, name);
+  if(parent == 0)
+    return -1;
+  if(namecmp(name, ".") == 0 || namecmp(name, "..") == 0){
+    vput(parent);
+    return -1;
+  }
+
+  struct mount *mnt = vfs_child_mount_by_name(parent, name);
   struct vnode *mp = 0;
-  struct mount *mnt = 0;
-
-  if(parent != 0){
-    if(namecmp(name, ".") == 0 || namecmp(name, "..") == 0){
-      vput(parent);
-      return -1;
-    }
-
+  if(mnt == 0){
     mp = vfs_lookup(parent, name);
-    if(mp != 0){
-      for(int i = 1; i < NMOUNT; i++){
-        if(mtable[i].state == MOUNTED &&
-           mtable[i].mountpoint != 0 &&
-           mtable[i].mountpoint->dev == mp->dev &&
-           mtable[i].mountpoint->inum == mp->inum){
-          mnt = &mtable[i];
-          break;
-        }
-      }
-    } else {
-      for(int i = 1; i < NMOUNT; i++){
-        if(mtable[i].state == MOUNTED &&
-           mtable[i].parent == parent &&
-           namecmp(mtable[i].mp_name, name) == 0){
-          mnt = &mtable[i];
-          break;
-        }
-      }
-    }
-  } else {
-    struct mount *dead_mnt = 0;
-    char subpath[MAXPATH];
-    if(vfs_resolve_subpath(pid, path, 1, &dead_mnt, subpath) == 0){
-      for(int i = 1; i < NMOUNT; i++){
-        if(mtable[i].state == MOUNTED &&
-           mtable[i].parent != 0 &&
-           mtable[i].parent->mnt == dead_mnt &&
-           mtable[i].mp_subpath[0] != '\0' &&
-           vfs_strncmp(mtable[i].mp_subpath, subpath, MAXPATH) == 0){
-          mnt = &mtable[i];
-          break;
-        }
-      }
-    }
+    if(mp != 0)
+      mnt = vfs_mountpoint(mp);
+    if(mnt != 0 && mnt->state != MOUNTED)
+      mnt = 0;
   }
 
   if(mnt == 0 || mnt->root == 0 || vfs_has_child_mount(mnt)){

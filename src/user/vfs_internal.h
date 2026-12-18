@@ -70,7 +70,6 @@ struct mount {
   struct vnode    *parent;
   struct vnode    *root;
   char             mp_name[FS_MAXNAME + 1];
-  char             mp_subpath[MAXPATH];
 };
 
 enum vf_type {
