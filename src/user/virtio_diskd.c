@@ -930,7 +930,9 @@ resolve_volume(uint64 badge, uint64 *base_out, uint64 *size_out)
   uint64 base = 0;
   uint64 size = 0;
 
-  if(badge == BLK_VOL_RAW){
+  if(badge == 0){
+    return EIPC_PERM;
+  } else if(badge == BLK_VOL_RAW){
     base = 0;
     size = disk_blocks;
   } else if(badge == BLK_VOL_XV6){

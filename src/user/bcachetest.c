@@ -470,6 +470,12 @@ mock_blk_server(int srv_cap)
       exit(2);
 
     memset(&rep, 0, sizeof(rep));
+    if(req.badge == 0){
+      rep.status = EIPC_PERM;
+      if(ipc_reply(req.rcvid, &rep) != EIPC_OK)
+        exit(7);
+      continue;
+    }
     if(req.tag == BLK_OP_READ){
       uint64 blk = req.data[0];
       uint64 nblks = req.data[1];
@@ -537,6 +543,9 @@ test_ipc_backend(void)
   int cli_cap = ipc_cap_mint(ep, CAP_W, BLK_VOL_RAW);
   if(cli_cap < 0)
     fail("ipc_cap_mint cli_cap failed");
+  int unbadged_cap = ipc_cap_mint(ep, CAP_W, 0);
+  if(unbadged_cap < 0)
+    fail("ipc_cap_mint unbadged_cap failed");
 
   int boot_raw = ipc_ep_create();
   if(boot_raw < 0)
@@ -552,6 +561,7 @@ test_ipc_backend(void)
     fail("fork failed");
   if(pid == 0){
     ipc_close(cli_cap);
+    ipc_close(unbadged_cap);
     struct ipc_request_msg hreq;
     struct ipc_reply_msg hrep;
     memset(&hreq, 0, sizeof(hreq));
@@ -578,6 +588,14 @@ test_ipc_backend(void)
   if(ipc_reply(hreq.rcvid, &hrep) != EIPC_OK)
     fail("boot_srv handshake reply failed");
   ipc_close(boot_srv);
+
+  // Unbadged (badge == 0) CAP_W must be rejected for disk I/O.
+  struct bcache bad_bc;
+  if(bcache_init(&bad_bc, g_bufs, CACHE_SLOTS, unbadged_cap) != 0)
+    fail("unbadged bcache_init failed");
+  if(bcache_read(&bad_bc, 0) != 0)
+    fail("unbadged badge==0 disk read unexpectedly succeeded");
+  ipc_close(unbadged_cap);
 
   // Parent acts as FS service using bcache_init(..., cli_cap).
 
