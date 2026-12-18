@@ -180,6 +180,8 @@ fs_namelen(const char *name)
 int           fs_cap_for(enum fs_type fstype);
 int           vp_is_live(const struct vnode *vp);
 struct vnode *vget(struct mount *mnt, uint inum);
+struct vnode *fs_attach(struct mount *mnt, uint inum, short type,
+                        short major, short minor);
 struct vnode *vdup(struct vnode *vp);
 void          vput(struct vnode *vp);
 void          vnode_purge_inactive_mount(struct mount *mnt, int send_forget);

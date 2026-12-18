@@ -35,18 +35,77 @@ int
 vfs_remount_root(void)
 {
   struct mount *root = &mtable[0];
+  int cap = fs_cap_for(FS_XV6);
+  if(cap < 0)
+    return -1;
+
+  struct ipc_request_msg req;
+  struct ipc_reply_msg rep;
+  memset(&req, 0, sizeof(req));
+  memset(&rep, 0, sizeof(rep));
+  req.tag = FS_OP_MOUNT;
+  req.data[0] = (uint64)ROOTDEV;
+
+  if(ipc_call(cap, &req, &rep) != EIPC_OK){
+    vfs_mark_root_stale();
+    return -1;
+  }
+  if(rep.status == FS_ERR_BUSY &&
+     root->state == MOUNTED && root->root != 0){
+    return 0;
+  }
+  if(rep.status != 0){
+    vfs_mark_root_stale();
+    return -1;
+  }
+
+  struct vnode *old_root = root->root;
+  root->root = 0;
   vnode_purge_inactive_mount(root, 0);
+
   root->state = MOUNTING;
   root->fstype = FS_XV6;
   root->dev = ROOTDEV;
   root->gen = ++mount_gen_seq;
 
-  if(fs_mount_volume(root) < 0 || root->root == 0){
+  struct vnode *new_root = fs_attach(root, (uint)rep.data[0],
+                                     (short)rep.data[1], (short)rep.data[2],
+                                     (short)rep.data[3]);
+  if(new_root == 0){
+    root->root = old_root;
     root->state = MOUNT_FREE;
     return -1;
   }
 
+  root->root = new_root;
   root->state = MOUNTED;
+
+  for(int i = 0; i < NPROC; i++){
+    if(procs[i].used && procs[i].cwd != 0 &&
+       procs[i].cwd->mnt == root &&
+       procs[i].cwd->inum == new_root->inum &&
+       procs[i].cwd != new_root){
+      struct vnode *prev = procs[i].cwd;
+      procs[i].cwd = vdup(new_root);
+      vput(prev);
+    }
+  }
+
+  for(int i = 1; i < NMOUNT; i++){
+    if(mtable[i].state != MOUNT_FREE && mtable[i].parent != 0 &&
+       mtable[i].parent->mnt == root &&
+       mtable[i].parent->inum == new_root->inum &&
+       mtable[i].parent != new_root){
+      struct vnode *prev = mtable[i].parent;
+      mtable[i].parent = vdup(new_root);
+      vput(prev);
+    }
+  }
+
+  if(old_root != 0){
+    old_root->nocache = 1;
+    vput(old_root);
+  }
   return 0;
 }
 
@@ -176,7 +235,12 @@ namex(int pid, char *path, int nameiparent, char *name)
     vp = vfs_root();
   } else {
     struct vfs_proc *pr = find_or_alloc_proc(pid);
-    vp = (pr != 0 && pr->cwd != 0) ? vdup(pr->cwd) : vfs_root();
+    if(pr == 0 || pr->cwd == 0 ||
+       (pr->cwd->mnt == &mtable[0] && mtable[0].root != 0 &&
+        pr->cwd->inum == mtable[0].root->inum && !vp_is_live(pr->cwd)))
+      vp = vfs_root();
+    else
+      vp = vdup(pr->cwd);
   }
   if(vp == 0)
     return 0;
@@ -210,12 +274,6 @@ namex(int pid, char *path, int nameiparent, char *name)
   if(nameiparent){
     vput(vp);
     return 0;
-  }
-  if(vp == mtable[0].root && mtable[0].state != MOUNTED){
-    if(vfs_remount_root() < 0){
-      vput(vp);
-      return 0;
-    }
   }
   if(!vp_is_live(vp)){
     vput(vp);

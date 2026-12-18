@@ -26,7 +26,8 @@
 #define VFS_OP_GETDENTS       16
 #define VFS_OP_STAT           17
 
-// Async notification bit sent by consoled -> vfsd when console input arrives
-#define VFS_NOTIFY_CONSOLE_RX (1ULL << 0)
+// Async notification bits delivered to vfsd via CAP_N
+#define VFS_NOTIFY_CONSOLE_RX   (1ULL << 0)
+#define VFS_NOTIFY_ROOT_RESTART (1ULL << 1)
 
 #endif // _ABI_VFS_ABI_H_

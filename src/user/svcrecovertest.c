@@ -230,7 +230,11 @@ test_xv6fsd_recovery(void)
   if(stale_fd < 0)
     fail("open stale_fd failed");
 
-  // Mid-stream root directory FD (vf->off > 0) must also fail across crash.
+  // Pre-crash root directory FDs (both at off == 0 and mid-stream off > 0)
+  // must fail honestly across crash without silent FD resurrection.
+  int idle_root_fd = open("/", O_RDONLY);
+  if(idle_root_fd < 0)
+    fail("open idle_root_fd failed");
   int half_root_fd = open("/", O_RDONLY);
   uchar dbuf[32];
   if(half_root_fd < 0 || getdents(half_root_fd, dbuf, sizeof(dbuf)) <= 0)
@@ -259,6 +263,7 @@ test_xv6fsd_recovery(void)
     close(p2c[1]);
     close(c2p[0]);
     close(stale_fd);
+    close(idle_root_fd);
     close(half_root_fd);
     close(orphan_fd);
     if(chdir("/rec_xv6_sub") < 0)
@@ -323,6 +328,10 @@ test_xv6fsd_recovery(void)
      write(orphan_fd, "X", 1) >= 0 ||
      fstat(orphan_fd, &cst) >= 0)
     fail("pre-crash orphan_fd I/O unexpectedly succeeded");
+  if(getdents(idle_root_fd, dbuf, sizeof(dbuf)) >= 0 ||
+     fstat(idle_root_fd, &cst) >= 0 ||
+     close(idle_root_fd) < 0)
+    fail("pre-crash idle root directory FD (off == 0) unexpectedly resurrected");
   if(getdents(half_root_fd, dbuf, sizeof(dbuf)) >= 0 ||
      fstat(half_root_fd, &cst) >= 0 ||
      close(half_root_fd) < 0)

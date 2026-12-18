@@ -56,17 +56,11 @@ extract_path_grant(const struct ipc_request_msg *req, int gslot,
 // ---- VFS request handlers ----
 
 static int
-vfile_inode_ok(struct vfs_file *vf)
+vfile_inode_ok(const struct vfs_file *vf)
 {
-  if(vf == 0 || vf->vp == 0)
-    return 0;
-  if(vf->mnt_gen != vf->vp->mnt_gen){
-    if(vf->vp == mtable[0].root && vf->off == 0 && vp_is_live(vf->vp))
-      vf->mnt_gen = vf->vp->mnt_gen;
-    else
-      return 0;
-  }
-  return 1;
+  return vf != 0 && vf->vp != 0 &&
+         vp_is_live(vf->vp) &&
+         vf->mnt_gen == vf->vp->mnt_gen;
 }
 
 static int
@@ -724,6 +718,8 @@ main(int argc, char *argv[])
   struct ipc_request_msg req;
   while(ipc_loop_next(&vfs_srv_loop, &req) == EIPC_OK){
     if(req.tag == IPC_TAG_NOTIFY){
+      if(req.notify & VFS_NOTIFY_ROOT_RESTART)
+        (void)vfs_remount_root();
       if(req.notify & VFS_NOTIFY_CONSOLE_RX)
         pump_console_waiters();
       continue;

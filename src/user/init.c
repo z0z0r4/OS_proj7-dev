@@ -77,15 +77,21 @@ static int uart_irq;
 static int blk_irq;
 
 static void
-notify_vfs_console_change(void)
+notify_vfs(uint64 bits)
 {
   if(svc_eps[SVC_VFS] < 0)
     return;
   int ncap = ipc_cap_mint(svc_eps[SVC_VFS], CAP_N, 0);
   if(ncap >= 0){
-    ipc_notify(ncap, VFS_NOTIFY_CONSOLE_RX);
+    ipc_notify(ncap, bits);
     ipc_close(ncap);
   }
+}
+
+static void
+notify_vfs_console_change(void)
+{
+  notify_vfs(VFS_NOTIFY_CONSOLE_RX);
 }
 
 static void
@@ -644,6 +650,8 @@ recover_one_service(enum svc_id id)
     return;
   }
 
+  if(id == SVC_XV6FS && svc_pids[SVC_VFS] > 0)
+    notify_vfs(VFS_NOTIFY_ROOT_RESTART);
   if(id == SVC_VFS)
     reopen_init_stdio();
 
