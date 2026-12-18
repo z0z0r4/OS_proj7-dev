@@ -22,19 +22,25 @@ read_grant_cstr_slot(uint64 rcvid, int gslot, char *dst, uint32 max_len)
 {
   if(max_len == 0)
     return -1;
-  if(ipc_grant_read(rcvid, gslot, dst, 0, max_len) == EIPC_OK){
-    for(uint32 i = 0; i < max_len; i++){
-      if(dst[i] == '\0')
-        return 0;
-    }
-    return -1;
-  }
 
-  for(uint32 i = 0; i < max_len; i++){
-    if(ipc_grant_read(rcvid, gslot, &dst[i], i, 1) != EIPC_OK)
-      return -1;
-    if(dst[i] == '\0')
-      return 0;
+  uint32 off = 0;
+  uint32 step = 64;
+  while(off < max_len){
+    uint32 ask = max_len - off;
+    if(ask > step)
+      ask = step;
+
+    if(ipc_grant_read(rcvid, gslot, dst + off, off, ask) == EIPC_OK){
+      for(uint32 i = 0; i < ask; i++){
+        if(dst[off + i] == '\0')
+          return 0;
+      }
+      off += ask;
+    } else {
+      if(ask == 1)
+        return -1;
+      step = ask >> 1;
+    }
   }
   return -1;
 }
