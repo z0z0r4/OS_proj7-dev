@@ -10,6 +10,23 @@
 #include "user/user.h"
 #include "user/fs_server.h"
 
+uint
+fs_dirent_pack(void *dst, uint64 ino, uint8 type,
+               const char *name, uint namelen)
+{
+  if(namelen > FS_MAXNAME)
+    namelen = FS_MAXNAME;
+  uint reclen = FS_DIRENT_RECLEN(namelen);
+  memset(dst, 0, reclen);
+  struct fs_dirent *fde = (struct fs_dirent *)dst;
+  fde->ino = ino;
+  fde->reclen = (uint16)reclen;
+  fde->type = type;
+  fde->namelen = (uint8)namelen;
+  memmove(fde->name, name, namelen);
+  return reclen;
+}
+
 static void
 reply_status(struct fs_server *srv, uint64 rcvid, int status)
 {
@@ -184,12 +201,14 @@ static void
 dispatch_read_common(struct fs_server *srv, const struct ipc_request_msg *req,
                      int is_readdir)
 {
-  if(req->data[1] > 0xffffffffULL || req->data[2] > 0x7fffffffULL){
+  if(req->data[1] > 0xffffffffULL || req->data[2] > 0x7fffffffULL ||
+     (is_readdir && req->data[3] > 0xffffffffULL)){
     reply_status(srv, req->rcvid, FS_ERR_INVAL);
     return;
   }
   uint off = (uint)req->data[1];
   uint n = (uint)req->data[2];
+  uint max_entries = is_readdir ? (uint)req->data[3] : 0;
   if(n > 0 && ((req->grant_flags[0] & IPC_GRANT_W) == 0 || req->grant_len[0] < n)){
     reply_status(srv, req->rcvid, FS_ERR_INVAL);
     return;
@@ -201,7 +220,8 @@ dispatch_read_common(struct fs_server *srv, const struct ipc_request_msg *req,
       reply_status(srv, req->rcvid, FS_ERR_NOSYS);
       return;
     }
-    rc = srv->ops->readdir(srv->ctx, req->rcvid, (uint)req->data[0], &off, n);
+    rc = srv->ops->readdir(srv->ctx, req->rcvid, (uint)req->data[0],
+                           &off, n, max_entries);
   } else {
     if(srv->ops->read == 0){
       reply_status(srv, req->rcvid, FS_ERR_NOSYS);

@@ -54,6 +54,7 @@ static struct bcache bc;
 static struct xv6_log xlog;
 static struct xv6_inode itable[NINODE];
 static uchar io_buf[BSIZE];
+static uchar readdir_batch[BSIZE];
 static struct fs_server fs_srv;
 
 // ---- Direct consoled diagnostic logger (never uses CAP_VFSD) ----
@@ -974,13 +975,14 @@ xv6_op_link(void *ctx, uint target_inum, uint dir_inum,
 }
 
 static int
-xv6_read_common(uint64 rcvid, uint inum, uint *off_io, uint n, int is_readdir)
+xv6_op_read(void *ctx, uint64 rcvid, uint inum, uint *off_io, uint n)
 {
+  (void)ctx;
   struct xv6_inode *xi = xi_find_pinned(inum);
   if(xi == 0)
     return FS_ERR_BADF;
-  if(is_readdir && xi->type != T_DIR)
-    return FS_ERR_NOTDIR;
+  if(xi->type == T_DIR)
+    return FS_ERR_ISDIR;
 
   uint off = *off_io;
   if(off > xi->size || off + n < off)
@@ -1011,17 +1013,101 @@ xv6_read_common(uint64 rcvid, uint inum, uint *off_io, uint n, int is_readdir)
 }
 
 static int
-xv6_op_read(void *ctx, uint64 rcvid, uint inum, uint *off_io, uint n)
+xv6_readdir_flush(uint64 rcvid, uint *tot_io, uint *blen_io)
 {
-  (void)ctx;
-  return xv6_read_common(rcvid, inum, off_io, n, 0);
+  uint blen = *blen_io;
+  if(blen == 0)
+    return FS_OK;
+  if(ipc_grant_write(rcvid, 0, *tot_io, readdir_batch, blen) != EIPC_OK)
+    return FS_ERR_INVAL;
+  *tot_io += blen;
+  *blen_io = 0;
+  return FS_OK;
 }
 
 static int
-xv6_op_readdir(void *ctx, uint64 rcvid, uint inum, uint *off_io, uint n)
+xv6_op_readdir(void *ctx, uint64 rcvid, uint inum, uint *off_io,
+               uint n, uint max_entries)
 {
   (void)ctx;
-  return xv6_read_common(rcvid, inum, off_io, n, 1);
+  struct xv6_inode *xi = xi_find_pinned(inum);
+  if(xi == 0)
+    return FS_ERR_BADF;
+  if(xi->type != T_DIR)
+    return FS_ERR_NOTDIR;
+
+  uint cur = *off_io;
+  if(cur % sizeof(struct dirent) != 0)
+    return FS_ERR_INVAL;
+  if(n == 0 || cur >= xi->size)
+    return 0;
+
+  uint tot = 0;
+  uint blen = 0;
+  uint emitted = 0;
+  uint staged_off = cur;
+
+  while(cur < xi->size){
+    if(max_entries > 0 && emitted >= max_entries)
+      break;
+
+    struct dirent de;
+    int rr = xv6_read_local(xi, (uchar *)&de, cur, sizeof(de));
+    if(rr < 0){
+      if(blen > 0 && xv6_readdir_flush(rcvid, &tot, &blen) == FS_OK)
+        *off_io = staged_off;
+      return tot ? (int)tot : FS_ERR_IO;
+    }
+    if(rr < (int)sizeof(de))
+      break;
+
+    uint next_cur = cur + (uint)sizeof(de);
+    if(de.inum == 0){
+      cur = next_cur;
+      if(blen == 0 && tot == 0)
+        *off_io = cur;
+      continue;
+    }
+
+    uint nlen = 0;
+    while(nlen < DIRSIZ && de.name[nlen] != '\0')
+      nlen++;
+    if(nlen == 0){
+      cur = next_cur;
+      continue;
+    }
+
+    uint reclen = FS_DIRENT_RECLEN(nlen);
+    if(tot + blen + reclen > n){
+      if(blen > 0){
+        if(xv6_readdir_flush(rcvid, &tot, &blen) != FS_OK)
+          return tot ? (int)tot : FS_ERR_INVAL;
+        *off_io = staged_off;
+      }
+      return tot ? (int)tot : FS_ERR_INVAL;
+    }
+
+    if(blen + reclen > sizeof(readdir_batch)){
+      if(xv6_readdir_flush(rcvid, &tot, &blen) != FS_OK)
+        return tot ? (int)tot : FS_ERR_INVAL;
+      *off_io = staged_off;
+    }
+
+    blen += fs_dirent_pack(readdir_batch + blen, (uint64)de.inum, 0,
+                           de.name, nlen);
+    cur = next_cur;
+    staged_off = cur;
+    emitted++;
+  }
+
+  if(blen > 0){
+    if(xv6_readdir_flush(rcvid, &tot, &blen) != FS_OK)
+      return tot ? (int)tot : FS_ERR_INVAL;
+    *off_io = staged_off;
+  } else if(tot == 0){
+    *off_io = cur;
+  }
+  return (int)tot;
 }
 
 static int

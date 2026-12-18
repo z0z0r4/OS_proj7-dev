@@ -36,7 +36,7 @@ python3 "$ROOT_DIR/tests/runner/run_qemu_case.py" \
   --expect-count "fat32-two" 2 \
   --expect-count "fat-nested" 2 \
   --expect-count "fat32-lfn-ok" 3 \
-  --expect "longfilename.t" \
+  --expect "longfilename.txt 2 " \
   --expect "ShortLong.txt" \
   --expect-count "FAT32_DONE" 2 \
   --reject "panic:" \

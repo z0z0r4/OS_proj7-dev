@@ -82,6 +82,37 @@ read(int fd, void *buf, int n)
 }
 
 int
+getdents(int fd, void *buf, int n)
+{
+  if(fd < 0 || fd >= NOFILE || n < 0)
+    return -1;
+
+  struct ipc_request_msg req;
+  struct ipc_reply_msg resp;
+  struct ipc_grant grant;
+
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = VFS_OP_GETDENTS;
+  req.data[0] = (uint64)fd;
+  req.data[1] = (uint64)n;
+
+  if(n == 0){
+    if(ipc_call(CAP_VFSD, &req, &resp) != EIPC_OK)
+      return -1;
+    return resp.status;
+  }
+
+  grant.va = (uint64)buf;
+  grant.len = (uint32)n;
+  grant.flags = IPC_GRANT_W;
+
+  if(ipc_call_grant(CAP_VFSD, &req, &resp, &grant, 1) != EIPC_OK)
+    return -1;
+  return resp.status;
+}
+
+int
 write(int fd, const void *buf, int n)
 {
   if(fd < 0 || fd >= NOFILE || n < 0)

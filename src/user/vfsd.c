@@ -33,6 +33,7 @@
 #define STAGE_SZ    4096
 
 _Static_assert(CAP_VFSD < NOIPC, "CAP_VFSD must fit in NOIPC");
+_Static_assert(MAXPATH <= FS_MAXNAME + 1, "MAXPATH component must fit in FS_MAXNAME");
 
 enum fs_type {
   FS_NONE  = 0,
@@ -73,7 +74,7 @@ struct mount {
   struct vnode    *mountpoint;
   struct vnode    *parent;
   struct vnode    *root;
-  char             mp_name[DIRSIZ];
+  char             mp_name[MAXPATH];
   char             mp_subpath[MAXPATH];
   uint64           close_gen;
   uint64           last_drain_gen;
@@ -154,6 +155,7 @@ static uint64 wait_seq_gen;
 static uint64 exec_gen_seq;
 static uint64 mount_gen_seq;
 static uchar  fs_stage[STAGE_SZ];
+static struct dirent legacy_dirent_stage[64];
 
 static void pump_pipe(int pipe_id);
 static struct vnode *vfs_root(void);
@@ -177,7 +179,7 @@ vfs_strncmp(const char *p, const char *q, uint n)
 static int
 namecmp(const char *s, const char *t)
 {
-  return vfs_strncmp(s, t, DIRSIZ);
+  return vfs_strncmp(s, t, MAXPATH);
 }
 
 static uint32
@@ -186,7 +188,7 @@ fs_namelen(const char *name)
   if(name == 0)
     return 0;
   uint32 n = 0;
-  while(n < DIRSIZ && name[n] != '\0')
+  while(n < MAXPATH - 1 && name[n] != '\0')
     n++;
   return n;
 }
@@ -439,7 +441,7 @@ fs_read(struct vnode *vp, void *dst, uint off, uint n)
 }
 
 static int
-fs_readdir(struct vnode *vp, void *dst, uint *off, uint n)
+fs_readdir(struct vnode *vp, void *dst, uint *off, uint n, uint max_entries)
 {
   if(off == 0)
     return -1;
@@ -457,6 +459,7 @@ fs_readdir(struct vnode *vp, void *dst, uint *off, uint n)
   req.data[0] = (uint64)vp->inum;
   req.data[1] = (uint64)*off;
   req.data[2] = (uint64)n;
+  req.data[3] = (uint64)max_entries;
   g.va = (uint64)dst;
   g.len = n;
   g.flags = IPC_GRANT_W;
@@ -464,7 +467,7 @@ fs_readdir(struct vnode *vp, void *dst, uint *off, uint n)
   int st = (*off == 0)
     ? fs_call_root_retry(vp, &req, &rep, &g, 1)
     : fs_call_vnode(vp, &req, &rep, &g, 1);
-  if(st > 0)
+  if(st >= 0)
     *off = (uint)rep.data[0];
   return st;
 }
@@ -990,12 +993,10 @@ skipelem(char *path, char *name)
   while(*path != '/' && *path != 0)
     path++;
   int len = (int)(path - s);
-  if(len >= DIRSIZ){
-    memmove(name, s, DIRSIZ);
-  } else {
-    memmove(name, s, len);
-    name[len] = 0;
-  }
+  if(len >= MAXPATH)
+    len = MAXPATH - 1;
+  memmove(name, s, len);
+  name[len] = '\0';
   while(*path == '/')
     path++;
   return path;
@@ -1102,7 +1103,7 @@ namex(int pid, char *path, int nameiparent, char *name)
 static struct vnode *
 vfs_namei(int pid, char *path)
 {
-  char name[DIRSIZ];
+  char name[MAXPATH];
   return namex(pid, path, 0, name);
 }
 
@@ -1117,7 +1118,7 @@ vfs_create_path_ext(int pid, char *path, short type,
                     short major, short minor, int open_existing,
                     int open_gate, int *eagain_out)
 {
-  char name[DIRSIZ];
+  char name[MAXPATH];
   struct vnode *dp = namex_ext(pid, path, 1, name, open_gate, eagain_out);
   if(dp == 0)
     return 0;
@@ -1140,7 +1141,7 @@ vfs_create_path(int pid, char *path, short type,
 static int
 vfs_unlink_path(int pid, char *path)
 {
-  char name[DIRSIZ];
+  char name[MAXPATH];
   struct vnode *dp = vfs_nameiparent(pid, path, name);
   if(dp == 0)
     return -1;
@@ -1171,7 +1172,7 @@ vfs_unlink_path(int pid, char *path)
 static int
 vfs_link_path(int pid, char *oldpath, char *newpath)
 {
-  char name[DIRSIZ];
+  char name[MAXPATH];
   struct vnode *ip = vfs_namei(pid, oldpath);
   if(ip == 0)
     return -1;
@@ -1232,7 +1233,7 @@ subpath_apply(char *subpath, const char *name)
   while(subpath[slen] != '\0')
     slen++;
   int nlen = 0;
-  while(nlen < DIRSIZ && name[nlen] != '\0')
+  while(nlen < MAXPATH - 1 && name[nlen] != '\0')
     nlen++;
   if(nlen == 0 || slen + (slen > 0 ? 1 : 0) + nlen + 1 > MAXPATH)
     return -1;
@@ -1267,7 +1268,7 @@ vfs_resolve_subpath(int pid, char *path, int allow_dead_tail,
 
   int valid = (vp->mnt != 0 && vp == vp->mnt->root);
   struct mount *base_mnt = valid ? vp->mnt : 0;
-  char elem[DIRSIZ];
+  char elem[MAXPATH];
 
   while((path = skipelem(path, elem)) != 0){
     if(vp->type != T_DIR){
@@ -1340,7 +1341,7 @@ vfs_do_mount(int pid, char *fstype_str, char *path, int dev)
   if(path[0] == '/' && path[1] == '\0')
     return -1;
 
-  char name[DIRSIZ];
+  char name[MAXPATH];
   struct vnode *parent = vfs_nameiparent(pid, path, name);
   if(parent == 0)
     return -1;
@@ -1398,7 +1399,7 @@ vfs_do_mount(int pid, char *fstype_str, char *path, int dev)
   mnt->gen = ++mount_gen_seq;
   mnt->mountpoint = mp;
   mnt->parent = parent;
-  memmove(mnt->mp_name, name, DIRSIZ);
+  memmove(mnt->mp_name, name, fs_namelen(name) + 1);
   {
     struct mount *sub_mnt = 0;
     char subpath[MAXPATH];
@@ -1425,7 +1426,7 @@ vfs_do_umount(int pid, char *path)
   if(path == 0 || (path[0] == '/' && path[1] == '\0'))
     return -1;
 
-  char name[DIRSIZ];
+  char name[MAXPATH];
   struct vnode *parent = vfs_nameiparent(pid, path, name);
   struct vnode *mp = 0;
   struct mount *mnt = 0;
@@ -1811,7 +1812,7 @@ handle_open(const struct ipc_request_msg *req)
   if(omode & O_CREATE){
     vn = vfs_create_path_ext(pid, path, T_FILE, 0, 0, 1, 1, &eagain);
   } else {
-    char lname[DIRSIZ];
+    char lname[MAXPATH];
     vn = namex_ext(pid, path, 0, lname, 1, &eagain);
     if(vn != 0 && vn->type == T_DIR && omode != O_RDONLY){
       vput(vn);
@@ -1845,6 +1846,111 @@ handle_open(const struct ipc_request_msg *req)
   vf->writable = (omode & O_WRONLY) || (omode & O_RDWR);
 
   return fd;
+}
+
+// Legacy compatibility shim confined strictly to vfsd: adapts backend-neutral
+// struct fs_dirent records from FS_OP_READDIR into 16-byte xv6 struct dirent
+// entries for legacy callers (such as inherited usertests) calling read(dirfd).
+static int
+vfs_read_legacy_dirents(struct vfs_file *vf, uint64 rcvid, uint32 n)
+{
+  uint32 max_total = n / (uint32)sizeof(struct dirent);
+  if(max_total == 0)
+    return 0;
+
+  uint32 emitted_total = 0;
+  uint32 bytes_written = 0;
+  const uint32 stage_cap = (uint32)(sizeof(legacy_dirent_stage) / sizeof(legacy_dirent_stage[0]));
+
+  while(emitted_total < max_total){
+    uint32 want = max_total - emitted_total;
+    if(want > stage_cap)
+      want = stage_cap;
+
+    uint next_off = vf->off;
+    int r = fs_readdir(vf->vp, fs_stage, &next_off, STAGE_SZ, want);
+    if(r < 0 || !vfile_inode_ok(vf))
+      return (bytes_written > 0) ? (int)bytes_written : -1;
+    if(r == 0){
+      vf->off = next_off;
+      break;
+    }
+
+    uint32 pos = 0;
+    uint32 cnt = 0;
+    while(pos + FS_DIRENT_HDR_SIZE <= (uint32)r && cnt < want){
+      const struct fs_dirent *fde = (const struct fs_dirent *)(fs_stage + pos);
+      if(fde->reclen < FS_DIRENT_HDR_SIZE || pos + fde->reclen > (uint32)r)
+        break;
+      struct dirent *lde = &legacy_dirent_stage[cnt++];
+      memset(lde, 0, sizeof(*lde));
+      lde->inum = (ushort)fde->ino;
+      if(lde->inum == 0)
+        lde->inum = 1;
+      uint32 copy_len = fde->namelen < DIRSIZ ? fde->namelen : DIRSIZ;
+      if(FS_DIRENT_HDR_SIZE + copy_len > fde->reclen)
+        copy_len = fde->reclen - FS_DIRENT_HDR_SIZE;
+      memmove(lde->name, fde->name, copy_len);
+      pos += fde->reclen;
+    }
+    if(cnt == 0)
+      break;
+
+    uint32 out_bytes = cnt * (uint32)sizeof(struct dirent);
+    if(ipc_grant_write(rcvid, 0, bytes_written, legacy_dirent_stage, out_bytes) != EIPC_OK)
+      return (bytes_written > 0) ? (int)bytes_written : -1;
+    vf->off = next_off;
+    emitted_total += cnt;
+    bytes_written += out_bytes;
+  }
+  return (int)bytes_written;
+}
+
+static int
+handle_getdents(const struct ipc_request_msg *req)
+{
+  int fd = (int)req->data[0];
+  int n = (int)req->data[1];
+  if(fd < 0 || fd >= NOFILE || n < 0)
+    return -1;
+
+  struct vfs_proc *vp = find_proc(req->sender_pid);
+  if(vp == 0 || vp->ofile[fd] < 0)
+    return -1;
+
+  struct vfs_file *vf = &vfiles[vp->ofile[fd]];
+  if(!vf->readable || vf->type != VF_INODE || vf->vp == 0 || vf->vp->type != T_DIR)
+    return -1;
+  if(!vfile_inode_ok(vf))
+    return -1;
+  if(n == 0)
+    return 0;
+  if((req->grant_flags[0] & IPC_GRANT_W) == 0 || req->grant_len[0] < (uint32)n)
+    return -1;
+
+  uint32 total = 0;
+  while(total < (uint32)n){
+    uint32 chunk = (uint32)n - total;
+    if(chunk > STAGE_SZ)
+      chunk = STAGE_SZ;
+    if(chunk <= FS_DIRENT_HDR_SIZE)
+      break;
+
+    uint next_off = vf->off;
+    int r = fs_readdir(vf->vp, fs_stage, &next_off, chunk, 0);
+    if(r < 0 || !vfile_inode_ok(vf))
+      return (total > 0) ? (int)total : -1;
+    if(r == 0){
+      vf->off = next_off;
+      break;
+    }
+
+    if(ipc_grant_write(req->rcvid, 0, total, fs_stage, (uint32)r) != EIPC_OK)
+      return (total > 0) ? (int)total : -1;
+    vf->off = next_off;
+    total += (uint32)r;
+  }
+  return (int)total;
 }
 
 static int
@@ -1893,21 +1999,16 @@ handle_read(const struct ipc_request_msg *req)
   if(vf->type == VF_INODE && vf->vp != 0){
     if(!vfile_inode_ok(vf))
       return -1;
+    if(vf->vp->type == T_DIR)
+      return vfs_read_legacy_dirents(vf, req->rcvid, (uint32)n);
+
     uint32 total = 0;
     while(total < (uint32)n){
       uint32 chunk = (uint32)n - total;
       if(chunk > STAGE_SZ)
         chunk = STAGE_SZ;
 
-      uint next_off = vf->off;
-      int r;
-      if(vf->vp->type == T_DIR){
-        r = fs_readdir(vf->vp, fs_stage, &next_off, chunk);
-      } else {
-        r = fs_read(vf->vp, fs_stage, vf->off, chunk);
-        if(r > 0)
-          next_off = vf->off + (uint)r;
-      }
+      int r = fs_read(vf->vp, fs_stage, vf->off, chunk);
       if(r < 0 || !vfile_inode_ok(vf))
         return (total > 0) ? (int)total : -1;
       if(r == 0)
@@ -1915,7 +2016,7 @@ handle_read(const struct ipc_request_msg *req)
 
       if(ipc_grant_write(req->rcvid, 0, total, fs_stage, (uint32)r) != EIPC_OK)
         return (total > 0) ? (int)total : -1;
-      vf->off = next_off;
+      vf->off += (uint)r;
       total += (uint32)r;
       if((uint32)r < chunk)
         break;
@@ -2495,6 +2596,9 @@ main(int argc, char *argv[])
       break;
     case VFS_OP_UMOUNT:
       status = handle_umount(&req);
+      break;
+    case VFS_OP_GETDENTS:
+      status = handle_getdents(&req);
       break;
     case EXEC_OP_OPEN:
       status = handle_exec_open(&req, &d0);

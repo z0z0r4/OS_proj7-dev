@@ -1,26 +1,31 @@
 #include "kernel/types.h"
 #include "include/stat.h"
+#include "abi/fs_abi.h"
 #include "user/user.h"
-#include "include/fs.h"
 #include "include/fcntl.h"
+
+#define LS_COL_WIDTH 14
+
+static char dent_buf[1024];
 
 char*
 fmtname(char *path)
 {
-  static char buf[DIRSIZ+1];
+  static char buf[LS_COL_WIDTH + 1];
   char *p;
 
   // Find first character after last slash.
-  for(p=path+strlen(path); p >= path && *p != '/'; p--)
+  for(p = path + strlen(path); p >= path && *p != '/'; p--)
     ;
   p++;
 
-  // Return blank-padded name.
-  if(strlen(p) >= DIRSIZ)
+  // Return blank-padded name for short entries, full name for longer entries.
+  uint len = strlen(p);
+  if(len >= LS_COL_WIDTH)
     return p;
-  memmove(buf, p, strlen(p));
-  memset(buf+strlen(p), ' ', DIRSIZ-strlen(p));
-  buf[sizeof(buf)-1] = '\0';
+  memmove(buf, p, len);
+  memset(buf + len, ' ', LS_COL_WIDTH - len);
+  buf[LS_COL_WIDTH] = '\0';
   return buf;
 }
 
@@ -29,7 +34,6 @@ ls(char *path)
 {
   char buf[512], *p;
   int fd;
-  struct dirent de;
   struct stat st;
 
   if((fd = open(path, O_RDONLY)) < 0){
@@ -46,29 +50,44 @@ ls(char *path)
   switch(st.type){
   case T_DEVICE:
   case T_FILE:
-    printf("%s %d %d %d\n", fmtname(path), st.type, st.ino, (int) st.size);
+    printf("%s %d %d %d\n", fmtname(path), st.type, st.ino, (int)st.size);
     break;
 
-  case T_DIR:
-    if(strlen(path) + 1 + DIRSIZ + 1 > sizeof buf){
+  case T_DIR: {
+    uint plen = strlen(path);
+    if(plen + 2 >= sizeof(buf)){
       printf("ls: path too long\n");
       break;
     }
     strcpy(buf, path);
-    p = buf+strlen(buf);
+    p = buf + plen;
     *p++ = '/';
-    while(read(fd, &de, sizeof(de)) == sizeof(de)){
-      if(de.inum == 0)
-        continue;
-      memmove(p, de.name, DIRSIZ);
-      p[DIRSIZ] = 0;
-      if(stat(buf, &st) < 0){
-        printf("ls: cannot stat %s\n", buf);
-        continue;
+
+    int n;
+    while((n = getdents(fd, dent_buf, sizeof(dent_buf))) > 0){
+      int pos = 0;
+      while(pos + (int)FS_DIRENT_HDR_SIZE <= n){
+        struct fs_dirent *de = (struct fs_dirent *)(dent_buf + pos);
+        if(de->reclen < FS_DIRENT_HDR_SIZE || pos + de->reclen > n)
+          break;
+        if(de->ino != 0 && de->namelen > 0){
+          if(plen + 1 + de->namelen + 1 > sizeof(buf)){
+            printf("ls: path too long\n");
+          } else {
+            memmove(p, de->name, de->namelen);
+            p[de->namelen] = '\0';
+            if(stat(buf, &st) < 0){
+              printf("ls: cannot stat %s\n", buf);
+            } else {
+              printf("%s %d %d %d\n", fmtname(buf), st.type, st.ino, (int)st.size);
+            }
+          }
+        }
+        pos += de->reclen;
       }
-      printf("%s %d %d %d\n", fmtname(buf), st.type, st.ino, (int) st.size);
     }
     break;
+  }
   }
   close(fd);
 }
@@ -82,7 +101,7 @@ main(int argc, char *argv[])
     ls(".");
     exit(0);
   }
-  for(i=1; i<argc; i++)
+  for(i = 1; i < argc; i++)
     ls(argv[i]);
   exit(0);
 }

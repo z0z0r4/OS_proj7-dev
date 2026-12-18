@@ -1,9 +1,29 @@
 #ifndef _ABI_FS_ABI_H_
 #define _ABI_FS_ABI_H_
 
+#include "kernel/types.h"
+
 // Maximum single path-component name length accepted over FS IPC (bytes).
 // Covers xv6fs (DIRSIZ=14), ext2 (255), and FAT32 backends uniformly.
 #define FS_MAXNAME        255U
+
+// Backend-neutral variable-length directory entry wire format returned by
+// FS_OP_READDIR and VFS_OP_GETDENTS. Records are packed consecutively and
+// each record is padded to an 8-byte boundary (reclen = FS_DIRENT_RECLEN(namelen)).
+struct fs_dirent {
+  uint64 ino;       // Full 64-bit backend inode/node identifier
+  uint16 reclen;    // Total record length in bytes (8-byte aligned, >= 16)
+  uint8  type;      // T_DIR / T_FILE / T_DEVICE, or 0 if unknown
+  uint8  namelen;   // Byte length of name[] excluding trailing NUL (1..FS_MAXNAME)
+  uint32 reserved;  // Zero padding for 8-byte alignment
+  char   name[];    // NUL-terminated entry name bytes
+};
+
+#define FS_DIRENT_HDR_SIZE  16U
+#define FS_DIRENT_RECLEN(n) (((FS_DIRENT_HDR_SIZE + (uint)(n) + 1U) + 7U) & ~7U)
+
+_Static_assert(sizeof(struct fs_dirent) == FS_DIRENT_HDR_SIZE,
+               "fs_dirent header must be 16 bytes");
 
 // Filesystem backend IPC opcodes (vfsd -> xv6fsd / ext2d / fat32d).
 //
@@ -49,8 +69,9 @@
 //   FS_OP_READ    : req.data[0] = inum, data[1] = off, data[2] = n
 //                   grant[0] (W): dst buffer (>= n bytes when n > 0)
 //                   resp.status = bytes read (>= 0) or <0 on error
-//   FS_OP_READDIR : req.data[0] = inum, data[1] = off, data[2] = n
-//                   grant[0] (W): dst dirent buffer (>= n bytes when n > 0)
+//   FS_OP_READDIR : req.data[0] = inum, data[1] = off, data[2] = n,
+//                   data[3] = max_entries (0 => unlimited)
+//                   grant[0] (W): dst fs_dirent buffer (>= n bytes when n > 0)
 //                   resp.status = bytes read (>= 0) or <0 on error
 //                   resp.data[0] = updated directory offset
 //   FS_OP_WRITE   : req.data[0] = inum, data[1] = off, data[2] = n

@@ -17,6 +17,11 @@
 #include "abi/fs_abi.h"
 #include "user/ipc_loop.h"
 
+// Pack one backend-neutral directory record into dst (caller guarantees at least
+// FS_DIRENT_RECLEN(namelen) bytes of space). Returns the 8-byte aligned reclen.
+uint fs_dirent_pack(void *dst, uint64 ino, uint8 type,
+                    const char *name, uint namelen);
+
 struct fs_node_info {
   uint  inum;
   short type;
@@ -56,9 +61,12 @@ struct fs_ops {
                const char *name, uint nlen);
 
   // Read / readdir write payload directly to caller grant slot 0 via rcvid.
+  // Readdir packs backend-neutral struct fs_dirent records, emitting at most
+  // max_entries records when max_entries > 0.
   // Return byte count (>= 0) and update *off_io on success, or FS_ERR_*.
   int  (*read)(void *ctx, uint64 rcvid, uint inum, uint *off_io, uint n);
-  int  (*readdir)(void *ctx, uint64 rcvid, uint inum, uint *off_io, uint n);
+  int  (*readdir)(void *ctx, uint64 rcvid, uint inum, uint *off_io,
+                  uint n, uint max_entries);
 
   // Write reads payload from caller grant slot 0 via rcvid.
   // Return bytes written (>= 0) on success, or FS_ERR_*.

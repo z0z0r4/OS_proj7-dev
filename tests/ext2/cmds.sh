@@ -2,8 +2,12 @@
 
 mkdir /mnt
 mount ext2 /mnt
+ls /mnt
 cat /mnt/hello.c
 cat /mnt/verylongfilename.txt
+echo ext2-long-ok > /mnt/ext2_long_filename_test.txt
+cat /mnt/ext2_long_filename_test.txt
+rm /mnt/ext2_long_filename_test.txt
 echo ext2-first > /mnt/a.txt
 cat /mnt/a.txt
 echo ext2-second > /mnt/a.txt
