@@ -70,7 +70,8 @@ flowchart TB
 - **抽象 ELF 字节流装载（`exec.c` + `src/abi/exec_abi.h`）**：内核完全移除磁盘 inode、目录与 VFS 概念，`kexec` 通过统一的 `elf_source` 字节流接口构建新页表：对 `/boot/*` 直接读取只读 `initramfs`；对普通磁盘程序则通过受 `PFLAG_SERVICE` 与唯一 `CAP_R` 接收权门控注册的 `SYS_exec_bind` 端点（由 `vfsd` 承接并绑定其当前 `(ep, receiver_epoch)`，存活期间拒绝跨服务覆写），以内核盖戳 `sender_pid == 0` 的 `ipc_kcall` / `ipc_kcall_grant` 发送 `EXEC_OP_OPEN` / `EXEC_OP_READ` / `EXEC_OP_CLOSE`，按 4 KiB 页粒度流式装入新用户页表；唯一 `CAP_R` 关闭、`vfsd` 退出或执行 `kexec` 时 `receiver_epoch` 归零/推进并使旧代次自动失效（确保跨重启在途流装载立即以 `EIPC_DEAD` 中止而不串文件，`exec_loader` 被动清理过期槽位），重启后的新 `vfsd` 重新绑定。
 
 ### 2. 纯内核 IPC、能力授权与数据面传输
-- **Endpoint + Capability 正交分权与唯一接收权模型**：进程通过私有能力表持有端点权限（数据面 `CAP_R` / `CAP_W` / `CAP_N` 与控制面 `CAP_GRANT_R` / `CAP_GRANT_W`）及不可伪造的 `badge`：
+- **Endpoint + Capability 正交分权与唯一接收权模型**：进程通过私有能力表（`ipc_cap`）持有端点权限（数据面 `CAP_R` / `CAP_W` / `CAP_N` 与控制面 `CAP_GRANT_R` / `CAP_GRANT_W`）及不可伪造的 `badge`：
+  - **架构红线：CAP 严格仅代表 IPC Endpoint 通信权限**：`ipc_cap` / `CAP_*` 只表达对 IPC Endpoint 的通信与派生权限，**绝不扩展为通用内核对象能力**（严禁向能力表引入 `CAP_TASK`、`CAP_VSPACE`、`CAP_IRQ`、`CAP_DEV` 等非端点对象类型）；硬件中断、设备资源或任务域等非 IPC 内核授权一律由各自独立的正交内核归属表管理（如 `irq.c` 的独占授权表），仅在需要异步事件投递时绑定普通端点的 `CAP_R`；
   - **纯控制面工厂与唯一 `CAP_R`**：`ipc_ep_create()` 返回纯控制面句柄 `CAP_GRANT_R | CAP_GRANT_W`（仅计入 `ep->refcnt` 保住端点槽位跨重启不释放，不占用接收者、`send_refs` 或代次级内核源计数 `ksources_refs`）；每个端点全系统同一时刻最多只允许存在 **1 个** `CAP_R`（绑定唯一 `ep->receiver` 与全局单调递增的 `ep->receiver_epoch`，有剩余 `CAP_R` 时重复签发返回 `EIPC_BUSY`），在唯一 `CAP_R` 关闭或接收进程执行 `kexec()` 切换镜像时立即清空/推进 `receiver_epoch`、归零代次级 `ksources_refs`、清理旧 `BLOCKED_REPLY` 与定向 `ipc_kcall` 并解绑硬件中断路由（`proc_hook` 与 `exec_bind` 无需跨层回调、凭 `EIPC_DEAD` / `!ipc_ep_epoch_alive` 被动回收），彻底杜绝跨服务重启的 ABA 串台；
   - **数据面正交与 Badge 单调性**：`CAP_W` 对应同步阻塞发送/调用，`CAP_N` 仅允许非阻塞 `ipc_notify`（均计入 `send_refs`，下层向上层仅持 `CAP_N` 物理杜绝上行同步阻塞成环）；`CAP_R` 与 `CAP_GRANT_R` 强制 `badge == 0`，仅 `badge == 0` 的 `CAP_GRANT_W` 可盖上新身份戳，已带非零 `badge` 的句柄严禁改戳；
   - **`fork()` 最小权限继承与显式 `ipc_grant_cap` 注入**：`fork()` 仅复制纯数据面发送/通知能力（`CAP_W` / `CAP_N`）并继承父进程当前 `topo_tier`（`topo_tier` 一旦非零终生不可修改，且系统服务段 `100..255` 仅允许 `init` 一次性设定），`CAP_R` 与 `CAP_GRANT_R` / `CAP_GRANT_W` 一律不跨 `fork()` 继承；跨进程能力授予采用调用方显式 opt-in 机制（`ipc_call_caps` 声明接收配额 + 服务端 `ipc_grant_cap` 派生注入，并显式拒绝非可中断 `ipc_kcall`），内核不维护任何静态业务服务端点表。
@@ -121,8 +122,8 @@ flowchart TB
 
 微内核主体架构、硬件级 DMA 静默隔离与 `/boot/init` 运行期服务监管自愈均已完成落地并通过双架构全量回归，后续可根据评测或性能需求按需推进以下增强项：
 
-1. **服务物理内存保底配额与更细粒度设备能力令牌**
-   - 当前已通过 `NPROC_SVC` 预留服务进程槽位，并将 `dvmmap` / `pmem_alloc` 收紧至 `PFLAG_SERVICE` / `initproc`（叠加架构 MMIO 白名单与默认拒绝 `irq_grant`）；后续可在物理页分配器（`kalloc.c`）中增设服务重启保底物理内存池以抵御极端内存耗尽场景，并按需将 `dvmmap` / `pmem_alloc` 权限从服务身份进一步细化到单设备（`DEV_ID_UART0` / `DEV_ID_BLK0`）能力令牌。
+1. **服务物理内存保底配额与更细粒度单设备授权**
+   - 当前已通过 `NPROC_SVC` 预留服务进程槽位，并将 `dvmmap` / `pmem_alloc` 收紧至 `PFLAG_SERVICE` / `initproc`（叠加架构 MMIO 白名单与默认拒绝 `irq_grant`）；后续可在物理页分配器（`kalloc.c`）中增设服务重启保底物理内存池以抵御极端内存耗尽场景，并按需沿用 `irq_grant` 的正交内核归属表模式（不污染 IPC 端点 `CAP`），将 `dvmmap` / `pmem_alloc` 权限从服务身份进一步细化到单设备（`DEV_ID_UART0` / `DEV_ID_BLK0`）独占授权。
 2. **非根卷后端跨重启的显式端到端卷代次扩展**
    - 目前 `xv6fsd`、`ext2d`、`fat32d` 均已基于 `init` 派生的单调递增 `CAP_W` `badge` 实现跨 `vfsd` 重启的会话重置与孤儿回收，且 `vfsd` 已在内部维护挂载代次（`mnt->gen` / `vp->mnt_gen`）支撑根卷 `xv6fsd` 崩溃后的按需自动重挂载与旧句柄失效；对于已挂载的非根卷后端自身重启，当前由新后端按 `FS_ERR_UNMOUNTED` 诚实拒绝旧句柄直至 `umount` + `mount`，后续如支持非根卷热重挂可在协议层进一步传递显式卷代次标签。
 3. **数据面按需加速与宏/微内核量化性能对比**

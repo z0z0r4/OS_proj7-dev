@@ -12,6 +12,7 @@ Keep IPC transport clean, decoupled, and fault-isolated while enforcing strict s
 - **Kernel owns mechanics**: scheduling, VM/protection (including COW), traps, generic IPC transport and endpoint/capability/grant authorization, generic process-lifecycle hooks, IRQ routing and exclusive authority, device MMIO mapping, read-only `initramfs` boot loading, and emergency polling output (`early_uart_putc`).
 - **User services own policy and state**: FD tables, pipes, UART/console, filesystem, block, and supervisor policy/state live in user space—zero FS, FD, block, or console opcodes or structs in kernel IPC code.
 - **Explicit, orthogonal interfaces**: Cross-boundary communication uses fixed-width message headers, separate request/reply structs without field overloading, and capability-checked endpoints; avoid hidden global state, kernel proxy layers, or cross-layer callbacks.
+- **IPC-EP-only capabilities**: Capabilities (`ipc_cap` / `CAP_*`) strictly represent communication rights to an IPC endpoint (`CAP_R`, `CAP_W`, `CAP_N`, `CAP_GRANT_R`, `CAP_GRANT_W`, and unforgeable `badge`). Never overload `ipc_cap` with generic kernel object types (e.g., task, VSpace, IRQ, or device capabilities); keep non-IPC kernel authority in separate orthogonal kernel tables (as in `irq.c`) and bind async event delivery to ordinary endpoints via `CAP_R`.
 
 ## 2. Wire ABI & OOM Progress
 
