@@ -8,7 +8,7 @@
 # ./test-xv6.py crash  (runs the crash tests)
 # ./test-xv6.py log (runs the log crash test)
 
-import argparse, os, inspect, re, select, signal, subprocess, sys, time
+import argparse, os, inspect, re, select, signal, struct, subprocess, sys, time
 from subprocess import run
 
 parser = argparse.ArgumentParser()
@@ -193,6 +193,47 @@ class QEMU(object):
                         return
                 self.error(regexps)
 
+BSIZE = 1024
+FSMAGIC = 0x10203040
+LOGSTRESS_CHUNK = 2000
+
+def fs_img_path():
+    return os.path.join("..", "build", TEST_ARCH, "fs.img")
+
+def read_wal_pending_blocks():
+    with open(fs_img_path(), "rb") as f:
+        f.seek(BSIZE)
+        sb = f.read(32)
+        if len(sb) != 32:
+            raise RuntimeError("short superblock read on fs.img")
+        magic, size, _nblocks, _ninodes, nlog, logstart, _inodestart, _bmapstart = (
+            struct.unpack("<8I", sb)
+        )
+        if magic != FSMAGIC or logstart >= size or nlog < 2:
+            raise RuntimeError(f"invalid xv6 superblock magic={magic:#x}")
+        f.seek(logstart * BSIZE)
+        hdr = f.read(4)
+        if len(hdr) != 4:
+            raise RuntimeError("short WAL header read on fs.img")
+        (lh_n,) = struct.unpack("<i", hdr)
+        if lh_n < 0 or lh_n >= int(nlog):
+            raise RuntimeError(f"corrupt WAL header count lh.n={lh_n}")
+        return lh_n
+
+def run_shell_cmd(q, cmdline, timeout=20):
+    pos = len(q.output)
+    q.cmd(cmdline + "\n")
+    if not q.wait_output(r'(?:^|\n)\$ ', timeout=timeout, start_pos=pos):
+        q.error((f"prompt after: {cmdline}",))
+    chunk = q.output[pos:]
+    lines = [ln.rstrip("\r") for ln in chunk.splitlines()]
+    # Drop the echoed command line and trailing shell prompt.
+    if lines and cmdline in lines[0]:
+        lines = lines[1:]
+    if lines and lines[-1].startswith("$ "):
+        lines = lines[:-1]
+    return lines
+
 def crash_log(delay=1.5):
     q = QEMU(True)
     pos = len(q.output)
@@ -202,7 +243,7 @@ def crash_log(delay=1.5):
     # logstress can fill fs.img and exit in <1.5s, leaving an empty log if we
     # keep sleeping blindly past completion.
     finished_early = q.wait_output(
-        r'(?:^|\n)\$ |balloc: out of blocks',
+        r'(?:^|\n)\$ |write failed',
         timeout=delay,
         start_pos=pos,
     )
@@ -213,36 +254,110 @@ def crash_log(delay=1.5):
 
 def recover_log():
     q = QEMU()
-    ok, _ = q.match('^recovering', exit=False)
-    if ok:
-        pos = len(q.output)
-        q.cmd("ls\n")
-        q.wait_output(r'(?:^|\n)\$ ', timeout=15, start_pos=pos)
-        q.match('f5')
+    ls_lines = run_shell_cmd(q, "ls", timeout=20)
+    found = {}
+    for ln in ls_lines:
+        if "cannot open" in ln or "cannot stat" in ln:
+            q.error((f"unexpected ls error after WAL recovery: {ln}",))
+        m = re.match(r'^(f[0-5])\s+(\d+)\s+(\d+)\s+(\d+)$', ln.strip())
+        if m:
+            name, ftype, ino, size = m.group(1), int(m.group(2)), int(m.group(3)), int(m.group(4))
+            if ftype != 2 or ino <= 1 or (size % LOGSTRESS_CHUNK) != 0:
+                q.error((f"invalid recovered metadata for {name}: {ln}",))
+            found[name] = size
+
+    if not found:
+        q.error(("expected at least one recovered logstress file f0..f5",))
+
+    names = sorted(found.keys())
+    wc_lines = run_shell_cmd(q, "wc " + " ".join(names), timeout=30)
+    wc_seen = {}
+    for ln in wc_lines:
+        if "read error" in ln or "cannot open" in ln:
+            q.error((f"wc failed on recovered file: {ln}",))
+        m = re.match(r'^(\d+)\s+(\d+)\s+(\d+)\s+(f[0-5])$', ln.strip())
+        if m:
+            lines_cnt, words_cnt, bytes_cnt, name = (
+                int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4)
+            )
+            exp_size = found.get(name, -1)
+            exp_words = 1 if exp_size > 0 else 0
+            if lines_cnt != 0 or words_cnt != exp_words or bytes_cnt != exp_size:
+                q.error((f"torn or corrupt content in {name}: wc='{ln}' ls_size={exp_size}",))
+            wc_seen[name] = bytes_cnt
+
+    if set(wc_seen.keys()) != set(names):
+        q.error((f"wc output missing files: expected {names}, got {sorted(wc_seen.keys())}",))
+
+    run_shell_cmd(q, "echo WAL_POST_RECOVER_OK > wal_probe")
+    probe_out = run_shell_cmd(q, "cat wal_probe")
+    if not any(ln.strip() == "WAL_POST_RECOVER_OK" for ln in probe_out):
+        q.error(("WAL_POST_RECOVER_OK readback failed",))
+    run_shell_cmd(q, "rm wal_probe")
     q.stop()
-    return ok
+
+    if read_wal_pending_blocks() != 0:
+        raise RuntimeError("WAL header not cleared after recovery and clean transaction")
 
 def forphan():
     q = QEMU(True)
     pos = len(q.output)
     q.cmd("forphan\n")
-    q.wait_output(r'^wait\b', timeout=15, start_pos=pos)
-    q.match('wait')
+    if not q.wait_output(r'^wait for kill and reclaim \d+', timeout=15, start_pos=pos):
+        q.error((r'^wait for kill and reclaim \d+',))
+    _, line = q.match(r'^wait for kill and reclaim \d+')
+    m = re.search(r'reclaim (\d+)', line)
+    if not m:
+        q.error(("orphan inum parse failed",))
+    orphan_ino = int(m.group(1))
     q.crash()
     q.stop()
+    return orphan_ino
 
 def dorphan():
     q = QEMU(True)
+    run_shell_cmd(q, "echo pre > pre_dorphan")
+    ls_lines = run_shell_cmd(q, "ls pre_dorphan")
+    orphan_ino = None
+    for ln in ls_lines:
+        m = re.match(r'^pre_dorphan\s+2\s+(\d+)\s+\d+$', ln.strip())
+        if m:
+            orphan_ino = int(m.group(1))
+            break
+    if orphan_ino is None:
+        q.error(("failed to determine free inum before dorphan",))
+    run_shell_cmd(q, "rm pre_dorphan")
+
     pos = len(q.output)
     q.cmd("dorphan\n")
-    q.wait_output(r'^wait\b', timeout=15, start_pos=pos)
-    q.match('wait')
+    if not q.wait_output(r'^wait for kill and reclaim', timeout=15, start_pos=pos):
+        q.error((r'^wait for kill and reclaim',))
+    q.match(r'^wait for kill and reclaim')
     q.crash()
     q.stop()
+    return orphan_ino
 
-def recover_orphan():
+def recover_orphan(expected_ino, unlinked_name, token):
     q = QEMU()
-    q.match('^ireclaim')
+    gone_lines = run_shell_cmd(q, f"ls {unlinked_name}")
+    if not any(f"ls: cannot open {unlinked_name}" in ln for ln in gone_lines):
+        q.error((f"orphaned entry {unlinked_name} still visible after recovery",))
+
+    run_shell_cmd(q, f"echo {token} > reclaim_probe")
+    ls_lines = run_shell_cmd(q, "ls reclaim_probe")
+    reused_ino = None
+    for ln in ls_lines:
+        m = re.match(r'^reclaim_probe\s+2\s+(\d+)\s+\d+$', ln.strip())
+        if m:
+            reused_ino = int(m.group(1))
+            break
+    if reused_ino != expected_ino:
+        q.error((f"expected reclaimed inode {expected_ino}, got {reused_ino}",))
+
+    cat_lines = run_shell_cmd(q, "cat reclaim_probe")
+    if not any(ln.strip() == token for ln in cat_lines):
+        q.error((f"reclaim_probe content mismatch for {token}",))
+    run_shell_cmd(q, "rm reclaim_probe")
     q.stop()
 
 def test_log():
@@ -260,24 +375,26 @@ def test_log():
             base_delay = max(0.10, min(base_delay * 0.6, elapsed * 0.55))
             print(f"log attempt {i+1}: logstress finished early in {elapsed:.2f}s, recalibrating delay to {base_delay:.2f}s")
             continue
-        ok = recover_log()
-        if ok:
+        pending = read_wal_pending_blocks()
+        if pending > 0:
+            print(f"log attempt {i+1}: caught committed WAL header ({pending} blocks); verifying recovery")
+            recover_log()
             print("OK")
             return
-        print(f"log attempt {i+1} (delay={delay:.2f}s)")
+        print(f"log attempt {i+1} (delay={delay:.2f}s, pending WAL blocks=0)")
     print("FAIL")
     sys.exit(1)
     
 def test_forphan():
     print("Test recovery of an orphaned file")
-    forphan()
-    recover_orphan()
+    orphan_ino = forphan()
+    recover_orphan(orphan_ino, "file0", "FORPHAN_RECLAIMED_OK")
     print("OK")
 
 def test_dorphan():
-    print("Test recovery of an orphaned file")
-    dorphan()
-    recover_orphan()
+    print("Test recovery of an orphaned directory")
+    orphan_ino = dorphan()
+    recover_orphan(orphan_ino, "dd", "DORPHAN_RECLAIMED_OK")
     print("OK")
 
 def test_crash():
