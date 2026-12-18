@@ -2275,23 +2275,6 @@ handle_exec_open(const struct ipc_request_msg *req, uint64 *d0_out)
     return -1;
 
   struct vnode *vn = vfs_namei(pid, path);
-  if(vn == 0 && path[0] != '/'){
-    // Bare command names (no '/') fall back to "/" + path so executables in "/"
-    // remain runnable from any mounted subdirectory (/mnt, /fat, etc.).
-    int slash = 0;
-    for(int i = 0; path[i]; i++){
-      if(path[i] == '/')
-        slash = 1;
-    }
-    uint plen = strlen(path);
-    if(!slash && plen + 2 <= MAXPATH){
-      char rootpath[MAXPATH];
-      rootpath[0] = '/';
-      memmove(rootpath + 1, path, plen + 1);
-      vn = vfs_namei(pid, rootpath);
-    }
-  }
-
   if(vn == 0 || vn->type != T_FILE){
     if(vn != 0)
       vput(vn);

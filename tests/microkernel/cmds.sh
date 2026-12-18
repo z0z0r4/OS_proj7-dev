@@ -4,6 +4,7 @@ ipctest
 fdtest
 constest
 bcachetest
+envtest
 vfsrecovertest
 svcrecovertest
 svcrecovertest

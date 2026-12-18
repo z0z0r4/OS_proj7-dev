@@ -292,6 +292,7 @@ UPROGS=\
 	$(BUILD)/$U/_constest\
 	$(BUILD)/$U/_fdtest\
 	$(BUILD)/$U/_bcachetest\
+	$(BUILD)/$U/_envtest\
 	$(BUILD)/$U/_svcrecovertest\
 	$(BUILD)/$U/_vfsrecovertest\
 

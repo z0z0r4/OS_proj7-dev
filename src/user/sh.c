@@ -76,7 +76,7 @@ runcmd(struct cmd *cmd)
     ecmd = (struct execcmd*)cmd;
     if(ecmd->argv[0] == 0)
       exit(1);
-    exec(ecmd->argv[0], ecmd->argv);
+    execvp(ecmd->argv[0], ecmd->argv);
     fprintf(2, "exec %s failed\n", ecmd->argv[0]);
     break;
 
@@ -142,10 +142,159 @@ getcmd(char *buf, int nbuf)
   return 0;
 }
 
+static int
+is_env_start(char c)
+{
+  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
+}
+
+static int
+is_env_char(char c)
+{
+  return is_env_start(c) || (c >= '0' && c <= '9');
+}
+
+static int
+is_valid_env_name(const char *s, int len)
+{
+  if(len <= 0 || !is_env_start(s[0]))
+    return 0;
+  for(int i = 1; i < len; i++){
+    if(!is_env_char(s[i]))
+      return 0;
+  }
+  return 1;
+}
+
+static void
+trim_eol(char *s)
+{
+  int n = (int)strlen(s);
+  while(n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r'))
+    s[--n] = '\0';
+}
+
+static void
+expand_vars(const char *src, char *dst, int dst_sz)
+{
+  int out = 0;
+  for(int i = 0; src[i] != '\0' && out + 1 < dst_sz; ){
+    if(src[i] == '$'){
+      int braced = (src[i + 1] == '{');
+      int start = i + 1 + braced;
+      if(is_env_start(src[start])){
+        int end = start + 1;
+        while(is_env_char(src[end]))
+          end++;
+        int nlen = end - start;
+        if((!braced || src[end] == '}') && nlen < 64){
+          char name[64];
+          memmove(name, src + start, nlen);
+          name[nlen] = '\0';
+          char *val = getenv(name);
+          if(val != 0){
+            for(int k = 0; val[k] != '\0' && out + 1 < dst_sz; k++)
+              dst[out++] = val[k];
+          }
+          i = end + braced;
+          continue;
+        }
+      }
+    }
+    dst[out++] = src[i++];
+  }
+  dst[out] = '\0';
+}
+
+static int
+try_builtin(char *cmd)
+{
+  if(cmd[0] == 'c' && cmd[1] == 'd' && (cmd[2] == ' ' || cmd[2] == '\t')){
+    // Chdir must be called by the parent, not the child.
+    trim_eol(cmd);
+    char *dir = cmd + 2;
+    while(*dir == ' ' || *dir == '\t')
+      dir++;
+    if(chdir(dir) < 0)
+      fprintf(2, "cannot cd %s\n", dir);
+    return 1;
+  }
+
+  if(strlen(cmd) >= 6 && memcmp(cmd, "export", 6) == 0 &&
+     (cmd[6] == '\0' || cmd[6] == '\n' || cmd[6] == '\r' ||
+      cmd[6] == ' ' || cmd[6] == '\t')){
+    trim_eol(cmd);
+    char *p = cmd + 6;
+    while(*p == ' ' || *p == '\t')
+      p++;
+    if(*p == '\0'){
+      if(environ != 0){
+        for(int i = 0; environ[i] != 0; i++)
+          printf("%s\n", environ[i]);
+      }
+      return 1;
+    }
+    char *eq = strchr(p, '=');
+    if(eq == 0 || !is_valid_env_name(p, (int)(eq - p))){
+      fprintf(2, "export: invalid assignment\n");
+      return 1;
+    }
+    *eq = '\0';
+    if(setenv(p, eq + 1, 1) < 0)
+      fprintf(2, "export: failed\n");
+    return 1;
+  }
+
+  if(strlen(cmd) >= 5 && memcmp(cmd, "unset", 5) == 0 &&
+     (cmd[5] == ' ' || cmd[5] == '\t')){
+    trim_eol(cmd);
+    char *p = cmd + 5;
+    while(*p == ' ' || *p == '\t')
+      p++;
+    int n = (int)strlen(p);
+    while(n > 0 && (p[n - 1] == ' ' || p[n - 1] == '\t'))
+      p[--n] = '\0';
+    if(!is_valid_env_name(p, n)){
+      fprintf(2, "unset: invalid variable\n");
+      return 1;
+    }
+    unsetenv(p);
+    return 1;
+  }
+
+  if(is_env_start(cmd[0])){
+    char *p = cmd;
+    while(is_env_char(*p))
+      p++;
+    if(*p == '='){
+      char *q = p + 1;
+      int simple = 1;
+      while(*q && *q != '\n' && *q != '\r'){
+        if(*q == ' ' || *q == '\t' || *q == '|' || *q == ';' ||
+           *q == '&' || *q == '<' || *q == '>' || *q == '(' || *q == ')'){
+          simple = 0;
+          break;
+        }
+        q++;
+      }
+      if(simple){
+        trim_eol(cmd);
+        *p = '\0';
+        if(setenv(cmd, p + 1, 1) < 0)
+          fprintf(2, "set: failed\n");
+        return 1;
+      }
+    }
+  }
+
+  return 0;
+}
+
 int
 main(void)
 {
-  static char buf[100];
+  static char buf[256];
+  static char expbuf[256];
   int fd;
 
   // Ensure that three file descriptors are open.
@@ -156,23 +305,22 @@ main(void)
     }
   }
 
+  if(getenv("PATH") == 0)
+    setenv("PATH", ".:/", 0);
+
   // Read and run input commands.
   while(getcmd(buf, sizeof(buf)) >= 0){
-    char *cmd = buf;
+    expand_vars(buf, expbuf, sizeof(expbuf));
+    char *cmd = expbuf;
     while (*cmd == ' ' || *cmd == '\t')
       cmd++;
-    if (*cmd == '\n') // is a blank command
+    if (*cmd == '\n' || *cmd == '\r' || *cmd == '\0') // is a blank command
       continue;
-    if(cmd[0] == 'c' && cmd[1] == 'd' && cmd[2] == ' '){
-      // Chdir must be called by the parent, not the child.
-      cmd[strlen(cmd)-1] = 0;  // chop \n
-      if(chdir(cmd+3) < 0)
-        fprintf(2, "cannot cd %s\n", cmd+3);
-    } else {
-      if(fork1() == 0)
-        runcmd(parsecmd(cmd));
-      wait(0);
-    }
+    if(try_builtin(cmd))
+      continue;
+    if(fork1() == 0)
+      runcmd(parsecmd(cmd));
+    wait(0);
   }
   exit(0);
 }
