@@ -1212,14 +1212,19 @@ fat32_op_create(void *ctx, uint dir_inum, const char *name, uint nlen,
   if(!fn_has_free_slot())
     return FS_ERR_NOMEM;
 
-  uint clus = fat32_alloc_cluster();
-  if(clus == 0)
-    return FS_ERR_NOSPC;
+  uint clus = 0;
+  if(type == T_DIR){
+    clus = fat32_alloc_cluster();
+    if(clus == 0)
+      return FS_ERR_NOSPC;
+  }
 
   uchar attr = (type == T_DIR) ? FAT32_ATTR_DIR : FAT32_ATTR_ARCH;
   uint entry_off = 0;
   if(fat32_add_entry(dp->first_clus, name83, attr, clus, 0, &entry_off) < 0){
-    fat32_free_chain(clus);
+    if(clus != 0)
+      fat32_free_chain(clus);
+    (void)fat32_commit_flush();
     return FS_ERR_IO;
   }
 
@@ -1251,7 +1256,8 @@ fat32_op_create(void *ctx, uint dir_inum, const char *name, uint nlen,
   struct fat32_node *fn = fn_get_entry(&de, entry_off, 1);
   if(fn == 0){
     fat32_remove_entry(entry_off);
-    fat32_free_chain(clus);
+    if(clus != 0)
+      fat32_free_chain(clus);
     (void)fat32_commit_flush();
     return FS_ERR_NOMEM;
   }
@@ -1602,11 +1608,10 @@ fat32_op_trunc(void *ctx, uint inum)
 
   int rc = 0;
   if(fn->first_clus >= 2){
-    if(fat32_free_after(fn->first_clus) < 0)
-      rc = -1;
-    if(fat32_zero_cluster(fn->first_clus) < 0)
+    if(fat32_free_chain(fn->first_clus) < 0)
       rc = -1;
   }
+  fn->first_clus = 0;
   fn->cache_clus_idx = 0;
   fn->cache_clus_no = 0;
   fn->size = 0;
