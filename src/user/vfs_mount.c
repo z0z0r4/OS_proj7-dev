@@ -26,6 +26,7 @@ vfs_mark_root_stale(void)
   struct mount *root = &mtable[0];
   if(root->state == MOUNT_FREE)
     return;
+  vnode_purge_inactive_mount(root, 0);
   root->state = MOUNT_FREE;
   root->gen = ++mount_gen_seq;
 }
@@ -34,6 +35,7 @@ int
 vfs_remount_root(void)
 {
   struct mount *root = &mtable[0];
+  vnode_purge_inactive_mount(root, 0);
   root->state = MOUNTING;
   root->fstype = FS_XV6;
   root->dev = ROOTDEV;
@@ -297,6 +299,7 @@ vfs_unlink_path(int pid, char *path)
     vput(dp);
     return -1;
   }
+  target->nocache = 1;
   vput(target);
 
   int r = fs_unlink(dp, name);
@@ -632,12 +635,15 @@ vfs_do_umount(int pid, char *path)
     return -1;
   }
 
+  vnode_purge_inactive_mount(mnt, 1);
+
   struct vnode *root = mnt->root;
   struct vnode *mountpoint = mnt->mountpoint;
   struct vnode *mntparent = mnt->parent;
   mnt->root = 0;
   mnt->parent = 0;
 
+  root->nocache = 1;
   vput(root);
   int um_rc = fs_unmount_volume(mnt);
   memset(mnt, 0, sizeof(*mnt));

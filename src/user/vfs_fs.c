@@ -6,6 +6,7 @@
 #include "user/vfs_internal.h"
 
 struct vnode vtable[NVNODE];
+static uint64 vnode_lru_clock;
 
 int
 fs_cap_for(enum fs_type fstype)
@@ -43,6 +44,40 @@ fs_forget_raw(enum fs_type fstype, uint inum, uint64 nlookup)
 
 // ---- Vnode cache & lifecycle ----
 
+static void
+vnode_evict_inactive(struct vnode *vp, int send_forget)
+{
+  if(vp == 0 || vp->ref != 0)
+    return;
+
+  uint64 nlookup = vp->nlookup;
+  int live = send_forget && vp_is_live(vp);
+  enum fs_type fstype = vp->mnt ? vp->mnt->fstype : FS_NONE;
+  uint inum = vp->inum;
+
+  vp->unhashed = 1;
+  vp->valid = 0;
+  vp->nocache = 0;
+  vp->nlookup = 0;
+
+  if(live && nlookup > 0 && fstype != FS_NONE)
+    fs_forget_raw(fstype, inum, nlookup);
+
+  memset(vp, 0, sizeof(*vp));
+}
+
+void
+vnode_purge_inactive_mount(struct mount *mnt, int send_forget)
+{
+  if(mnt == 0)
+    return;
+  for(int i = 0; i < NVNODE; i++){
+    struct vnode *vp = &vtable[i];
+    if(vp->ref == 0 && vp->valid && vp->mnt == mnt)
+      vnode_evict_inactive(vp, send_forget);
+  }
+}
+
 struct vnode *
 vget(struct mount *mnt, uint inum)
 {
@@ -50,18 +85,29 @@ vget(struct mount *mnt, uint inum)
     return 0;
 
   struct vnode *empty = 0;
+  struct vnode *oldest = 0;
   for(int i = 0; i < NVNODE; i++){
     struct vnode *vp = &vtable[i];
-    if(vp->ref > 0 && !vp->unhashed &&
+    if((vp->ref > 0 || vp->valid) && !vp->unhashed &&
        vp->mnt == mnt && vp->mnt_gen == mnt->gen &&
        vp->dev == mnt->dev && vp->inum == inum){
       vp->ref++;
       return vp;
     }
-    if(empty == 0 && vp->ref == 0)
-      empty = vp;
+    if(vp->ref == 0){
+      if(!vp->valid){
+        if(empty == 0)
+          empty = vp;
+      } else if(oldest == 0 || vp->lru_seq < oldest->lru_seq){
+        oldest = vp;
+      }
+    }
   }
 
+  if(empty == 0 && oldest != 0){
+    vnode_evict_inactive(oldest, 1);
+    empty = oldest;
+  }
   if(empty == 0)
     return 0;
 
@@ -93,30 +139,30 @@ vput(struct vnode *vp)
   if(vp->ref < 1)
     exit(1);
 
-  if(vp->ref == 1){
-    uint64 nlookup = vp->nlookup;
-    int live = vp_is_live(vp);
-    enum fs_type fstype = vp->mnt ? vp->mnt->fstype : FS_NONE;
-    uint inum = vp->inum;
+  vp->ref--;
+  if(vp->ref > 0)
+    return;
 
-    vp->unhashed = 1;
-    vp->valid = 0;
-    vp->nlookup = 0;
-
-    if(live && nlookup > 0 && fstype != FS_NONE)
-      fs_forget_raw(fstype, inum, nlookup);
-
-    vp->mnt = 0;
-    vp->mnt_gen = 0;
-    vp->dev = 0;
-    vp->inum = 0;
-    vp->type = 0;
-    vp->major = 0;
-    vp->minor = 0;
-    vp->unhashed = 0;
+  if(!vp->valid || vp->nocache || !vp_is_live(vp)){
+    vnode_evict_inactive(vp, 1);
+    return;
   }
 
-  vp->ref--;
+  vp->lru_seq = ++vnode_lru_clock;
+
+  struct mount *mnt = vp->mnt;
+  int inactive_cnt = 0;
+  struct vnode *oldest = 0;
+  for(int i = 0; i < NVNODE; i++){
+    struct vnode *cand = &vtable[i];
+    if(cand->ref == 0 && cand->valid && cand->mnt == mnt){
+      inactive_cnt++;
+      if(oldest == 0 || cand->lru_seq < oldest->lru_seq)
+        oldest = cand;
+    }
+  }
+  if(inactive_cnt > VNODE_INACTIVE_PER_MNT && oldest != 0)
+    vnode_evict_inactive(oldest, 1);
 }
 
 static struct vnode *
@@ -177,19 +223,23 @@ fs_dispatch(struct vnode *vp, const struct ipc_request_msg *req,
     : ipc_call(cap, req, rep);
 
   if(rc != EIPC_OK){
-    if(rc == EIPC_DEAD && is_root_mnt)
-      vfs_mark_root_stale();
+    if(rc == EIPC_DEAD){
+      vnode_purge_inactive_mount(vp->mnt, 0);
+      if(is_root_mnt)
+        vfs_mark_root_stale();
+    }
     return -1;
   }
 
   if(rep->status == FS_ERR_UNMOUNTED){
+    vnode_purge_inactive_mount(vp->mnt, 0);
     if(is_root_mnt)
       vfs_remount_root();
     return FS_ERR_UNMOUNTED;
   }
 
   if(rep->status < 0)
-    return -1;
+    return rep->status;
   return rep->status;
 }
 
@@ -202,8 +252,8 @@ fs_call_vnode(struct vnode *vp, const struct ipc_request_msg *req,
 }
 
 static int
-fs_call_root_retry(struct vnode *vp, struct ipc_request_msg *req,
-                   struct ipc_reply_msg *rep, const struct ipc_grant *g, int ngrants)
+fs_call_root_retry_raw(struct vnode *vp, struct ipc_request_msg *req,
+                       struct ipc_reply_msg *rep, const struct ipc_grant *g, int ngrants)
 {
   int st = fs_dispatch(vp, req, rep, g, ngrants);
   if(st == FS_ERR_UNMOUNTED && vp == mtable[0].root &&
@@ -211,6 +261,14 @@ fs_call_root_retry(struct vnode *vp, struct ipc_request_msg *req,
     memset(rep, 0, sizeof(*rep));
     st = fs_dispatch(vp, req, rep, g, ngrants);
   }
+  return st;
+}
+
+static int
+fs_call_root_retry(struct vnode *vp, struct ipc_request_msg *req,
+                   struct ipc_reply_msg *rep, const struct ipc_grant *g, int ngrants)
+{
+  int st = fs_call_root_retry_raw(vp, req, rep, g, ngrants);
   return (st < 0) ? -1 : st;
 }
 
@@ -353,7 +411,13 @@ fs_lookup(struct vnode *dp, const char *name)
   g.len = nlen;
   g.flags = IPC_GRANT_R;
 
-  if(fs_call_root_retry(dp, &req, &rep, &g, 1) != 0)
+  int st = fs_call_root_retry_raw(dp, &req, &rep, &g, 1);
+  if(st == FS_ERR_NOMEM){
+    vnode_purge_inactive_mount(mnt, 1);
+    memset(&rep, 0, sizeof(rep));
+    st = fs_call_root_retry_raw(dp, &req, &rep, &g, 1);
+  }
+  if(st != 0)
     return 0;
 
   return fs_attach(mnt, (uint)rep.data[0],
@@ -389,7 +453,13 @@ fs_create(struct vnode *dp, const char *name, short type,
   g.len = nlen;
   g.flags = IPC_GRANT_R;
 
-  if(fs_call_root_retry(dp, &req, &rep, &g, 1) != 0)
+  int st = fs_call_root_retry_raw(dp, &req, &rep, &g, 1);
+  if(st == FS_ERR_NOMEM){
+    vnode_purge_inactive_mount(mnt, 1);
+    memset(&rep, 0, sizeof(rep));
+    st = fs_call_root_retry_raw(dp, &req, &rep, &g, 1);
+  }
+  if(st != 0)
     return 0;
 
   return fs_attach(mnt, (uint)rep.data[0],
@@ -465,6 +535,7 @@ fs_mount_volume(struct mount *mnt)
     rvp->minor = (short)rep.data[3];
     rvp->mnt_gen = mnt->gen;
     rvp->nlookup = 1;
+    rvp->nocache = 0;
     rvp->valid = 1;
     return 0;
   }

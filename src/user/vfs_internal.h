@@ -21,8 +21,9 @@
 #include "user/user.h"
 #include "user/ipc_loop.h"
 
-#define STAGE_SZ     4096
-#define VFS_DEFERRED (-0x40000000)
+#define STAGE_SZ               4096
+#define VFS_DEFERRED           (-0x40000000)
+#define VNODE_INACTIVE_PER_MNT 16
 
 _Static_assert(CAP_VFSD < NOIPC, "CAP_VFSD must fit in NOIPC");
 _Static_assert(MAXPATH <= FS_MAXNAME + 1, "MAXPATH component must fit in FS_MAXNAME");
@@ -50,8 +51,10 @@ struct vnode {
   int           ref;
   int           unhashed;
   int           valid;
+  int           nocache;
   uint64        nlookup;
   uint64        mnt_gen;
+  uint64        lru_seq;
   struct mount *mnt;
   short         type;
   short         major;
@@ -182,6 +185,7 @@ int           vp_is_live(const struct vnode *vp);
 struct vnode *vget(struct mount *mnt, uint inum);
 struct vnode *vdup(struct vnode *vp);
 void          vput(struct vnode *vp);
+void          vnode_purge_inactive_mount(struct mount *mnt, int send_forget);
 int           vfs_mount_busy(struct mount *mnt);
 
 int           fs_read(struct vnode *vp, void *dst, uint off, uint n);
