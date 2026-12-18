@@ -22,7 +22,7 @@
 #include "abi/blk_abi.h"
 #include "abi/fs_abi.h"
 #include "user/user.h"
-#include "user/ipc_loop.h"
+#include "user/fs_server.h"
 #include "user/bcache.h"
 
 #define FAT32_SIG0           0x55U
@@ -124,14 +124,13 @@ struct fat32_entry_loc {
   int  lfn_cnt;
 };
 
-static int recv_cap = -1;
 static int blk_cap = -1;
-static uint64 client_badge;       // Capability badge of the VFS session owning this mount
 
 static struct bbuf bbufs[NBUF];
 static struct bcache bc;
 static struct fat32_fs fat32fs;
 static struct fat32_node ntable[NINODE];
+static struct fs_server fs_srv;
 
 // ---- Little-endian & basic helpers ----
 
@@ -228,54 +227,15 @@ fat32_tolower(char c)
   return c;
 }
 
-// ---- IPC helpers ----
-
-static struct ipc_loop srv_loop;
+// ---- Node marshaling helper ----
 
 static void
-reply_status(uint64 rcvid, int status)
+fat32_fill_node(const struct fat32_node *fn, struct fs_node_info *out)
 {
-  if(rcvid == 0)
-    return;
-  struct ipc_reply_msg rep;
-  memset(&rep, 0, sizeof(rep));
-  rep.status = status;
-  ipc_loop_reply(&srv_loop, rcvid, &rep);
-}
-
-static void
-reply_node(uint64 rcvid, const struct fat32_node *fn)
-{
-  if(rcvid == 0)
-    return;
-  struct ipc_reply_msg rep;
-  memset(&rep, 0, sizeof(rep));
-  rep.status = 0;
-  rep.data[0] = (uint64)fn->inum;
-  rep.data[1] = (uint64)(ushort)fn->type;
-  rep.data[2] = 0;
-  rep.data[3] = 0;
-  ipc_loop_reply(&srv_loop, rcvid, &rep);
-}
-
-static int
-read_name_grant(const struct ipc_request_msg *req, char out[FS_MAXNAME + 1], uint *len_out)
-{
-  uint32 glen = req->grant_len[0];
-  if((req->grant_flags[0] & IPC_GRANT_R) == 0 ||
-     glen == 0 || glen > FS_MAXNAME)
-    return -1;
-
-  if(ipc_grant_read(req->rcvid, 0, out, 0, glen) != EIPC_OK)
-    return -1;
-
-  for(uint32 i = 0; i < glen; i++){
-    if(out[i] == '\0' || out[i] == '/')
-      return -1;
-  }
-  out[glen] = '\0';
-  *len_out = glen;
-  return 0;
+  out->inum = fn->inum;
+  out->type = fn->type;
+  out->major = 0;
+  out->minor = 0;
 }
 
 // ---- Node table management ----
@@ -1074,20 +1034,10 @@ fat32_parse_bpb(const uchar *boot, uint64 vol_blocks, struct fat32_fs *fs)
   return 0;
 }
 
-// ---- FS_OP_* RPC handlers ----
-
-static int
-check_session(const struct ipc_request_msg *req)
-{
-  if(!fat32fs.used)
-    return FS_ERR_UNMOUNTED;
-  if(req->badge == 0 || req->badge != client_badge)
-    return -1;
-  return 0;
-}
+// ---- FS_OP_* backend callbacks ----
 
 static void
-fat32_teardown_session(uint64 next_badge)
+fat32_teardown_session(void)
 {
   if(fat32fs.used){
     for(int i = 0; i < NINODE; i++){
@@ -1098,52 +1048,31 @@ fat32_teardown_session(uint64 next_badge)
     memset(&fat32fs, 0, sizeof(fat32fs));
     memset(ntable, 0, sizeof(ntable));
   }
-  client_badge = next_badge;
 }
 
 static void
-handle_mount(const struct ipc_request_msg *req)
+fat32_op_teardown(void *ctx)
 {
-  if(req->badge == 0 || req->badge < client_badge){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-  if(fat32fs.used){
-    if(req->badge == client_badge){
-      reply_status(req->rcvid, -1);
-      return;
-    }
-    // Replacement vfsd session (strictly newer CAP_W badge minted by init):
-    // reclaim FAT cluster chains of any open-but-unlinked (nlink == 0) nodes
-    // pinned by the dead VFS instance before resetting mount state.
-    fat32_teardown_session(req->badge);
-  }
+  (void)ctx;
+  fat32_teardown_session();
+}
 
-  struct ipc_request_msg breq;
-  struct ipc_reply_msg brep;
-  memset(&breq, 0, sizeof(breq));
-  memset(&brep, 0, sizeof(brep));
-  breq.tag = BLK_OP_INFO;
-  if(ipc_call(blk_cap, &breq, &brep) != EIPC_OK || brep.status < 0 ||
-     brep.data[1] != BSIZE || brep.data[3] != req->data[0]){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-  uint64 vol_blocks = brep.data[0];
+static int
+fat32_op_mount(void *ctx, uint dev, uint64 vol_blocks, struct fs_node_info *root_out)
+{
+  (void)ctx;
+  (void)dev;
 
-  if(bcache_init(&bc, bbufs, NBUF, blk_cap) < 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  if(bcache_init(&bc, bbufs, NBUF, blk_cap) < 0)
+    return FS_ERR_IO;
   memset(ntable, 0, sizeof(ntable));
 
   uchar boot[BSIZE];
   struct fat32_fs fs;
-  if(bcache_read_bytes(&bc, 0, boot, sizeof(boot)) != (int)sizeof(boot) ||
-     fat32_parse_bpb(boot, vol_blocks, &fs) < 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  if(bcache_read_bytes(&bc, 0, boot, sizeof(boot)) != (int)sizeof(boot))
+    return FS_ERR_IO;
+  if(fat32_parse_bpb(boot, vol_blocks, &fs) < 0)
+    return FS_ERR_INVAL;
 
   fat32fs = fs;
   fat32fs.used = 1;
@@ -1152,8 +1081,7 @@ handle_mount(const struct ipc_request_msg *req)
   struct fat32_node *root = fn_alloc_slot();
   if(root == 0){
     memset(&fat32fs, 0, sizeof(fat32fs));
-    reply_status(req->rcvid, -1);
-    return;
+    return FS_ERR_NOMEM;
   }
   root->inum = fat32fs.root_clus;
   root->vfs_refs = 1;
@@ -1163,43 +1091,37 @@ handle_mount(const struct ipc_request_msg *req)
   root->first_clus = fat32fs.root_clus;
   root->dirent_off = 0;
 
-  client_badge = req->badge;
-  reply_node(req->rcvid, root);
+  fat32_fill_node(root, root_out);
+  return FS_OK;
 }
 
-static void
-handle_unmount(const struct ipc_request_msg *req)
+static int
+fat32_op_unmount(void *ctx)
 {
+  (void)ctx;
   for(int i = 0; i < NINODE; i++){
-    if(ntable[i].used && ntable[i].vfs_refs > 0){
-      reply_status(req->rcvid, -1);
-      return;
-    }
+    if(ntable[i].used && ntable[i].vfs_refs > 0)
+      return FS_ERR_BUSY;
   }
-  fat32_teardown_session(client_badge);
-  reply_status(req->rcvid, 0);
+  fat32_teardown_session();
+  return FS_OK;
 }
 
-static void
-handle_lookup(const struct ipc_request_msg *req)
+static int
+fat32_op_lookup(void *ctx, uint dir_inum, const char *name, uint nlen,
+                struct fs_node_info *out)
 {
-  struct fat32_node *dp = fn_find_pinned((uint)req->data[0]);
-  if(dp == 0 || dp->type != T_DIR){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-
-  char name[FS_MAXNAME + 1];
-  uint nlen = 0;
-  if(read_name_grant(req, name, &nlen) < 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  (void)ctx;
+  struct fat32_node *dp = fn_find_pinned(dir_inum);
+  if(dp == 0)
+    return FS_ERR_BADF;
+  if(dp->type != T_DIR)
+    return FS_ERR_NOTDIR;
 
   if(nlen == 1 && name[0] == '.'){
     dp->vfs_refs++;
-    reply_node(req->rcvid, dp);
-    return;
+    fat32_fill_node(dp, out);
+    return FS_OK;
   }
 
   if(nlen == 2 && name[0] == '.' && name[1] == '.'){
@@ -1212,100 +1134,75 @@ handle_lookup(const struct ipc_request_msg *req)
     if(fat32_find_entry(dp->first_clus, dotdot, &de, &entry_off) == 0){
       if(fat32_first_cluster(&de) == 0){
         struct fat32_node *root = fn_find(fat32fs.root_clus);
-        if(root == 0){
-          reply_status(req->rcvid, -1);
-          return;
-        }
+        if(root == 0)
+          return FS_ERR_BADF;
         root->vfs_refs++;
-        reply_node(req->rcvid, root);
-        return;
+        fat32_fill_node(root, out);
+        return FS_OK;
       }
       struct fat32_node *parent = fn_get_entry(&de, entry_off, 1);
-      if(parent == 0){
-        reply_status(req->rcvid, -1);
-        return;
-      }
-      reply_node(req->rcvid, parent);
-      return;
+      if(parent == 0)
+        return FS_ERR_NOMEM;
+      fat32_fill_node(parent, out);
+      return FS_OK;
     }
     dp->vfs_refs++;
-    reply_node(req->rcvid, dp);
-    return;
+    fat32_fill_node(dp, out);
+    return FS_OK;
   }
 
   struct fat32_entry_loc loc;
-  if(fat32_locate_entry(dp, name, nlen, &loc) < 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  if(fat32_locate_entry(dp, name, nlen, &loc) < 0)
+    return FS_ERR_NOENT;
 
   struct fat32_node *fn = fn_get_entry(&loc.de, loc.entry_off, 1);
-  if(fn == 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-  reply_node(req->rcvid, fn);
+  if(fn == 0)
+    return FS_ERR_NOMEM;
+  fat32_fill_node(fn, out);
+  return FS_OK;
 }
 
-static void
-handle_create(const struct ipc_request_msg *req)
+static int
+fat32_op_create(void *ctx, uint dir_inum, const char *name, uint nlen,
+                short type, int open_existing, struct fs_node_info *out)
 {
-  struct fat32_node *dp = fn_find_pinned((uint)req->data[0]);
-  short type = (short)req->data[1];
-  int open_existing = (int)req->data[2];
-  if(dp == 0 || dp->type != T_DIR || dp->nlink < 1){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-
-  char name[FS_MAXNAME + 1];
-  uint nlen = 0;
-  if(read_name_grant(req, name, &nlen) < 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-  if((nlen == 1 && name[0] == '.') ||
-     (nlen == 2 && name[0] == '.' && name[1] == '.')){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  (void)ctx;
+  struct fat32_node *dp = fn_find_pinned(dir_inum);
+  if(dp == 0)
+    return FS_ERR_BADF;
+  if(dp->type != T_DIR)
+    return FS_ERR_NOTDIR;
+  if(dp->nlink < 1)
+    return FS_ERR_NOENT;
 
   // Check existing entries (including LFN) before restricting new names to 8.3.
   struct fat32_entry_loc loc;
   if(fat32_locate_entry(dp, name, nlen, &loc) == 0){
     if(open_existing && type == T_FILE && !(loc.de.attr & FAT32_ATTR_DIR)){
       struct fat32_node *ex = fn_get_entry(&loc.de, loc.entry_off, 1);
-      if(ex == 0){
-        reply_status(req->rcvid, -1);
-        return;
-      }
-      reply_node(req->rcvid, ex);
-      return;
+      if(ex == 0)
+        return FS_ERR_NOMEM;
+      fat32_fill_node(ex, out);
+      return FS_OK;
     }
-    reply_status(req->rcvid, -1);
-    return;
+    return FS_ERR_EXIST;
   }
 
   uchar name83[11];
-  if((type != T_FILE && type != T_DIR) ||
-     fat32_name83(name, nlen, name83) < 0 ||
-     !fn_has_free_slot()){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  if((type != T_FILE && type != T_DIR) || fat32_name83(name, nlen, name83) < 0)
+    return FS_ERR_INVAL;
+  if(!fn_has_free_slot())
+    return FS_ERR_NOMEM;
 
   uint clus = fat32_alloc_cluster();
-  if(clus == 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  if(clus == 0)
+    return FS_ERR_NOSPC;
 
   uchar attr = (type == T_DIR) ? FAT32_ATTR_DIR : FAT32_ATTR_ARCH;
   uint entry_off = 0;
   if(fat32_add_entry(dp->first_clus, name83, attr, clus, 0, &entry_off) < 0){
     fat32_free_chain(clus);
-    reply_status(req->rcvid, -1);
-    return;
+    return FS_ERR_IO;
   }
 
   if(type == T_DIR){
@@ -1321,8 +1218,7 @@ handle_create(const struct ipc_request_msg *req)
        fat32_add_entry(clus, dotdot, FAT32_ATTR_DIR, dotdot_clus, 0, &dot_off) < 0){
       fat32_remove_entry(entry_off);
       fat32_free_chain(clus);
-      reply_status(req->rcvid, -1);
-      return;
+      return FS_ERR_IO;
     }
   }
 
@@ -1337,59 +1233,45 @@ handle_create(const struct ipc_request_msg *req)
   if(fn == 0){
     fat32_remove_entry(entry_off);
     fat32_free_chain(clus);
-    reply_status(req->rcvid, -1);
-    return;
+    return FS_ERR_NOMEM;
   }
 
-  reply_node(req->rcvid, fn);
+  fat32_fill_node(fn, out);
+  return FS_OK;
 }
 
-static void
-handle_unlink(const struct ipc_request_msg *req)
+static int
+fat32_op_unlink(void *ctx, uint dir_inum, const char *name, uint nlen)
 {
-  struct fat32_node *dp = fn_find_pinned((uint)req->data[0]);
-  if(dp == 0 || dp->type != T_DIR){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-
-  char name[FS_MAXNAME + 1];
-  uint nlen = 0;
-  if(read_name_grant(req, name, &nlen) < 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-  if((nlen == 1 && name[0] == '.') ||
-     (nlen == 2 && name[0] == '.' && name[1] == '.')){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  (void)ctx;
+  struct fat32_node *dp = fn_find_pinned(dir_inum);
+  if(dp == 0)
+    return FS_ERR_BADF;
+  if(dp->type != T_DIR)
+    return FS_ERR_NOTDIR;
 
   struct fat32_entry_loc loc;
-  if(fat32_locate_entry(dp, name, nlen, &loc) < 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  if(fat32_locate_entry(dp, name, nlen, &loc) < 0)
+    return FS_ERR_NOENT;
 
   struct fat32_node *target = fn_get_entry(&loc.de, loc.entry_off, 0);
-  if(target == 0 || target == dp){
+  if(target == 0)
+    return FS_ERR_NOMEM;
+  if(target == dp){
     fn_release_temp(target);
-    reply_status(req->rcvid, -1);
-    return;
+    return FS_ERR_INVAL;
   }
 
   if(target->type == T_DIR && !fat32_is_dir_empty(target)){
     fn_release_temp(target);
-    reply_status(req->rcvid, -1);
-    return;
+    return FS_ERR_NOTEMPTY;
   }
 
   // Delete 8.3 entry before LFN slots so an interrupted unlink never leaves
   // an orphaned short-name alias visible on disk.
   if(fat32_remove_entry(loc.entry_off) < 0){
     fn_release_temp(target);
-    reply_status(req->rcvid, -1);
-    return;
+    return FS_ERR_IO;
   }
   for(int i = 0; i < loc.lfn_cnt; i++)
     fat32_remove_entry(loc.lfn_offs[i]);
@@ -1403,7 +1285,7 @@ handle_unlink(const struct ipc_request_msg *req)
     fn_free_slot(target);
   }
 
-  reply_status(req->rcvid, 0);
+  return FS_OK;
 }
 
 static int
@@ -1432,7 +1314,7 @@ fat32_readdir_to_grant(struct fat32_node *fn, uint64 rcvid, uint *off, uint n)
     for(; pos < fat32fs.cluster_size && tot + sizeof(xde) <= n; pos += sizeof(de)){
       uint deoff = fat32_clus_offset(clus) + pos;
       if(fat32_read_entry(deoff, &de) < 0)
-        return tot ? (int)tot : -1;
+        return tot ? (int)tot : FS_ERR_IO;
       if(de.name[0] == 0x00){
         *off = cur;
         return (int)tot;
@@ -1460,7 +1342,7 @@ fat32_readdir_to_grant(struct fat32_node *fn, uint64 rcvid, uint *off, uint n)
         memmove(xde.name, name, fat32_min(strlen(name), DIRSIZ));
       }
       if(ipc_grant_write(rcvid, 0, tot, &xde, sizeof(xde)) != EIPC_OK)
-        return tot ? (int)tot : -1;
+        return tot ? (int)tot : FS_ERR_INVAL;
       tot += sizeof(xde);
       *off = cur;
     }
@@ -1470,45 +1352,21 @@ fat32_readdir_to_grant(struct fat32_node *fn, uint64 rcvid, uint *off, uint n)
   return (int)tot;
 }
 
-static void
-handle_read_common(const struct ipc_request_msg *req, int is_readdir)
+static int
+fat32_read_common(uint64 rcvid, uint inum, uint *off_io, uint n, int is_readdir)
 {
-  struct fat32_node *fn = fn_find_pinned((uint)req->data[0]);
-  if(fn == 0 || (is_readdir && fn->type != T_DIR)){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  struct fat32_node *fn = fn_find_pinned(inum);
+  if(fn == 0)
+    return FS_ERR_BADF;
+  if(is_readdir && fn->type != T_DIR)
+    return FS_ERR_NOTDIR;
 
-  if(req->data[1] > 0xffffffffULL || req->data[2] > 0x7fffffffULL){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-  uint off = (uint)req->data[1];
-  uint n = (uint)req->data[2];
+  if(fn->type == T_DIR)
+    return fat32_readdir_to_grant(fn, rcvid, off_io, n);
 
-  if(n > 0 && ((req->grant_flags[0] & IPC_GRANT_W) == 0 || req->grant_len[0] < n)){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-
-  struct ipc_reply_msg rep;
-  memset(&rep, 0, sizeof(rep));
-
-  if(fn->type == T_DIR){
-    uint cur = off;
-    int r = fat32_readdir_to_grant(fn, req->rcvid, &cur, n);
-    rep.status = r;
-    rep.data[0] = (uint64)cur;
-    ipc_loop_reply(&srv_loop, req->rcvid, &rep);
-    return;
-  }
-
-  if(off > fn->size || off + n < off){
-    rep.status = 0;
-    rep.data[0] = (uint64)off;
-    ipc_loop_reply(&srv_loop, req->rcvid, &rep);
-    return;
-  }
+  uint off = *off_io;
+  if(off > fn->size || off + n < off)
+    return 0;
   if(off + n > fn->size)
     n = fn->size - off;
 
@@ -1523,50 +1381,46 @@ handle_read_common(const struct ipc_request_msg *req, int is_readdir)
     } else if(bcache_read_bytes(&bc,
                                 fat32_clus_offset(clus) + (off % fat32fs.cluster_size),
                                 buf, m) != (int)m){
-      reply_status(req->rcvid, -1);
-      return;
+      return FS_ERR_IO;
     }
-    if(ipc_grant_write(req->rcvid, 0, tot, buf, m) != EIPC_OK){
-      reply_status(req->rcvid, -1);
-      return;
-    }
+    if(ipc_grant_write(rcvid, 0, tot, buf, m) != EIPC_OK)
+      return FS_ERR_INVAL;
     tot += m;
     off += m;
   }
 
-  rep.status = (int)tot;
-  rep.data[0] = (uint64)off;
-  ipc_loop_reply(&srv_loop, req->rcvid, &rep);
+  *off_io = off;
+  return (int)tot;
 }
 
-static void
-handle_write(const struct ipc_request_msg *req)
+static int
+fat32_op_read(void *ctx, uint64 rcvid, uint inum, uint *off_io, uint n)
 {
-  struct fat32_node *fn = fn_find_pinned((uint)req->data[0]);
-  if(fn == 0 || fn->type != T_FILE){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  (void)ctx;
+  return fat32_read_common(rcvid, inum, off_io, n, 0);
+}
 
-  if(req->data[1] > 0xffffffffULL || req->data[2] > 0x7fffffffULL){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-  uint off = (uint)req->data[1];
-  uint n = (uint)req->data[2];
+static int
+fat32_op_readdir(void *ctx, uint64 rcvid, uint inum, uint *off_io, uint n)
+{
+  (void)ctx;
+  return fat32_read_common(rcvid, inum, off_io, n, 1);
+}
 
-  if(off > fn->size || off + n < off){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-  if(n == 0){
-    reply_status(req->rcvid, 0);
-    return;
-  }
-  if((req->grant_flags[0] & IPC_GRANT_R) == 0 || req->grant_len[0] < n){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+static int
+fat32_op_write(void *ctx, uint64 rcvid, uint inum, uint off, uint n)
+{
+  (void)ctx;
+  struct fat32_node *fn = fn_find_pinned(inum);
+  if(fn == 0)
+    return FS_ERR_BADF;
+  if(fn->type != T_FILE)
+    return FS_ERR_ISDIR;
+
+  if(off > fn->size || off + n < off)
+    return FS_ERR_INVAL;
+  if(n == 0)
+    return 0;
 
   uchar buf[BSIZE];
   uint tot = 0;
@@ -1575,8 +1429,8 @@ handle_write(const struct ipc_request_msg *req)
   while(tot < n){
     uint m = fat32_min(n - tot, fat32fs.cluster_size - (off % fat32fs.cluster_size));
     m = fat32_min(m, BSIZE);
-    if(ipc_grant_read(req->rcvid, 0, buf, tot, m) != EIPC_OK){
-      err = 1;
+    if(ipc_grant_read(rcvid, 0, buf, tot, m) != EIPC_OK){
+      err = FS_ERR_INVAL;
       break;
     }
     int full_clus = ((off % fat32fs.cluster_size) == 0 &&
@@ -1596,7 +1450,7 @@ handle_write(const struct ipc_request_msg *req)
     if(bcache_write_bytes(&bc,
                           fat32_clus_offset(clus) + (off % fat32fs.cluster_size),
                           buf, m) != (int)m){
-      err = 1;
+      err = FS_ERR_IO;
       break;
     }
     tot += m;
@@ -1606,44 +1460,37 @@ handle_write(const struct ipc_request_msg *req)
   if(off > fn->size)
     fn->size = off;
   if(tot > 0 || !err){
-    if(fat32_sync_node(fn) < 0){
-      reply_status(req->rcvid, -1);
-      return;
-    }
+    if(fat32_sync_node(fn) < 0)
+      return FS_ERR_IO;
   }
-  if(err){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-  reply_status(req->rcvid, (int)tot);
+  if(err)
+    return err;
+  return (int)tot;
 }
 
-static void
-handle_stat(const struct ipc_request_msg *req)
+static int
+fat32_op_stat(void *ctx, uint inum, struct fs_stat_info *out)
 {
-  struct fat32_node *fn = fn_find_pinned((uint)req->data[0]);
-  if(fn == 0){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  (void)ctx;
+  struct fat32_node *fn = fn_find_pinned(inum);
+  if(fn == 0)
+    return FS_ERR_BADF;
 
-  struct ipc_reply_msg rep;
-  memset(&rep, 0, sizeof(rep));
-  rep.status = 0;
-  rep.data[0] = (uint64)(ushort)fn->type;
-  rep.data[1] = (uint64)(ushort)fn->nlink;
-  rep.data[2] = (uint64)fn->size;
-  ipc_loop_reply(&srv_loop, req->rcvid, &rep);
+  out->type = fn->type;
+  out->nlink = fn->nlink;
+  out->size = (uint64)fn->size;
+  return FS_OK;
 }
 
-static void
-handle_trunc(const struct ipc_request_msg *req)
+static int
+fat32_op_trunc(void *ctx, uint inum)
 {
-  struct fat32_node *fn = fn_find_pinned((uint)req->data[0]);
-  if(fn == 0 || fn->type != T_FILE){
-    reply_status(req->rcvid, -1);
-    return;
-  }
+  (void)ctx;
+  struct fat32_node *fn = fn_find_pinned(inum);
+  if(fn == 0)
+    return FS_ERR_BADF;
+  if(fn->type != T_FILE)
+    return FS_ERR_ISDIR;
 
   if(fn->first_clus >= 2){
     fat32_free_after(fn->first_clus);
@@ -1653,14 +1500,13 @@ handle_trunc(const struct ipc_request_msg *req)
   fn->cache_clus_no = 0;
   fn->size = 0;
   fat32_sync_node(fn);
-  reply_status(req->rcvid, 0);
+  return FS_OK;
 }
 
 static void
-handle_forget(const struct ipc_request_msg *req)
+fat32_op_forget(void *ctx, uint inum, uint64 nlookup)
 {
-  uint inum = (uint)req->data[0];
-  uint64 nlookup = req->data[1];
+  (void)ctx;
   struct fat32_node *fn = fn_find(inum);
   if(fn != 0 && nlookup > 0){
     if(nlookup >= fn->vfs_refs)
@@ -1674,8 +1520,24 @@ handle_forget(const struct ipc_request_msg *req)
       fn_free_slot(fn);
     }
   }
-  reply_status(req->rcvid, 0);
 }
+
+static const struct fs_ops fat32_ops = {
+  .teardown = fat32_op_teardown,
+  .mount    = fat32_op_mount,
+  .unmount  = fat32_op_unmount,
+  .lookup   = fat32_op_lookup,
+  .create   = fat32_op_create,
+  .mknod    = 0,
+  .unlink   = fat32_op_unlink,
+  .link     = 0,
+  .read     = fat32_op_read,
+  .readdir  = fat32_op_readdir,
+  .write    = fat32_op_write,
+  .stat     = fat32_op_stat,
+  .trunc    = fat32_op_trunc,
+  .forget   = fat32_op_forget,
+};
 
 int
 main(int argc, char *argv[])
@@ -1683,76 +1545,11 @@ main(int argc, char *argv[])
   if(argc < 3)
     exit(1);
 
-  recv_cap = atoi(argv[1]);
+  int recv_cap = atoi(argv[1]);
   blk_cap = atoi(argv[2]);
 
-  ipc_loop_init(&srv_loop, recv_cap);
-  struct ipc_request_msg req;
-  while(ipc_loop_next(&srv_loop, &req) == EIPC_OK){
-    if(req.tag == IPC_TAG_NOTIFY)
-      continue;
-    if(req.rcvid == 0)
-      continue;
-
-    if(req.tag == FS_OP_PING){
-      reply_status(req.rcvid, 0);
-      continue;
-    }
-    if(req.tag == FS_OP_MOUNT){
-      handle_mount(&req);
-      continue;
-    }
-    if(req.tag < FS_OP_UNMOUNT || req.tag > FS_OP_FORGET){
-      reply_status(req.rcvid, EIPC_INVAL);
-      continue;
-    }
-
-    int src = check_session(&req);
-    if(src < 0){
-      reply_status(req.rcvid, (req.tag == FS_OP_FORGET) ? 0 : src);
-      continue;
-    }
-
-    switch(req.tag){
-    case FS_OP_UNMOUNT:
-      handle_unmount(&req);
-      break;
-    case FS_OP_LOOKUP:
-      handle_lookup(&req);
-      break;
-    case FS_OP_CREATE:
-      handle_create(&req);
-      break;
-    case FS_OP_MKNOD:
-    case FS_OP_LINK:
-      reply_status(req.rcvid, -1);
-      break;
-    case FS_OP_UNLINK:
-      handle_unlink(&req);
-      break;
-    case FS_OP_READ:
-      handle_read_common(&req, 0);
-      break;
-    case FS_OP_READDIR:
-      handle_read_common(&req, 1);
-      break;
-    case FS_OP_WRITE:
-      handle_write(&req);
-      break;
-    case FS_OP_STAT:
-      handle_stat(&req);
-      break;
-    case FS_OP_TRUNC:
-      handle_trunc(&req);
-      break;
-    case FS_OP_FORGET:
-      handle_forget(&req);
-      break;
-    default:
-      reply_status(req.rcvid, EIPC_INVAL);
-      break;
-    }
-  }
-
+  if(fs_server_init(&fs_srv, recv_cap, blk_cap, &fat32_ops, 0) < 0)
+    exit(1);
+  fs_server_run(&fs_srv);
   exit(0);
 }
