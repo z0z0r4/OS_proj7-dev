@@ -9,7 +9,7 @@
 #define NCPU            8                  // maximum number of CPUs
 #define MAXARG         32                  // max exec arguments
 #define MAXENV         32                  // max execve environment variables
-#define MAXPATH       128                  // maximum program/argument path length
+#define MAXPATH       512                  // maximum program/argument path length
 #define USERSTACK       2                  // user stack pages (8 KiB)
 #define PROC_TIER_FREE      0              // untiered process (init & ordinary user apps)
 #define PROC_TIER_USER_MAX 99              // max topology tier assignable by non-init processes

@@ -33,7 +33,9 @@ python3 "$ROOT_DIR/tests/runner/run_qemu_case.py" \
   --cmd-timeout 180 \
   --expect "mount: ext2 on /mnt dev 2" \
   --expect "verylongfilename.txt 2 " \
+  --expect "ext2_path_beyond_legacy_128_limit_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef_tail.txt 2 " \
   --expect-count "ext2-long-ok" 2 \
+  --expect-count "ext2-maxpath160-ok" 2 \
   --expect-count "Hello, world" 2 \
   --expect-count "ext2-first" 2 \
   --expect-count "ext2-second" 2 \

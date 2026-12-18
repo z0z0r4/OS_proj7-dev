@@ -1,4 +1,5 @@
 #include "kernel/types.h"
+#include "kernel/param.h"
 #include "include/stat.h"
 #include "abi/fs_abi.h"
 #include "user/user.h"
@@ -32,7 +33,7 @@ fmtname(char *path)
 void
 ls(char *path)
 {
-  char buf[512], *p;
+  char buf[MAXPATH], *p;
   int fd;
   struct stat st;
 

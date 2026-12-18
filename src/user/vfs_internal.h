@@ -26,7 +26,7 @@
 #define VNODE_INACTIVE_PER_MNT 16
 
 _Static_assert(CAP_VFSD < NOIPC, "CAP_VFSD must fit in NOIPC");
-_Static_assert(MAXPATH <= FS_MAXNAME + 1, "MAXPATH component must fit in FS_MAXNAME");
+_Static_assert(MAXPATH >= FS_MAXNAME + 2, "MAXPATH must accommodate '/' + FS_MAXNAME");
 
 enum fs_type {
   FS_NONE  = 0,
@@ -69,7 +69,7 @@ struct mount {
   struct vnode    *mountpoint;
   struct vnode    *parent;
   struct vnode    *root;
-  char             mp_name[MAXPATH];
+  char             mp_name[FS_MAXNAME + 1];
   char             mp_subpath[MAXPATH];
   uint64           close_gen;
   uint64           last_drain_gen;
@@ -165,7 +165,7 @@ vfs_strncmp(const char *p, const char *q, uint n)
 static inline int
 namecmp(const char *s, const char *t)
 {
-  return vfs_strncmp(s, t, MAXPATH);
+  return vfs_strncmp(s, t, FS_MAXNAME + 1);
 }
 
 static inline uint32
@@ -174,7 +174,7 @@ fs_namelen(const char *name)
   if(name == 0)
     return 0;
   uint32 n = 0;
-  while(n < MAXPATH - 1 && name[n] != '\0')
+  while(n < FS_MAXNAME + 1 && name[n] != '\0')
     n++;
   return n;
 }

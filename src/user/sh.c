@@ -1,6 +1,7 @@
 // Shell.
 
 #include "kernel/types.h"
+#include "kernel/param.h"
 #include "user/user.h"
 #include "include/fcntl.h"
 
@@ -293,8 +294,8 @@ try_builtin(char *cmd)
 int
 main(void)
 {
-  static char buf[256];
-  static char expbuf[256];
+  static char buf[MAXPATH];
+  static char expbuf[MAXPATH];
   int fd;
 
   // Ensure that three file descriptors are open.

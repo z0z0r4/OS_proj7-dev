@@ -120,7 +120,7 @@ vfs_lookup(struct vnode *dp, const char *name)
 }
 
 static char *
-skipelem(char *path, char *name)
+skipelem(char *path, char *name, int *too_long)
 {
   while(*path == '/')
     path++;
@@ -130,8 +130,11 @@ skipelem(char *path, char *name)
   while(*path != '/' && *path != 0)
     path++;
   int len = (int)(path - s);
-  if(len >= MAXPATH)
-    len = MAXPATH - 1;
+  if(len > (int)FS_MAXNAME){
+    if(too_long)
+      *too_long = 1;
+    return 0;
+  }
   memmove(name, s, len);
   name[len] = '\0';
   while(*path == '/')
@@ -184,7 +187,8 @@ namex_ext(int pid, char *path, int nameiparent, char *name,
   if(vp == 0)
     return 0;
 
-  while((path = skipelem(path, name)) != 0){
+  int too_long = 0;
+  while((path = skipelem(path, name, &too_long)) != 0){
     if(vp->type != T_DIR){
       vput(vp);
       return 0;
@@ -212,6 +216,10 @@ namex_ext(int pid, char *path, int nameiparent, char *name,
       next = mroot;
     }
     vp = next;
+  }
+  if(too_long){
+    vput(vp);
+    return 0;
   }
 
   if(nameiparent){
@@ -401,9 +409,10 @@ vfs_resolve_subpath(int pid, char *path, int allow_dead_tail,
 
   int valid = (vp->mnt != 0 && vp == vp->mnt->root);
   struct mount *base_mnt = valid ? vp->mnt : 0;
-  char elem[MAXPATH];
+  char elem[FS_MAXNAME + 1];
+  int too_long = 0;
 
-  while((path = skipelem(path, elem)) != 0){
+  while((path = skipelem(path, elem, &too_long)) != 0){
     if(vp->type != T_DIR){
       vput(vp);
       return -1;
@@ -418,14 +427,14 @@ vfs_resolve_subpath(int pid, char *path, int allow_dead_tail,
         vput(vp);
         return -1;
       }
-      while((path = skipelem(path, elem)) != 0){
+      while((path = skipelem(path, elem, &too_long)) != 0){
         if(subpath_apply(subpath_out, elem) < 0){
           vput(vp);
           return -1;
         }
       }
       vput(vp);
-      if(subpath_out[0] == '\0')
+      if(too_long || subpath_out[0] == '\0')
         return -1;
       *mnt_out = base_mnt;
       return 0;
@@ -455,7 +464,7 @@ vfs_resolve_subpath(int pid, char *path, int allow_dead_tail,
   }
 
   vput(vp);
-  if(!valid || base_mnt == 0 || subpath_out[0] == '\0')
+  if(too_long || !valid || base_mnt == 0 || subpath_out[0] == '\0')
     return -1;
   *mnt_out = base_mnt;
   return 0;
