@@ -128,8 +128,6 @@ flowchart TB
    - 目前 `xv6fsd`、`ext2d`、`fat32d` 均已基于 `init` 派生的单调递增 `CAP_W` `badge` 实现跨 `vfsd` 重启的会话重置与孤儿回收，且 `vfsd` 已在内部维护挂载代次（`mnt->gen` / `vp->mnt_gen`）支撑根卷 `xv6fsd` 崩溃后的按需自动重挂载与旧句柄失效；对于已挂载的非根卷后端自身重启，当前由新后端按 `FS_ERR_UNMOUNTED` 诚实拒绝旧句柄直至 `umount` + `mount`，后续如支持非根卷热重挂可在协议层进一步传递显式卷代次标签。
 3. **数据面按需加速与宏/微内核量化性能对比**
    - 已有 `ipc_reply_recv` 循环合并、64 位字宽内核 `memset`/`memmove` 与 `ulib` `gets()` 缓存等优化；后续如大块文件吞吐成为瓶颈，可在 `vfsd`、文件系统服务与 `virtio_diskd` 之间按需评估预映射共享内存缓冲池，并开展与宏内核基线的关键负载（`vfsbench`、全量 `usertests` 等）双架构量化性能对比。
-4. **Web 教学控制台微内核观测增强**
-   - 当前 `web/` 已将调用链源码锚点迁移至真实微内核用户态服务符号（`vfsd.c` / `xv6fsd.c` / `ext2d.c` / `fat32d.c` / `virtio_diskd.c` 等），后续可扩展实时展示双架构微内核服务 DAG 状态、IPC 流量统计与故障注入自愈过程。
 
 ---
 
@@ -142,7 +140,7 @@ flowchart TB
   - 设计文档、基线审计与 AI 提示词记录遵循 **CC-BY-SA-4.0**（见 [CC-BY-SA-4.0.txt](../../LICENSES/CC-BY-SA-4.0.txt)）。
 - **上游基线与第三方源码来源**：
   1. **MIT `xv6-riscv` rev5**：https://github.com/mit-pdos/xv6-riscv/releases/tag/xv6-riscv-rev5 （`MIT`，见 [src/LICENSE](../../src/LICENSE)）；`src/user/tests/cowtest.c` 衍生自 MIT xv6-riscv labs 并适配双架构；
-  2. **2026 北航扩展版（"颜值爆表"团队 `xv6-vfs-hal`）**：https://gitlab.eduxiji.net/educg-group-48534-3136859/T2026100069911110-2748 （代码 `BSD-2-Clause`，文档 `CC-BY-SA-4.0`），提供 VFS/ext2/FAT32/块层/HAL、测试编排与 Web 教学控制台基线；
+  2. **2026 北航扩展版（"颜值爆表"团队 `xv6-vfs-hal`）**：https://gitlab.eduxiji.net/educg-group-48534-3136859/T2026100069911110-2748 （代码 `BSD-2-Clause`，文档 `CC-BY-SA-4.0`），提供 VFS/ext2/FAT32/块层/HAL 与测试编排基线；
   3. **`xv6-loongarch-exp`**：https://github.com/SKT-CPUOS/xv6-loongarch-exp （`MIT` / xv6 衍生），为 `src/kernel/arch/loongarch/` 与 `src/user/lib/user_loongarch.ld` 移植层提供初始基础并经基线与本队重构；
   4. **`yanjun-wen/xv6-extend-vfs` 官方测例**：https://github.com/yanjun-wen/xv6-extend-vfs （commit `21a6ac6805e3f7309da5576423eb4feb0efc8566`，`GPL-3.0-only`，见 [GPL-3.0-only.txt](../../LICENSES/GPL-3.0-only.txt) 与 [VFS_TESTS_PIN.txt](../../tests/VFS_TESTS_PIN.txt)），包含独立用户态测试源码 `src/user/tests/test1.c`、`src/user/tests/test2.c`、`src/tests/hello.c` 与脚本 `src/tests/cmds.sh`。
 
