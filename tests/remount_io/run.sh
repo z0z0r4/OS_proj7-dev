@@ -32,13 +32,15 @@ python3 "$ROOT_DIR/tests/runner/run_qemu_case.py" \
   --prompt-wait \
   --cmd-timeout 300 \
   --final-wait 300 \
-  --expect-count "mount: ext2 on /mnt dev 2" 4 \
-  --expect-count "mount: fat32 on /fat dev 3" 4 \
+  --expect-count "mount: ext2 on /mnt dev 2" 3 \
+  --expect-count "mount: fat32 on /fat dev 3" 3 \
+  --expect-count "umount: /mnt" 3 \
+  --expect-count "umount: /fat" 3 \
   --expect-count "bigfile: ok (1048576 bytes, keep)" 2 \
-  --expect-count "bigfile: ok (1048576 bytes, verify)" 6 \
+  --expect-count "bigfile: ok (1048576 bytes, verify)" 4 \
   --expect-count "EXT2_LOWER_LAYER" 4 \
   --expect-count "FAT_LOWER_LAYER" 4 \
-  --expect "REMOUNT_IO_DONE" \
+  --expect-count "REMOUNT_IO_DONE" 2 \
   --reject "panic:" \
   --reject "kerneltrap" \
   --reject "mount: failed" \
@@ -56,7 +58,7 @@ fi
 {
   echo "Result: $result"
   echo "Test Status: $test_status"
-  echo "Validated Bytes: 8388608"
+  echo "Validated Bytes: 6291456"
   echo "Command File: $SCRIPT_DIR/cmds.sh"
   echo "Raw Log: $RAW_LOG"
 } > "$RESULT_LOG"

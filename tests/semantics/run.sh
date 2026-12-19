@@ -31,17 +31,17 @@ python3 "$ROOT_DIR/tests/runner/run_qemu_case.py" \
   --log "$RAW_LOG" \
   --prompt-wait \
   --cmd-timeout 180 \
-  --expect "mount: ext2 on /mnt dev 2" \
-  --expect "mount: fat32 on /fat dev 3" \
+  --expect-count "mount: ext2 on /mnt dev 2" 2 \
+  --expect-count "mount: fat32 on /fat dev 3" 2 \
   --expect-count "EXT2_EXEC_OK" 2 \
   --expect-count "FAT32_EXEC_OK" 2 \
   --expect-count "VFS_PARENT_OK" 3 \
   --expect-count "Hello, world" 2 \
-  --expect "link /fat/a.txt /fat/b.txt: failed" \
+  --expect-count "link /fat/a.txt /fat/b.txt: failed" 1 \
   --expect-count "unlinkopen: ok" 2 \
   --expect-count "umount: busy or invalid" 2 \
-  --expect "umount: /mnt" \
-  --expect "umount: /fat" \
+  --expect-count "umount: /mnt" 1 \
+  --expect-count "umount: /fat" 1 \
   --expect-count "XV6_MNT_BASE" 2 \
   --expect-count "XV6_FAT_BASE" 2 \
   --expect-count "UMOUNT_SEMANTICS_OK" 2 \

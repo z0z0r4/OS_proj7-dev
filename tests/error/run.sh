@@ -35,10 +35,10 @@ python3 "$ROOT_DIR/tests/runner/run_qemu_case.py" \
   --expect-count "mount: failed" 7 \
   --expect-count "mount: ext2 on /mnt dev 2" 1 \
   --expect-count "mount: fat32 on /fat dev 3" 1 \
-  --expect "link /mnt/hello.c /fat/cross.txt: failed" \
-  --expect "rm: /mnt/no_such_file failed to delete" \
-  --expect "rm: /fat/no_such.txt failed to delete" \
-  --expect "ERROR_PATH_DONE" \
+  --expect-count "link /mnt/hello.c /fat/cross.txt: failed" 1 \
+  --expect-count "rm: /mnt/no_such_file failed to delete" 1 \
+  --expect-count "rm: /fat/no_such.txt failed to delete" 1 \
+  --expect-count "ERROR_PATH_DONE" 2 \
   --reject "panic:" \
   --reject "kerneltrap"
 test_status=$?
