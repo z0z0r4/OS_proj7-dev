@@ -139,14 +139,36 @@ fs_attach(struct mount *mnt, uint64 inum, short type, short major, short minor)
 int
 vfs_mount_busy(struct mount *mnt)
 {
-  for(int i = 0; i < NVNODE; i++){
-    struct vnode *vp = &vtable[i];
-    if(vp->ref == 0 || vp->mnt != mnt)
-      continue;
-    int refs = vp->ref - (vp == mnt->root);
-    if(refs > 0)
+  if(mnt == 0)
+    return 0;
+
+  for(int i = 1; i < NMOUNT; i++){
+    if(&mtable[i] != mnt && mtable[i].state != MOUNT_FREE &&
+       mtable[i].parent_mnt == mnt)
       return 1;
   }
+
+  for(int i = 0; i < NPROC; i++){
+    if(procs[i].used && procs[i].cwd != 0 &&
+       procs[i].cwd->mnt == mnt &&
+       procs[i].cwd->mnt_gen == mnt->gen)
+      return 1;
+  }
+
+  for(int i = 0; i < NFILE; i++){
+    if(vfiles[i].refcnt > 0 && vfiles[i].type == VF_INODE &&
+       vfiles[i].vp != 0 && vfiles[i].vp->mnt == mnt &&
+       vfiles[i].mnt_gen == mnt->gen)
+      return 1;
+  }
+
+  for(int i = 0; i < NEXEC_SLOT; i++){
+    if(exec_slots[i].used && exec_slots[i].vp != 0 &&
+       exec_slots[i].vp->mnt == mnt &&
+       exec_slots[i].vp->mnt_gen == mnt->gen)
+      return 1;
+  }
+
   return 0;
 }
 
@@ -164,7 +186,7 @@ fs_dispatch(struct vnode *vp, const struct ipc_request_msg *req,
     return -1;
 
   int is_root_mnt = (vp->mnt == &mtable[0]);
-  int is_root_dir = (vp == mtable[0].root);
+  int is_root_dir = (mtable[0].root != 0 && vp == mtable[0].root->d_vnode);
   int rc = (ngrants > 0)
     ? ipc_call_grant(cap, req, rep, g, ngrants)
     : ipc_call(cap, req, rep);
@@ -347,8 +369,9 @@ fs_lookup(struct vnode *dp, const char *name)
   if(st == FS_ERR_NOMEM && d_shrink_mount(mnt, 1) > 0){
     memset(&rep, 0, sizeof(rep));
     struct vnode *rdp = (dp->mnt == &mtable[0] && mtable[0].root != 0 &&
-                         dp->inum == mtable[0].root->inum)
-      ? mtable[0].root : dp;
+                         mtable[0].root->d_vnode != 0 &&
+                         dp->inum == mtable[0].root->d_vnode->inum)
+      ? mtable[0].root->d_vnode : dp;
     st = fs_dispatch(rdp, &req, &rep, &g, 1, 1);
   }
   if(st != 0)
@@ -391,8 +414,9 @@ fs_create(struct vnode *dp, const char *name, short type,
   if(st == FS_ERR_NOMEM && d_shrink_mount(mnt, 1) > 0){
     memset(&rep, 0, sizeof(rep));
     struct vnode *rdp = (dp->mnt == &mtable[0] && mtable[0].root != 0 &&
-                         dp->inum == mtable[0].root->inum)
-      ? mtable[0].root : dp;
+                         mtable[0].root->d_vnode != 0 &&
+                         dp->inum == mtable[0].root->d_vnode->inum)
+      ? mtable[0].root->d_vnode : dp;
     st = fs_dispatch(rdp, &req, &rep, &g, 1, 1);
   }
   if(st != 0)
@@ -463,8 +487,16 @@ fs_mount_volume(struct mount *mnt)
   if(ipc_call(cap, &req, &rep) != EIPC_OK || rep.status != 0)
     return -1;
 
-  mnt->root = fs_attach(mnt, rep.data[0],
-                        (short)rep.data[1], (short)rep.data[2], (short)rep.data[3]);
+  struct vnode *rvp = fs_attach(mnt, rep.data[0],
+                                (short)rep.data[1], (short)rep.data[2],
+                                (short)rep.data[3]);
+  if(rvp == 0){
+    (void)fs_unmount_volume(mnt);
+    return -1;
+  }
+
+  mnt->root = d_alloc_root(mnt, rvp);
+  vput(rvp);
   if(mnt->root == 0){
     (void)fs_unmount_volume(mnt);
     return -1;

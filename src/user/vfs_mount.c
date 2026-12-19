@@ -27,8 +27,14 @@ vfs_mark_root_stale(void)
   if(root->state == MOUNT_FREE)
     return;
   (void)d_shrink_mount(root, 0);
+  struct dentry *old_root = root->root;
+  root->root = 0;
   root->state = MOUNT_FREE;
   root->gen = ++mount_gen_seq;
+  if(old_root != 0){
+    d_drop(old_root);
+    dput_ext(old_root, 0);
+  }
 }
 
 int
@@ -51,7 +57,7 @@ vfs_remount_root(void)
     return -1;
   }
   if(rep.status == FS_ERR_BUSY &&
-     root->state == MOUNTED && root->root != 0){
+     root->state == MOUNTED && !root->dead && root->root != 0){
     return 0;
   }
   if(rep.status != 0){
@@ -59,18 +65,27 @@ vfs_remount_root(void)
     return -1;
   }
 
-  struct vnode *old_root = root->root;
-  root->root = 0;
   (void)d_shrink_mount(root, 0);
+  struct dentry *old_root = root->root;
+  root->root = 0;
 
   root->state = MOUNTING;
   root->fstype = FS_XV6;
   root->dev = ROOTDEV;
+  root->dead = 0;
   root->gen = ++mount_gen_seq;
 
-  struct vnode *new_root = fs_attach(root, rep.data[0],
-                                     (short)rep.data[1], (short)rep.data[2],
-                                     (short)rep.data[3]);
+  struct vnode *new_root_vp = fs_attach(root, rep.data[0],
+                                        (short)rep.data[1], (short)rep.data[2],
+                                        (short)rep.data[3]);
+  if(new_root_vp == 0){
+    root->root = old_root;
+    root->state = MOUNT_FREE;
+    return -1;
+  }
+
+  struct dentry *new_root = d_alloc_root(root, new_root_vp);
+  vput(new_root_vp);
   if(new_root == 0){
     root->root = old_root;
     root->state = MOUNT_FREE;
@@ -83,27 +98,20 @@ vfs_remount_root(void)
   for(int i = 0; i < NPROC; i++){
     if(procs[i].used && procs[i].cwd != 0 &&
        procs[i].cwd->mnt == root &&
-       procs[i].cwd->inum == new_root->inum &&
-       procs[i].cwd != new_root){
+       procs[i].cwd->inum == new_root->d_vnode->inum &&
+       procs[i].cwd != new_root->d_vnode){
       struct vnode *prev = procs[i].cwd;
-      procs[i].cwd = vdup(new_root);
-      vput(prev);
+      procs[i].cwd = vdup(new_root->d_vnode);
+      vput_ext(prev, 0);
     }
   }
 
-  for(int i = 1; i < NMOUNT; i++){
-    if(mtable[i].state != MOUNT_FREE && mtable[i].parent != 0 &&
-       mtable[i].parent->mnt == root &&
-       mtable[i].parent->inum == new_root->inum &&
-       mtable[i].parent != new_root){
-      struct vnode *prev = mtable[i].parent;
-      mtable[i].parent = vdup(new_root);
-      vput(prev);
-    }
+  if(old_root != 0){
+    while(old_root->d_children != 0)
+      d_reparent(old_root->d_children, new_root);
+    d_drop(old_root);
+    dput_ext(old_root, 0);
   }
-
-  if(old_root != 0)
-    vput_ext(old_root, 0);
   return 0;
 }
 
@@ -115,14 +123,25 @@ vfs_mount_root(void)
   return vfs_remount_root();
 }
 
-struct vnode *
-vfs_root(void)
+struct dentry *
+vfs_root_dentry(void)
 {
-  if(mtable[0].state != MOUNTED){
+  if(mtable[0].state != MOUNTED || mtable[0].dead || mtable[0].root == 0){
     if(vfs_remount_root() < 0)
       return 0;
   }
-  return vdup(mtable[0].root);
+  return dget(mtable[0].root);
+}
+
+struct vnode *
+vfs_root(void)
+{
+  struct dentry *d = vfs_root_dentry();
+  if(d == 0)
+    return 0;
+  struct vnode *vp = (d->d_vnode != 0) ? vdup(d->d_vnode) : 0;
+  dput(d);
+  return vp;
 }
 
 struct mount *
@@ -134,8 +153,9 @@ vfs_mountpoint(struct vnode *vp)
     struct mount *mnt = &mtable[i];
     if(mnt->state != MOUNT_FREE &&
        mnt->mountpoint != 0 &&
-       mnt->mountpoint->dev == vp->dev &&
-       mnt->mountpoint->inum == vp->inum)
+       mnt->mountpoint->d_vnode != 0 &&
+       mnt->mountpoint->d_vnode->dev == vp->dev &&
+       mnt->mountpoint->d_vnode->inum == vp->inum)
       return mnt;
   }
   return 0;
@@ -150,10 +170,12 @@ vfs_mounted_root(struct vnode *vp)
     struct mount *mnt = &mtable[i];
     if(mnt->state == MOUNTED &&
        mnt->mountpoint != 0 &&
-       mnt->mountpoint->dev == vp->dev &&
-       mnt->mountpoint->inum == vp->inum &&
-       mnt->root != 0)
-      return vdup(mnt->root);
+       mnt->mountpoint->d_vnode != 0 &&
+       mnt->mountpoint->d_vnode->dev == vp->dev &&
+       mnt->mountpoint->d_vnode->inum == vp->inum &&
+       mnt->root != 0 &&
+       mnt->root->d_vnode != 0)
+      return vdup(mnt->root->d_vnode);
   }
   return 0;
 }
@@ -169,11 +191,12 @@ vfs_child_mount_by_name(const struct vnode *dp, const char *name)
   for(int i = 1; i < NMOUNT; i++){
     struct mount *mnt = &mtable[i];
     if(mnt->state == MOUNTED &&
-       mnt->parent != 0 &&
        mnt->mountpoint != 0 &&
-       mnt->parent->dev == dp->dev &&
-       mnt->parent->inum == dp->inum &&
-       namecmp(mnt->mp_name, name) == 0)
+       mnt->mountpoint->d_parent != 0 &&
+       mnt->mountpoint->d_parent->d_vnode != 0 &&
+       mnt->mountpoint->d_parent->d_vnode->dev == dp->dev &&
+       mnt->mountpoint->d_parent->d_vnode->inum == dp->inum &&
+       namecmp(mnt->mountpoint->d_name, name) == 0)
       return mnt;
   }
   return 0;
@@ -189,14 +212,16 @@ vfs_lookup(struct vnode *dp, const char *name)
     for(int i = 1; i < NMOUNT; i++){
       struct mount *mnt = &mtable[i];
       if((mnt->state == MOUNTED || mnt->state == MOUNT_UNMOUNTING) &&
-         mnt->root == dp && mnt->parent != 0)
-        return vdup(mnt->parent);
+         mnt->root != 0 && mnt->root->d_vnode == dp &&
+         mnt->mountpoint != 0 && mnt->mountpoint->d_parent != 0 &&
+         mnt->mountpoint->d_parent->d_vnode != 0)
+        return vdup(mnt->mountpoint->d_parent->d_vnode);
     }
   }
 
   struct mount *cmnt = vfs_child_mount_by_name(dp, name);
-  if(cmnt != 0)
-    return vdup(cmnt->mountpoint);
+  if(cmnt != 0 && cmnt->mountpoint != 0 && cmnt->mountpoint->d_vnode != 0)
+    return vdup(cmnt->mountpoint->d_vnode);
 
   return fs_lookup(dp, name);
 }
@@ -235,7 +260,8 @@ namex(int pid, char *path, int nameiparent, char *name)
     struct vfs_proc *pr = find_or_alloc_proc(pid);
     if(pr == 0 || pr->cwd == 0 ||
        (pr->cwd->mnt == &mtable[0] && mtable[0].root != 0 &&
-        pr->cwd->inum == mtable[0].root->inum && !vp_is_live(pr->cwd)))
+        mtable[0].root->d_vnode != 0 &&
+        pr->cwd->inum == mtable[0].root->d_vnode->inum && !vp_is_live(pr->cwd)))
       vp = vfs_root();
     else
       vp = vdup(pr->cwd);
@@ -368,17 +394,115 @@ vfs_valid_mount_dev(int dev)
 }
 
 static int
-vfs_has_child_mount(struct mount *mnt)
+d_is_dir_node(const struct dentry *d)
 {
-  for(int i = 1; i < NMOUNT; i++){
-    struct mount *child = &mtable[i];
-    if(child == mnt || child->state == MOUNT_FREE)
+  if(d == 0)
+    return 0;
+  if(d->d_flags & DFLAGS_UNBACKED)
+    return 1;
+  return d->d_vnode != 0 && d->d_vnode->type == T_DIR;
+}
+
+static struct dentry *
+vfs_walk_dentry_from(struct dentry *start, char *path, int allow_dead_final,
+                     int *last_is_dot_out)
+{
+  if(start == 0)
+    return 0;
+
+  struct dentry *cur = start;
+  char name[MAXPATH];
+  int too_long = 0;
+  int last_dot = 0;
+
+  while((path = skipelem(path, name, &too_long)) != 0){
+    if(!d_is_dir_node(cur)){
+      dput(cur);
+      return 0;
+    }
+
+    if(namecmp(name, ".") == 0){
+      last_dot = 1;
       continue;
-    if((child->mountpoint != 0 && child->mountpoint->mnt == mnt) ||
-       (child->parent != 0 && child->parent->mnt == mnt))
-      return 1;
+    }
+    if(namecmp(name, "..") == 0){
+      last_dot = 1;
+      while(cur == cur->d_mnt->root && cur->d_mnt->mountpoint != 0){
+        struct dentry *mp = dget(cur->d_mnt->mountpoint);
+        dput(cur);
+        cur = mp;
+      }
+      struct dentry *par = dget(cur->d_parent);
+      dput(cur);
+      cur = par;
+      continue;
+    }
+
+    last_dot = 0;
+    uint32 nlen = fs_namelen(name);
+    struct dentry *next = d_lookup_child(cur, name, nlen);
+    if(next == 0){
+      if(cur->d_mnt == 0 || cur->d_mnt->dead ||
+         (cur->d_flags & DFLAGS_UNBACKED) || cur->d_vnode == 0){
+        dput(cur);
+        return 0;
+      }
+      struct vnode *nvp = fs_lookup(cur->d_vnode, name);
+      if(nvp == 0){
+        dput(cur);
+        return 0;
+      }
+      next = d_add(cur, name, nlen, nvp);
+      vput(nvp);
+      if(next == 0){
+        dput(cur);
+        return 0;
+      }
+    }
+
+    while(next->d_mounted != 0 && next->d_mounted->state == MOUNTED &&
+          next->d_mounted->root != 0){
+      struct dentry *mroot = dget(next->d_mounted->root);
+      dput(next);
+      next = mroot;
+    }
+
+    dput(cur);
+    cur = next;
   }
-  return 0;
+
+  if(too_long){
+    dput(cur);
+    return 0;
+  }
+  if(cur->d_mnt == 0 || cur->d_mnt->state != MOUNTED ||
+     cur->d_mnt_gen != cur->d_mnt->gen ||
+     (!allow_dead_final && (cur->d_mnt->dead || (cur->d_flags & DFLAGS_UNBACKED)))){
+    dput(cur);
+    return 0;
+  }
+  if(last_is_dot_out != 0)
+    *last_is_dot_out = last_dot;
+  return cur;
+}
+
+static struct dentry *
+vfs_start_dentry_for_pid(int pid, const char *path)
+{
+  if(*path == '/')
+    return vfs_root_dentry();
+
+  struct vfs_proc *pr = find_or_alloc_proc(pid);
+  if(pr == 0 || pr->cwd == 0)
+    return vfs_root_dentry();
+
+  for(int i = 0; i < NDENTRY; i++){
+    struct dentry *d = &dtable[i];
+    if(d->d_valid && d->d_vnode == pr->cwd &&
+       ((d->d_sib_pprev != 0) || (d->d_flags & DFLAGS_ROOT)))
+      return dget(d);
+  }
+  return vfs_root_dentry();
 }
 
 int
@@ -391,32 +515,27 @@ vfs_do_mount(int pid, char *fstype_str, char *path, int dev)
   if(type == FS_NONE || type == FS_XV6 || fs_cap_for(type) < 0)
     return -1;
 
-  if(path[0] == '/' && path[1] == '\0')
+  if(path[0] == '\0' || (path[0] == '/' && path[1] == '\0'))
     return -1;
 
-  char name[MAXPATH];
-  struct vnode *parent = vfs_nameiparent(pid, path, name);
-  if(parent == 0)
+  struct dentry *start = vfs_start_dentry_for_pid(pid, path);
+  int last_is_dot = 0;
+  struct dentry *mp = vfs_walk_dentry_from(start, path, 0, &last_is_dot);
+  if(mp == 0)
     return -1;
-  if(namecmp(name, ".") == 0 || namecmp(name, "..") == 0){
-    vput(parent);
-    return -1;
-  }
-
-  struct vnode *mp = vfs_lookup(parent, name);
-  if(mp == 0){
-    vput(parent);
+  if(last_is_dot ||
+     (mp->d_flags & (DFLAGS_ROOT | DFLAGS_UNBACKED)) != 0 ||
+     mp == mp->d_mnt->root ||
+     mp->d_mounted != 0 ||
+     mp->d_vnode == 0 ||
+     mp->d_vnode->type != T_DIR){
+    dput(mp);
     return -1;
   }
 
   struct stat st;
-  int is_root_dir = (mtable[0].root != 0 &&
-                     mp->dev == mtable[0].root->dev &&
-                     mp->inum == mtable[0].root->inum);
-  if(fs_stat(mp, &st) < 0 || is_root_dir ||
-     mp->type != T_DIR || st.nlink < 1){
-    vput(mp);
-    vput(parent);
+  if(fs_stat(mp->d_vnode, &st) < 0 || st.nlink < 1){
+    dput(mp);
     return -1;
   }
 
@@ -430,20 +549,19 @@ vfs_do_mount(int pid, char *fstype_str, char *path, int dev)
     }
     if(mnt->fstype == type ||
        mnt->dev == (uint)dev ||
-       (mnt->mountpoint != 0 &&
-        mnt->mountpoint->dev == mp->dev &&
-        mnt->mountpoint->inum == mp->inum) ||
-       (mnt->state == MOUNTED && mnt->root != 0 &&
-        mnt->root->dev == mp->dev &&
-        mnt->root->inum == mp->inum)){
+       (mnt->mountpoint != 0 && mnt->mountpoint->d_vnode != 0 &&
+        mnt->mountpoint->d_vnode->dev == mp->d_vnode->dev &&
+        mnt->mountpoint->d_vnode->inum == mp->d_vnode->inum) ||
+       (mnt->state == MOUNTED && mnt->root != 0 && mnt->root->d_vnode != 0 &&
+        mnt->root->d_vnode->dev == mp->d_vnode->dev &&
+        mnt->root->d_vnode->inum == mp->d_vnode->inum)){
       free_idx = -1;
       break;
     }
   }
 
   if(free_idx < 0){
-    vput(mp);
-    vput(parent);
+    dput(mp);
     return -1;
   }
 
@@ -452,18 +570,17 @@ vfs_do_mount(int pid, char *fstype_str, char *path, int dev)
   mnt->fstype = type;
   mnt->dev = (uint)dev;
   mnt->gen = ++mount_gen_seq;
+  mnt->parent_mnt = mp->d_mnt;
   mnt->mountpoint = mp;
-  mnt->parent = parent;
-  memmove(mnt->mp_name, name, fs_namelen(name) + 1);
   mnt->state = MOUNTING;
 
   if(fs_mount_volume(mnt) < 0 || mnt->root == 0){
     memset(mnt, 0, sizeof(*mnt));
-    vput(mp);
-    vput(parent);
+    dput(mp);
     return -1;
   }
 
+  mp->d_mounted = mnt;
   mnt->state = MOUNTED;
   return 0;
 }
@@ -471,63 +588,45 @@ vfs_do_mount(int pid, char *fstype_str, char *path, int dev)
 int
 vfs_do_umount(int pid, char *path)
 {
-  if(path == 0 || (path[0] == '/' && path[1] == '\0'))
+  if(path == 0 || path[0] == '\0' || (path[0] == '/' && path[1] == '\0'))
     return -1;
 
-  char name[MAXPATH];
-  struct vnode *parent = vfs_nameiparent(pid, path, name);
-  if(parent == 0)
+  struct dentry *start = vfs_start_dentry_for_pid(pid, path);
+  int last_is_dot = 0;
+  struct dentry *d = vfs_walk_dentry_from(start, path, 1, &last_is_dot);
+  if(d == 0)
     return -1;
-  if(namecmp(name, ".") == 0 || namecmp(name, "..") == 0){
-    vput(parent);
-    return -1;
-  }
 
-  struct mount *mnt = vfs_child_mount_by_name(parent, name);
-  struct vnode *mp = 0;
-  if(mnt == 0){
-    mp = vfs_lookup(parent, name);
-    if(mp != 0)
-      mnt = vfs_mountpoint(mp);
-    if(mnt != 0 && mnt->state != MOUNTED)
-      mnt = 0;
-  }
-
-  if(mnt == 0 || mnt->root == 0 || vfs_has_child_mount(mnt)){
-    if(mp != 0)
-      vput(mp);
-    if(parent != 0)
-      vput(parent);
+  struct mount *mnt = d->d_mnt;
+  int valid_target = (!last_is_dot &&
+                      mnt != 0 && mnt != &mtable[0] &&
+                      mnt->state == MOUNTED &&
+                      d == mnt->root);
+  dput(d);
+  if(!valid_target)
     return -1;
-  }
+
+  if(vfs_mount_busy(mnt))
+    return -1;
 
   mnt->state = MOUNT_UNMOUNTING;
-  if(vfs_mount_busy(mnt)){
-    mnt->state = MOUNTED;
-    if(mp != 0)
-      vput(mp);
-    if(parent != 0)
-      vput(parent);
-    return -1;
+  (void)d_shrink_mount(mnt, !mnt->dead);
+
+  struct dentry *mp = mnt->mountpoint;
+  mnt->mountpoint = 0;
+  if(mp != 0){
+    mp->d_mounted = 0;
+    dput(mp);
   }
 
-  (void)d_shrink_mount(mnt, 1);
-
-  struct vnode *root = mnt->root;
-  struct vnode *mountpoint = mnt->mountpoint;
-  struct vnode *mntparent = mnt->parent;
+  struct dentry *old_root = mnt->root;
   mnt->root = 0;
-  mnt->parent = 0;
+  if(old_root != 0){
+    d_drop(old_root);
+    dput_ext(old_root, !mnt->dead);
+  }
 
-  vput(root);
-  int um_rc = fs_unmount_volume(mnt);
+  int um_rc = mnt->dead ? 0 : fs_unmount_volume(mnt);
   memset(mnt, 0, sizeof(*mnt));
-
-  if(mp != 0)
-    vput(mp);
-  vput(mountpoint);
-  if(parent != 0)
-    vput(parent);
-  vput(mntparent);
   return (um_rc == 0) ? 0 : -1;
 }

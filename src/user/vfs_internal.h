@@ -90,10 +90,9 @@ struct mount {
   uint64           gen;
   int              dead;
   int              dcache_lru_cnt;
-  struct vnode    *mountpoint;
-  struct vnode    *parent;
-  struct vnode    *root;
-  char             mp_name[FS_MAXNAME + 1];
+  struct mount    *parent_mnt;
+  struct dentry   *mountpoint;
+  struct dentry   *root;
 };
 
 enum vf_type {
@@ -241,10 +240,11 @@ int            d_shrink_mount(struct mount *mnt, int send_forget);
 int            d_subtree_has_mount(const struct dentry *root);
 
 // vfs_mount.c: Mount table & pathname resolution
-void          vfs_mark_root_stale(void);
-int           vfs_remount_root(void);
-int           vfs_mount_root(void);
-struct vnode *vfs_root(void);
+void           vfs_mark_root_stale(void);
+int            vfs_remount_root(void);
+int            vfs_mount_root(void);
+struct dentry *vfs_root_dentry(void);
+struct vnode  *vfs_root(void);
 struct mount *vfs_mountpoint(struct vnode *vp);
 struct vnode *vfs_mounted_root(struct vnode *vp);
 struct vnode *vfs_lookup(struct vnode *dp, const char *name);
