@@ -29,7 +29,7 @@ FORBIDDEN_GENERATED_RE = re.compile(
     r"|^build/"
 )
 
-ALLOWED_ENV_FILES = {".env.example", "web/.env.example"}
+ALLOWED_ENV_FILES = {".env.example"}
 
 IPC_FORBIDDEN_INCLUDE_RE = re.compile(
     r'^\s*#\s*include\s*["<](?:fs|file|ext2|fat32|vfs|buf|virtio[^">]*|uart|console|log)\.h[">]'
