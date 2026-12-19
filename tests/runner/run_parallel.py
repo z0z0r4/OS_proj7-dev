@@ -36,6 +36,7 @@ SUITE_CATALOG = [
     ("remount_io", "loongarch_remount_io", 48),
     ("mount_storm", "loongarch_mount_storm", 18),
     ("microkernel", "loongarch_microkernel", 68),
+    ("fsck", "loongarch_fsck", 20),
     ("crash", "loongarch_crash", 16),
 ]
 
@@ -455,7 +456,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         nargs="+",
         default=[],
         metavar="SUITE",
-        help="subset of suites (e.g. microkernel crash ext2 or loongarch_smp); default all 13 (26 dual-arch targets)",
+        help="subset of suites (e.g. microkernel fsck crash ext2 or loongarch_smp); default all 14 (28 dual-arch targets)",
     )
     parser.add_argument(
         "--clean",
