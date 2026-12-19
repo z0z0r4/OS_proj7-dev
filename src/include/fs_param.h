@@ -16,9 +16,9 @@
 #define ROOTDEV              1                  // device number of file system root disk
 #define EXT2DEV              2                  // logical device number of ext2 disk image
 #define FAT32DEV             3                  // logical device number of fat32 disk image
-#define MAXOPBLOCKS         10                  // max # of blocks any FS op writes
+#define MAXOPBLOCKS         20                  // max # of blocks any FS op writes
 #define LOGBLOCKS           (MAXOPBLOCKS * 3)   // max data blocks in on-disk WAL log
-#define NBUF                (LOGBLOCKS + 34)    // size of per-daemon user-space disk block cache
+#define NBUF               128                  // size of per-daemon user-space disk block cache
 #define FSSIZE            4000                  // size of root xv6fs in blocks
 #define EXT2SIZE          8192                  // ext2 image size in xv6 blocks
 #define FAT32START          (FSSIZE + EXT2SIZE) // fat32 image start in xv6 blocks
