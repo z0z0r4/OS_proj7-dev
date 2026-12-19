@@ -23,7 +23,6 @@
 
 #define STAGE_SZ               4096
 #define VFS_DEFERRED           (-0x40000000)
-#define VNODE_INACTIVE_PER_MNT 16
 
 #define DFLAGS_UNBACKED        0x01
 #define DFLAGS_ROOT            0x02
@@ -53,12 +52,9 @@ struct vnode {
   uint          dev;
   uint64        inum;
   int           ref;
-  int           unhashed;
   int           valid;
-  int           nocache;
   uint64        nlookup;
   uint64        mnt_gen;
-  uint64        lru_seq;
   struct mount *mnt;
   short         type;
   short         major;
@@ -214,7 +210,6 @@ struct vnode *fs_attach(struct mount *mnt, uint64 inum, short type,
 struct vnode *vdup(struct vnode *vp);
 void          vput(struct vnode *vp);
 void          vput_ext(struct vnode *vp, int send_forget);
-void          vnode_purge_inactive_mount(struct mount *mnt, int send_forget);
 int           vfs_mount_busy(struct mount *mnt);
 
 int           fs_read(struct vnode *vp, void *dst, uint off, uint n);
