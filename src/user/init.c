@@ -271,6 +271,7 @@ struct svc_cap_spec {
 
 static int
 spawn_service(const char *path, const char *name, int tier,
+              int grant_dev, int grant_irq,
               const struct svc_cap_spec *caps, int ncaps,
               const int *extra_args, int nextra)
 {
@@ -338,10 +339,13 @@ spawn_service(const char *path, const char *name, int tier,
     return -1;
   }
 
-  // Assign the child's process topology tier while it is frozen in BLOCKED_REPLY
-  // BEFORE injecting CAP_R on svc_eps[], so ep->receiver already carries its final
-  // DAG tier the instant it becomes visible to concurrent callers.
-  if(proc_set_tier(pid, tier) < 0){
+  // Assign the child's process topology tier and exclusive device/IRQ
+  // authorities while it is frozen in BLOCKED_REPLY BEFORE injecting CAP_R
+  // on svc_eps[], so the service already holds full hardware authority and
+  // final DAG tier before its image executes or becomes visible to callers.
+  if(proc_set_tier(pid, tier) < 0 ||
+     (grant_dev > 0 && dev_grant(pid, grant_dev) < 0) ||
+     (grant_irq > 0 && irq_grant(pid, grant_irq) < 0)){
     ipc_close(boot_srv);
     kill_and_reap_spawn(pid);
     return -1;
@@ -381,12 +385,10 @@ launch_uartd(void)
     { svc_eps[SVC_CONSOLE], CAP_N, 0 },
   };
   int pid = spawn_service("/boot/uartd", "uartd", svc_tiers[SVC_UART],
-                          caps, 2, 0, 0);
+                          DEV_ID_UART0, uart_irq, caps, 2, 0, 0);
   if(pid < 0)
     return -1;
-  if(dev_grant(pid, DEV_ID_UART0) < 0 ||
-     irq_grant(pid, uart_irq) < 0 ||
-     wait_service_ping(svc_eps[SVC_UART], UART_OP_PING) < 0){
+  if(wait_service_ping(svc_eps[SVC_UART], UART_OP_PING) < 0){
     kill_and_reap_spawn(pid);
     return -1;
   }
@@ -407,7 +409,7 @@ launch_consoled(void)
     { svc_eps[SVC_VFS],     CAP_N, 0 },
   };
   int pid = spawn_service("/boot/consoled", "consoled", svc_tiers[SVC_CONSOLE],
-                          caps, 3, 0, 0);
+                          0, 0, caps, 3, 0, 0);
   if(pid < 0)
     return -1;
   if(wait_service_ping(svc_eps[SVC_CONSOLE], CONSOLE_OP_PING) < 0){
@@ -430,12 +432,11 @@ launch_virtio_diskd(void)
   };
   int extra[1] = { DEV_ID_BLK0 };
   int pid = spawn_service("/boot/virtio_diskd", "virtio_diskd",
-                          svc_tiers[SVC_BLK], caps, 1, extra, 1);
+                          svc_tiers[SVC_BLK], DEV_ID_BLK0, blk_irq,
+                          caps, 1, extra, 1);
   if(pid < 0)
     return -1;
-  if(dev_grant(pid, DEV_ID_BLK0) < 0 ||
-     irq_grant(pid, blk_irq) < 0 ||
-     wait_service_ping(svc_eps[SVC_BLK], BLK_OP_PING) < 0){
+  if(wait_service_ping(svc_eps[SVC_BLK], BLK_OP_PING) < 0){
     kill_and_reap_spawn(pid);
     return -1;
   }
@@ -458,7 +459,7 @@ launch_fsd(enum svc_id id, const char *path, const char *name,
     { svc_eps[SVC_CONSOLE], CAP_W, 0 },
   };
   int ncaps = with_console ? 3 : 2;
-  int pid = spawn_service(path, name, svc_tiers[id], caps, ncaps, 0, 0);
+  int pid = spawn_service(path, name, svc_tiers[id], 0, 0, caps, ncaps, 0, 0);
   if(pid < 0)
     return -1;
   if(wait_service_ping(svc_eps[id], FS_OP_PING) < 0){
@@ -490,7 +491,7 @@ launch_vfsd(void)
     { svc_eps[SVC_FAT32],   CAP_W, vfs_epoch },
   };
   int pid = spawn_service("/boot/vfsd", "vfsd", svc_tiers[SVC_VFS],
-                          caps, 5, 0, 0);
+                          0, 0, caps, 5, 0, 0);
   if(pid < 0)
     return -1;
   if(wait_service_ping(svc_eps[SVC_VFS], VFS_OP_PING) < 0){
