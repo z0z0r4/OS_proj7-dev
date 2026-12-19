@@ -40,6 +40,7 @@
 
 #define EXT2_VALID_FS     0x0001U
 #define EXT2_ERROR_FS     0x0002U
+#define EXT2_FSCK_MAX_BITS (BLK_BSIZE * 8U)
 
 struct ext2_super {
   uint   s_inodes_count;
@@ -211,7 +212,8 @@ ext2_type_to_mode(short type)
 static int
 ext2_dirent_valid(const struct ext2_dirent *de, uint pos, uint block_size)
 {
-  if(de->rec_len < 8 || pos + de->rec_len > block_size)
+  if(de->rec_len < 8 || (de->rec_len & 3U) != 0 ||
+     pos + de->rec_len > block_size)
     return 0;
   if(8U + (uint)de->name_len > de->rec_len)
     return 0;
@@ -1178,6 +1180,651 @@ ext2_validate_group(const struct ext2_super *sb,
   return 0;
 }
 
+// ---- Single-group ext2 fsck & repair engine ----
+
+static uchar  fsck_bmap[BLK_BSIZE];
+static uchar  fsck_imap[BLK_BSIZE];
+static uchar  fsck_dir_bmap[BLK_BSIZE];
+static uchar  fsck_dir_todo[BLK_BSIZE];
+static uchar  fsck_dir_done[BLK_BSIZE];
+static ushort fsck_nlink[EXT2_FSCK_MAX_BITS + 1];
+static ushort fsck_dir_parent[EXT2_FSCK_MAX_BITS + 1];
+static uchar  fsck_dir_buf[BLK_BSIZE];
+static uchar  fsck_outer_buf[BLK_BSIZE];
+static uchar  fsck_inner_buf[BLK_BSIZE];
+
+static void
+ext2_fsck_mark_bno(uint bno)
+{
+  if(bno >= ext2fs.sb.s_first_data_block && bno < ext2fs.sb.s_blocks_count)
+    ext2_set_bit(fsck_bmap, bno - ext2fs.sb.s_first_data_block);
+}
+
+static int
+ext2_fsck_valid_user_bno(uint bno, uint first_user_bno)
+{
+  return bno >= first_user_bno &&
+         bno < ext2fs.sb.s_blocks_count &&
+         bno != ext2fs.gd.bg_block_bitmap &&
+         bno != ext2fs.gd.bg_inode_bitmap;
+}
+
+static int
+ext2_fsck_claim_user_bno(uint bno, uint first_user_bno)
+{
+  if(!ext2_fsck_valid_user_bno(bno, first_user_bno))
+    return 0;
+  uint bit = bno - ext2fs.sb.s_first_data_block;
+  if(ext2_test_bit(fsck_bmap, bit))
+    return 0;
+  ext2_set_bit(fsck_bmap, bit);
+  return 1;
+}
+
+static int
+ext2_fsck_dinode_bmap(const struct ext2_dinode *di, uint bn,
+                      uint first_user_bno, uint *bno_out)
+{
+  *bno_out = 0;
+  if(bn < EXT2_NDIRECT){
+    uint b = di->i_block[bn];
+    if(ext2_fsck_valid_user_bno(b, first_user_bno))
+      *bno_out = b;
+    return FS_OK;
+  }
+
+  bn -= EXT2_NDIRECT;
+  uint nind = ext2fs.block_size / sizeof(uint);
+  int ok = 0;
+  if(bn < nind){
+    uint ind = di->i_block[EXT2_NDIRECT];
+    if(!ext2_fsck_valid_user_bno(ind, first_user_bno))
+      return FS_OK;
+    uint b = ext2_read_u32(ind, bn, &ok);
+    if(!ok)
+      return FS_ERR_IO;
+    if(ext2_fsck_valid_user_bno(b, first_user_bno))
+      *bno_out = b;
+    return FS_OK;
+  }
+
+  bn -= nind;
+  if(bn >= nind * nind)
+    return FS_OK;
+  uint dind = di->i_block[EXT2_NDIRECT + 1];
+  if(!ext2_fsck_valid_user_bno(dind, first_user_bno))
+    return FS_OK;
+  uint inner = ext2_read_u32(dind, bn / nind, &ok);
+  if(!ok)
+    return FS_ERR_IO;
+  if(!ext2_fsck_valid_user_bno(inner, first_user_bno))
+    return FS_OK;
+  uint b = ext2_read_u32(inner, bn % nind, &ok);
+  if(!ok)
+    return FS_ERR_IO;
+  if(ext2_fsck_valid_user_bno(b, first_user_bno))
+    *bno_out = b;
+  return FS_OK;
+}
+
+static int
+ext2_fsck_mark_reserved_inode(const struct ext2_dinode *di, uint first_user_bno)
+{
+  uint nind = ext2fs.block_size / sizeof(uint);
+  for(int i = 0; i < EXT2_N_BLOCKS; i++){
+    uint b = di->i_block[i];
+    if(ext2_fsck_valid_user_bno(b, first_user_bno))
+      ext2_fsck_mark_bno(b);
+  }
+  if(ext2_fsck_valid_user_bno(di->i_file_acl, first_user_bno))
+    ext2_fsck_mark_bno(di->i_file_acl);
+
+  uint ind = di->i_block[EXT2_NDIRECT];
+  if(ext2_fsck_valid_user_bno(ind, first_user_bno)){
+    if(bcache_read_bytes(&bc, ext2_block_offset(ind),
+                         fsck_inner_buf, ext2fs.block_size) !=
+       (int)ext2fs.block_size)
+      return -1;
+    uint *ents = (uint *)fsck_inner_buf;
+    for(uint j = 0; j < nind; j++){
+      if(ext2_fsck_valid_user_bno(ents[j], first_user_bno))
+        ext2_fsck_mark_bno(ents[j]);
+    }
+  }
+
+  uint dind = di->i_block[EXT2_NDIRECT + 1];
+  if(ext2_fsck_valid_user_bno(dind, first_user_bno)){
+    if(bcache_read_bytes(&bc, ext2_block_offset(dind),
+                         fsck_outer_buf, ext2fs.block_size) !=
+       (int)ext2fs.block_size)
+      return -1;
+    uint *outer = (uint *)fsck_outer_buf;
+    for(uint j = 0; j < nind; j++){
+      uint ib = outer[j];
+      if(ext2_fsck_valid_user_bno(ib, first_user_bno)){
+        ext2_fsck_mark_bno(ib);
+        if(bcache_read_bytes(&bc, ext2_block_offset(ib),
+                             fsck_inner_buf, ext2fs.block_size) !=
+           (int)ext2fs.block_size)
+          return -1;
+        uint *inner = (uint *)fsck_inner_buf;
+        for(uint k = 0; k < nind; k++){
+          if(ext2_fsck_valid_user_bno(inner[k], first_user_bno))
+            ext2_fsck_mark_bno(inner[k]);
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+static int
+ext2_fsck_claim_inode_blocks(struct ext2_dinode *di, uint first_user_bno,
+                             uint *fs_blocks_out, int *di_dirty, uint *repairs)
+{
+  uint nind = ext2fs.block_size / sizeof(uint);
+  uint blocks = 0;
+
+  for(int i = 0; i < EXT2_NDIRECT; i++){
+    if(di->i_block[i] != 0){
+      if(ext2_fsck_claim_user_bno(di->i_block[i], first_user_bno)){
+        blocks++;
+      } else {
+        di->i_block[i] = 0;
+        *di_dirty = 1;
+        (*repairs)++;
+      }
+    }
+  }
+
+  if(di->i_block[EXT2_NDIRECT] != 0){
+    uint ind = di->i_block[EXT2_NDIRECT];
+    if(!ext2_fsck_claim_user_bno(ind, first_user_bno)){
+      di->i_block[EXT2_NDIRECT] = 0;
+      *di_dirty = 1;
+      (*repairs)++;
+    } else {
+      blocks++;
+      if(bcache_read_bytes(&bc, ext2_block_offset(ind),
+                           fsck_inner_buf, ext2fs.block_size) !=
+         (int)ext2fs.block_size)
+        return -1;
+      uint *ents = (uint *)fsck_inner_buf;
+      int ind_dirty = 0;
+      for(uint j = 0; j < nind; j++){
+        if(ents[j] != 0){
+          if(ext2_fsck_claim_user_bno(ents[j], first_user_bno)){
+            blocks++;
+          } else {
+            ents[j] = 0;
+            ind_dirty = 1;
+            (*repairs)++;
+          }
+        }
+      }
+      if(ind_dirty &&
+         bcache_write_bytes_dirty(&bc, ext2_block_offset(ind),
+                                  fsck_inner_buf, ext2fs.block_size) !=
+         (int)ext2fs.block_size)
+        return -1;
+    }
+  }
+
+  if(di->i_block[EXT2_NDIRECT + 1] != 0){
+    uint dind = di->i_block[EXT2_NDIRECT + 1];
+    if(!ext2_fsck_claim_user_bno(dind, first_user_bno)){
+      di->i_block[EXT2_NDIRECT + 1] = 0;
+      *di_dirty = 1;
+      (*repairs)++;
+    } else {
+      blocks++;
+      if(bcache_read_bytes(&bc, ext2_block_offset(dind),
+                           fsck_outer_buf, ext2fs.block_size) !=
+         (int)ext2fs.block_size)
+        return -1;
+      uint *outer = (uint *)fsck_outer_buf;
+      int outer_dirty = 0;
+      for(uint j = 0; j < nind; j++){
+        if(outer[j] == 0)
+          continue;
+        uint ib = outer[j];
+        if(!ext2_fsck_claim_user_bno(ib, first_user_bno)){
+          outer[j] = 0;
+          outer_dirty = 1;
+          (*repairs)++;
+          continue;
+        }
+        blocks++;
+        if(bcache_read_bytes(&bc, ext2_block_offset(ib),
+                             fsck_inner_buf, ext2fs.block_size) !=
+           (int)ext2fs.block_size)
+          return -1;
+        uint *inner = (uint *)fsck_inner_buf;
+        int inner_dirty = 0;
+        for(uint k = 0; k < nind; k++){
+          if(inner[k] != 0){
+            if(ext2_fsck_claim_user_bno(inner[k], first_user_bno)){
+              blocks++;
+            } else {
+              inner[k] = 0;
+              inner_dirty = 1;
+              (*repairs)++;
+            }
+          }
+        }
+        if(inner_dirty &&
+           bcache_write_bytes_dirty(&bc, ext2_block_offset(ib),
+                                    fsck_inner_buf, ext2fs.block_size) !=
+           (int)ext2fs.block_size)
+          return -1;
+      }
+      if(outer_dirty &&
+         bcache_write_bytes_dirty(&bc, ext2_block_offset(dind),
+                                  fsck_outer_buf, ext2fs.block_size) !=
+         (int)ext2fs.block_size)
+        return -1;
+    }
+  }
+
+  if(di->i_block[14] != 0){
+    di->i_block[14] = 0;
+    *di_dirty = 1;
+    (*repairs)++;
+  }
+
+  if(di->i_file_acl != 0){
+    if(ext2_fsck_claim_user_bno(di->i_file_acl, first_user_bno)){
+      blocks++;
+    } else {
+      di->i_file_acl = 0;
+      *di_dirty = 1;
+      (*repairs)++;
+    }
+  }
+
+  *fs_blocks_out = blocks;
+  return 0;
+}
+
+static int
+ext2_fsck_volume(uint *repairs_out)
+{
+  uint repairs = 0;
+  uint block_size = ext2fs.block_size;
+  uint first_bno = ext2fs.sb.s_first_data_block;
+  uint total_bno = ext2fs.sb.s_blocks_count;
+  uint nblocks_grp = total_bno - first_bno;
+  uint ninodes = ext2fs.sb.s_inodes_count;
+  uint first_ino = ext2fs.sb.s_first_ino ? ext2fs.sb.s_first_ino : 11U;
+
+  if(nblocks_grp > EXT2_FSCK_MAX_BITS || ninodes > EXT2_FSCK_MAX_BITS ||
+     first_ino <= EXT2_ROOT_INO || first_ino > ninodes + 1)
+    return FS_ERR_INVAL;
+
+  uint itbl_blocks = (uint)(((uint64)ninodes * ext2fs.inode_size + block_size - 1) / block_size);
+  uint first_user_bno = ext2fs.gd.bg_inode_table + itbl_blocks;
+  if(first_user_bno > total_bno)
+    return FS_ERR_INVAL;
+
+  memset(fsck_bmap, 0, sizeof(fsck_bmap));
+  memset(fsck_imap, 0, sizeof(fsck_imap));
+  memset(fsck_dir_bmap, 0, sizeof(fsck_dir_bmap));
+  memset(fsck_dir_todo, 0, sizeof(fsck_dir_todo));
+  memset(fsck_dir_done, 0, sizeof(fsck_dir_done));
+  memset(fsck_nlink, 0, sizeof(fsck_nlink));
+  memset(fsck_dir_parent, 0, sizeof(fsck_dir_parent));
+
+  for(uint bno = first_bno; bno < first_user_bno; bno++)
+    ext2_fsck_mark_bno(bno);
+  ext2_fsck_mark_bno(ext2fs.gd.bg_block_bitmap);
+  ext2_fsck_mark_bno(ext2fs.gd.bg_inode_bitmap);
+  for(uint i = 0; i < itbl_blocks; i++)
+    ext2_fsck_mark_bno(ext2fs.gd.bg_inode_table + i);
+  for(uint bit = nblocks_grp; bit < EXT2_FSCK_MAX_BITS; bit++)
+    ext2_set_bit(fsck_bmap, bit);
+
+  for(uint inum = 1; inum < first_ino; inum++){
+    if(inum != EXT2_ROOT_INO)
+      ext2_set_bit(fsck_imap, inum - 1);
+  }
+  for(uint bit = ninodes; bit < EXT2_FSCK_MAX_BITS; bit++)
+    ext2_set_bit(fsck_imap, bit);
+
+  for(uint inum = 1; inum < first_ino; inum++){
+    if(inum == EXT2_ROOT_INO)
+      continue;
+    struct ext2_dinode rdi;
+    if(ext2_read_dinode(inum, &rdi) < 0)
+      return FS_ERR_IO;
+    if(rdi.i_mode != 0){
+      if(ext2_fsck_mark_reserved_inode(&rdi, first_user_bno) < 0)
+        return FS_ERR_IO;
+    }
+  }
+
+  // Pass 1: Walk reachable directory tree from EXT2_ROOT_INO, enforce single
+  // parent per subdirectory (no directory hard-link cycles), repair "." / "..",
+  // and compute exact link counts.
+  struct ext2_dinode root_di;
+  if(ext2_read_dinode(EXT2_ROOT_INO, &root_di) < 0)
+    return FS_ERR_IO;
+  if((root_di.i_mode & EXT2_S_IFMT) != EXT2_S_IFDIR)
+    return FS_ERR_INVAL;
+
+  fsck_dir_parent[EXT2_ROOT_INO] = EXT2_ROOT_INO;
+  ext2_set_bit(fsck_dir_todo, EXT2_ROOT_INO - 1);
+  uint used_dirs = 0;
+
+  for(;;){
+    uint next_dinum = 0;
+    for(uint bit = 0; bit < ninodes; bit++){
+      if(ext2_test_bit(fsck_dir_todo, bit) && !ext2_test_bit(fsck_dir_done, bit)){
+        next_dinum = bit + 1;
+        break;
+      }
+    }
+    if(next_dinum == 0)
+      break;
+
+    ext2_clear_bit(fsck_dir_todo, next_dinum - 1);
+    ext2_set_bit(fsck_dir_done, next_dinum - 1);
+    used_dirs++;
+
+    uint exp_parent = fsck_dir_parent[next_dinum]
+                      ? (uint)fsck_dir_parent[next_dinum]
+                      : EXT2_ROOT_INO;
+    int seen_dot = 0;
+    int seen_dotdot = 0;
+
+    struct ext2_dinode ddi;
+    if(ext2_read_dinode(next_dinum, &ddi) < 0)
+      return FS_ERR_IO;
+
+    for(uint off = 0; off < ddi.i_size; off += block_size){
+      uint bno = 0;
+      int brc = ext2_fsck_dinode_bmap(&ddi, off / block_size, first_user_bno, &bno);
+      if(brc != FS_OK)
+        return brc;
+      if(bno == 0)
+        continue;
+      uint dbit = bno - first_bno;
+      if(ext2_test_bit(fsck_dir_bmap, dbit))
+        continue;
+      ext2_set_bit(fsck_dir_bmap, dbit);
+
+      if(bcache_read_bytes(&bc, ext2_block_offset(bno), fsck_dir_buf, block_size) !=
+         (int)block_size)
+        return FS_ERR_IO;
+
+      int blk_dirty = 0;
+      uint prev_pos = 0;
+      int has_prev = 0;
+      for(uint pos = 0; pos < block_size; ){
+        struct ext2_dirent *de = (struct ext2_dirent *)(fsck_dir_buf + pos);
+        if(!ext2_dirent_valid(de, pos, block_size)){
+          if(has_prev){
+            struct ext2_dirent *pde = (struct ext2_dirent *)(fsck_dir_buf + prev_pos);
+            pde->rec_len = (ushort)(block_size - prev_pos);
+          } else {
+            memset(de, 0, 8);
+            de->rec_len = (ushort)block_size;
+          }
+          blk_dirty = 1;
+          repairs++;
+          break;
+        }
+        if(de->inode != 0){
+          int is_dot = (de->name_len == 1 && de->name[0] == '.');
+          int is_dotdot = (de->name_len == 2 && de->name[0] == '.' && de->name[1] == '.');
+          if(is_dot){
+            if(seen_dot){
+              de->inode = 0;
+              blk_dirty = 1;
+              repairs++;
+            } else {
+              seen_dot = 1;
+              if(de->inode != next_dinum ||
+                 (de->file_type != 0 && de->file_type != EXT2_FT_DIR)){
+                de->inode = next_dinum;
+                de->file_type = EXT2_FT_DIR;
+                blk_dirty = 1;
+                repairs++;
+              }
+              if(fsck_nlink[next_dinum] < 0xffffU)
+                fsck_nlink[next_dinum]++;
+            }
+          } else if(is_dotdot){
+            if(seen_dotdot){
+              de->inode = 0;
+              blk_dirty = 1;
+              repairs++;
+            } else {
+              seen_dotdot = 1;
+              if(de->inode != exp_parent ||
+                 (de->file_type != 0 && de->file_type != EXT2_FT_DIR)){
+                de->inode = exp_parent;
+                de->file_type = EXT2_FT_DIR;
+                blk_dirty = 1;
+                repairs++;
+              }
+              if(fsck_nlink[exp_parent] < 0xffffU)
+                fsck_nlink[exp_parent]++;
+            }
+          } else {
+            int ok_ino = (de->inode >= first_ino && de->inode <= ninodes);
+            struct ext2_dinode tdi;
+            if(ok_ino){
+              if(ext2_read_dinode(de->inode, &tdi) < 0)
+                return FS_ERR_IO;
+              if(tdi.i_mode == 0 || !ext2_supported_mode(tdi.i_mode))
+                ok_ino = 0;
+              else if(ext2_mode_to_type(tdi.i_mode) == T_DIR &&
+                      fsck_dir_parent[de->inode] != 0)
+                ok_ino = 0;
+            }
+            if(!ok_ino){
+              de->inode = 0;
+              blk_dirty = 1;
+              repairs++;
+            } else {
+              short ttype = ext2_mode_to_type(tdi.i_mode);
+              uchar exp_ft = (ttype == T_DIR) ? EXT2_FT_DIR : EXT2_FT_REG_FILE;
+              if(de->file_type != 0 && de->file_type != exp_ft){
+                de->file_type = exp_ft;
+                blk_dirty = 1;
+                repairs++;
+              }
+              if(fsck_nlink[de->inode] < 0xffffU)
+                fsck_nlink[de->inode]++;
+              if(ttype == T_DIR){
+                fsck_dir_parent[de->inode] = (ushort)next_dinum;
+                if(!ext2_test_bit(fsck_dir_done, de->inode - 1))
+                  ext2_set_bit(fsck_dir_todo, de->inode - 1);
+              }
+            }
+          }
+        }
+        prev_pos = pos;
+        has_prev = 1;
+        pos += de->rec_len;
+      }
+
+      if(blk_dirty &&
+         bcache_write_bytes_dirty(&bc, ext2_block_offset(bno),
+                                  fsck_dir_buf, block_size) != (int)block_size)
+        return FS_ERR_IO;
+    }
+
+    if(!seen_dot && fsck_nlink[next_dinum] < 0xffffU)
+      fsck_nlink[next_dinum]++;
+    if(!seen_dotdot && fsck_nlink[exp_parent] < 0xffffU)
+      fsck_nlink[exp_parent]++;
+  }
+
+  // Pass 2: Claim reachable directory blocks first (so cross-linked regular
+  // files lose duplicate block pointers rather than live directories), then
+  // reclaim orphan dinodes and validate regular file block trees / link counts.
+  for(int dir_pass = 1; dir_pass >= 0; dir_pass--){
+    for(uint inum = 1; inum <= ninodes; inum++){
+      if(inum != EXT2_ROOT_INO && inum < first_ino)
+        continue;
+      int is_reach_dir = ext2_test_bit(fsck_dir_done, inum - 1);
+      if(dir_pass ? !is_reach_dir : is_reach_dir)
+        continue;
+
+      struct ext2_dinode di;
+      if(ext2_read_dinode(inum, &di) < 0)
+        return FS_ERR_IO;
+      if(di.i_mode == 0)
+        continue;
+
+      if(!ext2_supported_mode(di.i_mode) ||
+         (fsck_nlink[inum] == 0 && inum != EXT2_ROOT_INO)){
+        memset(&di, 0, sizeof(di));
+        if(ext2_write_dinode(inum, &di) < 0)
+          return FS_ERR_IO;
+        repairs++;
+        continue;
+      }
+
+      ext2_set_bit(fsck_imap, inum - 1);
+      int di_dirty = 0;
+      uint fs_blocks = 0;
+      if(ext2_fsck_claim_inode_blocks(&di, first_user_bno, &fs_blocks,
+                                      &di_dirty, &repairs) < 0)
+        return FS_ERR_IO;
+
+      uint exp_iblocks = fs_blocks * (block_size / 512U);
+      ushort exp_links = fsck_nlink[inum];
+      if(di.i_links_count != exp_links){
+        di.i_links_count = exp_links;
+        di_dirty = 1;
+        repairs++;
+      }
+      if(di.i_blocks != exp_iblocks){
+        di.i_blocks = exp_iblocks;
+        di_dirty = 1;
+        repairs++;
+      }
+      if(di.i_dtime != 0){
+        di.i_dtime = 0;
+        di_dirty = 1;
+        repairs++;
+      }
+      if(di_dirty && ext2_write_dinode(inum, &di) < 0)
+        return FS_ERR_IO;
+    }
+  }
+
+  // Pass 3: Reconcile block bitmap, inode bitmap, and super/group summary counts.
+  if(bcache_read_bytes(&bc, ext2_block_offset(ext2fs.gd.bg_block_bitmap),
+                       fsck_dir_buf, block_size) != (int)block_size)
+    return FS_ERR_IO;
+  if(memcmp(fsck_dir_buf, fsck_bmap, block_size) != 0){
+    uint bdiffs = 0;
+    for(uint bit = 0; bit < nblocks_grp; bit++){
+      if(ext2_test_bit(fsck_dir_buf, bit) != ext2_test_bit(fsck_bmap, bit))
+        bdiffs++;
+    }
+    repairs += (bdiffs > 0) ? bdiffs : 1U;
+    if(bcache_write_bytes_dirty(&bc, ext2_block_offset(ext2fs.gd.bg_block_bitmap),
+                                fsck_bmap, block_size) != (int)block_size)
+      return FS_ERR_IO;
+  }
+
+  if(bcache_read_bytes(&bc, ext2_block_offset(ext2fs.gd.bg_inode_bitmap),
+                       fsck_dir_buf, block_size) != (int)block_size)
+    return FS_ERR_IO;
+  if(memcmp(fsck_dir_buf, fsck_imap, block_size) != 0){
+    uint idiffs = 0;
+    for(uint bit = 0; bit < ninodes; bit++){
+      if(ext2_test_bit(fsck_dir_buf, bit) != ext2_test_bit(fsck_imap, bit))
+        idiffs++;
+    }
+    repairs += (idiffs > 0) ? idiffs : 1U;
+    if(bcache_write_bytes_dirty(&bc, ext2_block_offset(ext2fs.gd.bg_inode_bitmap),
+                                fsck_imap, block_size) != (int)block_size)
+      return FS_ERR_IO;
+  }
+
+  uint free_blocks = 0;
+  for(uint bit = 0; bit < nblocks_grp; bit++){
+    if(!ext2_test_bit(fsck_bmap, bit))
+      free_blocks++;
+  }
+  uint free_inodes = 0;
+  for(uint bit = 0; bit < ninodes; bit++){
+    if(!ext2_test_bit(fsck_imap, bit))
+      free_inodes++;
+  }
+
+  int sb_dirty = 0, gd_dirty = 0;
+  if(ext2fs.sb.s_free_blocks_count != free_blocks){
+    ext2fs.sb.s_free_blocks_count = free_blocks;
+    sb_dirty = 1;
+  }
+  if(ext2fs.sb.s_free_inodes_count != free_inodes){
+    ext2fs.sb.s_free_inodes_count = free_inodes;
+    sb_dirty = 1;
+  }
+  if(ext2fs.gd.bg_free_blocks_count != (ushort)free_blocks){
+    ext2fs.gd.bg_free_blocks_count = (ushort)free_blocks;
+    gd_dirty = 1;
+  }
+  if(ext2fs.gd.bg_free_inodes_count != (ushort)free_inodes){
+    ext2fs.gd.bg_free_inodes_count = (ushort)free_inodes;
+    gd_dirty = 1;
+  }
+  if(ext2fs.gd.bg_used_dirs_count != (ushort)used_dirs){
+    ext2fs.gd.bg_used_dirs_count = (ushort)used_dirs;
+    gd_dirty = 1;
+  }
+  if(sb_dirty || gd_dirty){
+    repairs++;
+    if(sb_dirty && ext2_write_super() < 0)
+      return FS_ERR_IO;
+    if(gd_dirty && ext2_write_group() < 0)
+      return FS_ERR_IO;
+  }
+
+  if(repairs_out)
+    *repairs_out = repairs;
+  return FS_OK;
+}
+
+static int
+ext2_load_volume_meta(uint64 vol_blocks)
+{
+  if(bcache_init(&bc, bbufs, NBUF, blk_cap) < 0)
+    return FS_ERR_IO;
+
+  struct ext2_super sb;
+  struct ext2_group_desc gd;
+  uint block_size = 0, inode_size = 0;
+
+  if(bcache_read_bytes(&bc, EXT2_SUPER_OFFSET, (uchar *)&sb, sizeof(sb)) !=
+     (int)sizeof(sb))
+    return FS_ERR_IO;
+  if(ext2_validate_super(&sb, vol_blocks, &block_size, &inode_size) < 0)
+    return FS_ERR_INVAL;
+
+  uint gd_block = sb.s_first_data_block + 1;
+  if(gd_block >= sb.s_blocks_count ||
+     bcache_read_bytes(&bc, (uint64)gd_block * block_size, (uchar *)&gd, sizeof(gd)) !=
+     (int)sizeof(gd))
+    return FS_ERR_IO;
+  if(ext2_validate_group(&sb, &gd, block_size, inode_size) < 0)
+    return FS_ERR_INVAL;
+
+  memset(&ext2fs, 0, sizeof(ext2fs));
+  ext2fs.block_size = block_size;
+  ext2fs.inode_size = inode_size;
+  ext2fs.vol_blocks = vol_blocks;
+  ext2fs.sb = sb;
+  ext2fs.gd = gd;
+  return FS_OK;
+}
+
 // ---- FS_OP_* backend callbacks ----
 
 static void
@@ -1215,35 +1862,23 @@ ext2_op_mount(void *ctx, uint dev, uint64 vol_blocks, struct fs_node_info *root_
   (void)ctx;
   (void)dev;
 
-  if(bcache_init(&bc, bbufs, NBUF, blk_cap) < 0)
-    return FS_ERR_IO;
   memset(itable, 0, sizeof(itable));
+  int mrc = ext2_load_volume_meta(vol_blocks);
+  if(mrc != FS_OK){
+    memset(&ext2fs, 0, sizeof(ext2fs));
+    return mrc;
+  }
 
-  struct ext2_super sb;
-  struct ext2_group_desc gd;
-  uint block_size = 0, inode_size = 0;
-
-  if(bcache_read_bytes(&bc, EXT2_SUPER_OFFSET, (uchar *)&sb, sizeof(sb)) !=
-     (int)sizeof(sb))
-    return FS_ERR_IO;
-  if(ext2_validate_super(&sb, vol_blocks, &block_size, &inode_size) < 0)
-    return FS_ERR_INVAL;
-
-  uint gd_block = sb.s_first_data_block + 1;
-  if(gd_block >= sb.s_blocks_count ||
-     bcache_read_bytes(&bc, (uint64)gd_block * block_size, (uchar *)&gd, sizeof(gd)) !=
-     (int)sizeof(gd))
-    return FS_ERR_IO;
-  if(ext2_validate_group(&sb, &gd, block_size, inode_size) < 0)
-    return FS_ERR_INVAL;
-
-  memset(&ext2fs, 0, sizeof(ext2fs));
-  ext2fs.used = 1;
-  ext2fs.block_size = block_size;
-  ext2fs.inode_size = inode_size;
-  ext2fs.vol_blocks = vol_blocks;
-  ext2fs.sb = sb;
-  ext2fs.gd = gd;
+  int clean = ((ext2fs.sb.s_state & EXT2_VALID_FS) != 0) &&
+              ((ext2fs.sb.s_state & EXT2_ERROR_FS) == 0);
+  if(!clean){
+    int frc = ext2_fsck_volume(0);
+    if(frc != FS_OK){
+      bcache_invalidate(&bc);
+      memset(&ext2fs, 0, sizeof(ext2fs));
+      return frc;
+    }
+  }
 
   struct ext2_inode *root = 0;
   int rrc = ei_load(EXT2_ROOT_INO, 1, &root);
@@ -1256,13 +1891,14 @@ ext2_op_mount(void *ctx, uint dev, uint64 vol_blocks, struct fs_node_info *root_
   }
 
   ext2fs.sb.s_state = 0;
-  if(ext2_write_super() < 0 || ext2_commit_flush() < 0){
+  if(ext2_write_super() < 0 || bcache_flush(&bc) < 0){
     ei_free_slot(root);
     bcache_invalidate(&bc);
     memset(&ext2fs, 0, sizeof(ext2fs));
     return FS_ERR_IO;
   }
   bcache_invalidate(&bc);
+  ext2fs.used = 1;
 
   ext2_fill_node(root, root_out);
   return FS_OK;
@@ -1303,6 +1939,46 @@ ext2_op_unmount(void *ctx)
     memset(itable, 0, sizeof(itable));
   }
   return rc;
+}
+
+static int
+ext2_op_fsck(void *ctx, uint dev, uint64 vol_blocks)
+{
+  (void)ctx;
+  (void)dev;
+
+  int mrc = ext2_load_volume_meta(vol_blocks);
+  if(mrc != FS_OK){
+    memset(&ext2fs, 0, sizeof(ext2fs));
+    return mrc;
+  }
+
+  uint repairs = 0;
+  int frc = ext2_fsck_volume(&repairs);
+  if(frc != FS_OK){
+    bcache_invalidate(&bc);
+    memset(&ext2fs, 0, sizeof(ext2fs));
+    return frc;
+  }
+
+  if(ext2fs.sb.s_state != EXT2_VALID_FS){
+    ext2fs.sb.s_state = EXT2_VALID_FS;
+    if(ext2_write_super() < 0){
+      bcache_invalidate(&bc);
+      memset(&ext2fs, 0, sizeof(ext2fs));
+      return FS_ERR_IO;
+    }
+  }
+
+  if(bcache_flush(&bc) < 0){
+    bcache_invalidate(&bc);
+    memset(&ext2fs, 0, sizeof(ext2fs));
+    return FS_ERR_IO;
+  }
+
+  bcache_invalidate(&bc);
+  memset(&ext2fs, 0, sizeof(ext2fs));
+  return (int)(repairs > 0x7fffffffU ? 0x7fffffffU : repairs);
 }
 
 static int
@@ -1866,6 +2542,7 @@ static const struct fs_ops ext2_ops = {
   .teardown = ext2_op_teardown,
   .mount    = ext2_op_mount,
   .unmount  = ext2_op_unmount,
+  .fsck     = ext2_op_fsck,
   .lookup   = ext2_op_lookup,
   .create   = ext2_op_create,
   .mknod    = 0,
