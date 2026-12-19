@@ -526,6 +526,21 @@ test_privilege_isolation(void)
   if(ipc_notify(CAP_VFSD, VFS_NOTIFY_CONSOLE_RX) != EIPC_PERM)
     fail("ordinary process allowed ipc_notify() on CAP_W-only CAP_VFSD");
 
+  int bpid = fork();
+  if(bpid < 0)
+    fail("fork for /boot exec isolation check failed");
+  if(bpid == 0){
+    char *bargv[] = { "init", 0 };
+    if(exec("/boot/init", bargv) != -1)
+      exit(2);
+    if(exec("/boot/vfsd", bargv) != -1)
+      exit(3);
+    exit(0);
+  }
+  int bst = -1;
+  if(wait(&bst) != bpid || bst != 0)
+    fail("ordinary process bypassed vfsd into /boot initramfs");
+
   printf("OK\n");
 }
 

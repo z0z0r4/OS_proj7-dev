@@ -284,7 +284,8 @@ kexec(char *path, char **argv, char **envp)
   pagetable_t pagetable = 0, oldpagetable;
   struct proc *p = myproc();
 
-  if(strncmp(path, "/boot/", 6) == 0){
+  if(strncmp(path, "/boot/", 6) == 0 &&
+     (p == initproc || (p->flags & PFLAG_SERVICE) != 0)){
     char *initramfs_path = path + 6;
     if (exec_load_from_initramfs(p, initramfs_path, &pagetable, &sz, &entry) < 0)
       return -1;
