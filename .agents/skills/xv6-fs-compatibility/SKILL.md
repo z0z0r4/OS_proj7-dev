@@ -13,7 +13,7 @@ Preserve baseline return values, partial side effects, and final file offsets ac
 - invalid, read-only, or unmapped user buffers and cross-page I/O;
 - shared offsets across `fork`/`dup`, and `unlink` while open (in FAT32, clear the inode's directory-entry offset tracking on unlink so subsequent writes to an unlinked open FD cannot corrupt a reused slot);
 - mount-root `..`, busy `umount`, mountpoint unlink rejection enforced in VFS (no backend-to-VFS reverse callbacks), failed mount rollback, and nested mounts;
-- user-space `$PATH` lookup via `execvp`/`sh` (no `"/" + path` fallback in `vfsd`) and `test-xv6.py crash` log markers (`^recovering`, `^ireclaim`).
+- user-space `$PATH` lookup via `execvp`/`sh` (no `"/" + path` fallback in `vfsd`) and `test-xv6.py crash` on-disk recovery invariants (committed physical redo WAL replay verified via clean WAL header + `ls`/`wc` integrity, and unlinked open/cwd orphan `dinode` reclamation from `nlink == 0` to reusable free inodes).
 
 ## 2. Resource Exhaustion & Allocation Ordering
 
@@ -29,4 +29,4 @@ Preserve baseline return values, partial side effects, and final file offsets ac
 
 ## Verification
 
-Run the focused VFS/filesystem suite matching the edited backend on **both** architectures serially (e.g., `make ext2 && make run && make loongarch_ext2 && make run`), plus `python3 test-xv6.py crash` inside `src/` when modifying WAL or on-disk recovery logic.
+Run the focused VFS/filesystem suite matching the edited backend on **both** architectures concurrently via `make test-parallel SUITES="<suite>"` (or single-suite `make <suite> && make run` / `make loongarch_<suite> && make run`), plus `make test-parallel SUITES="crash"` (or `python3 test-xv6.py crash` inside `src/`) when modifying WAL or on-disk recovery logic.
