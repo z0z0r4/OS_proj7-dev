@@ -38,6 +38,9 @@
 #define EXT2_FT_REG_FILE  1U
 #define EXT2_FT_DIR       2U
 
+#define EXT2_VALID_FS     0x0001U
+#define EXT2_ERROR_FS     0x0002U
+
 struct ext2_super {
   uint   s_inodes_count;
   uint   s_blocks_count;
@@ -75,7 +78,13 @@ struct ext2_group_desc {
   uint   bg_inode_table;
   ushort bg_free_blocks_count;
   ushort bg_free_inodes_count;
+  ushort bg_used_dirs_count;
+  ushort bg_pad;
+  uchar  bg_reserved[12];
 } __attribute__((packed));
+
+_Static_assert(sizeof(struct ext2_group_desc) == 32,
+               "ext2_group_desc must be 32 bytes");
 
 struct ext2_dinode {
   ushort i_mode;
@@ -283,10 +292,39 @@ ext2_read_dinode(uint inum, struct ext2_dinode *di)
 }
 
 static int
+ext2_write_super(void)
+{
+  return bcache_write_bytes_dirty(&bc, EXT2_SUPER_OFFSET,
+                                  (const uchar *)&ext2fs.sb, sizeof(ext2fs.sb)) ==
+         (int)sizeof(ext2fs.sb) ? 0 : -1;
+}
+
+static int
+ext2_write_group(void)
+{
+  uint gd_block = ext2fs.sb.s_first_data_block + 1;
+  return bcache_write_bytes_dirty(&bc, ext2_block_offset(gd_block),
+                                  (const uchar *)&ext2fs.gd, sizeof(ext2fs.gd)) ==
+         (int)sizeof(ext2fs.gd) ? 0 : -1;
+}
+
+static void
+ext2_fail_metadata_io(void)
+{
+  if(ext2fs.faulted)
+    return;
+  ext2fs.faulted = 1;
+  if(ext2fs.used){
+    ext2fs.sb.s_state = EXT2_ERROR_FS;
+    (void)ext2_write_super();
+  }
+}
+
+static int
 ext2_commit_flush(void)
 {
   if(bcache_flush(&bc) < 0){
-    ext2fs.faulted = 1;
+    ext2_fail_metadata_io();
     return -1;
   }
   return 0;
@@ -366,23 +404,6 @@ ext2_sync_inode(const struct ext2_inode *ei)
 
 // ---- Metadata & block allocators ----
 
-static int
-ext2_write_super(void)
-{
-  return bcache_write_bytes_dirty(&bc, EXT2_SUPER_OFFSET,
-                                  (const uchar *)&ext2fs.sb, sizeof(ext2fs.sb)) ==
-         (int)sizeof(ext2fs.sb) ? 0 : -1;
-}
-
-static int
-ext2_write_group(void)
-{
-  uint gd_block = ext2fs.sb.s_first_data_block + 1;
-  return bcache_write_bytes_dirty(&bc, ext2_block_offset(gd_block),
-                                  (const uchar *)&ext2fs.gd, sizeof(ext2fs.gd)) ==
-         (int)sizeof(ext2fs.gd) ? 0 : -1;
-}
-
 static uint
 ext2_read_u32(uint bno, uint idx, int *ok)
 {
@@ -439,21 +460,21 @@ ext2_alloc_block_opt(int zero_data, uint *bno_out)
       if(ext2fs.gd.bg_free_blocks_count)
         ext2fs.gd.bg_free_blocks_count--;
       if(ext2_write_super() < 0 || ext2_write_group() < 0){
-        ext2fs.faulted = 1;
+        ext2_fail_metadata_io();
         return FS_ERR_IO;
       }
 
       if(zero_data){
         struct bbuf *dbp = bcache_get(&bc, blockno);
         if(dbp == 0){
-          ext2fs.faulted = 1;
+          ext2_fail_metadata_io();
           return FS_ERR_IO;
         }
         memset(dbp->data, 0, BLK_BSIZE);
         rc = bcache_mark_dirty(&bc, dbp);
         bcache_relse(&bc, dbp);
         if(rc < 0){
-          ext2fs.faulted = 1;
+          ext2_fail_metadata_io();
           return FS_ERR_IO;
         }
       }
@@ -501,7 +522,7 @@ ext2_free_block(uint blockno)
     ext2fs.sb.s_free_blocks_count++;
     ext2fs.gd.bg_free_blocks_count++;
     if(ext2_write_super() < 0 || ext2_write_group() < 0){
-      ext2fs.faulted = 1;
+      ext2_fail_metadata_io();
       return -1;
     }
   }
@@ -537,7 +558,7 @@ ext2_alloc_inode(uint *inum_out)
       if(ext2fs.gd.bg_free_inodes_count)
         ext2fs.gd.bg_free_inodes_count--;
       if(ext2_write_super() < 0 || ext2_write_group() < 0){
-        ext2fs.faulted = 1;
+        ext2_fail_metadata_io();
         return FS_ERR_IO;
       }
       *inum_out = inum;
@@ -578,7 +599,7 @@ ext2_free_inode(uint inum)
     ext2fs.sb.s_free_inodes_count++;
     ext2fs.gd.bg_free_inodes_count++;
     if(ext2_write_super() < 0 || ext2_write_group() < 0){
-      ext2fs.faulted = 1;
+      ext2_fail_metadata_io();
       rc = -1;
     }
   }
@@ -586,7 +607,7 @@ ext2_free_inode(uint inum)
   struct ext2_dinode di;
   memset(&di, 0, sizeof(di));
   if(ext2_write_dinode(inum, &di) < 0){
-    ext2fs.faulted = 1;
+    ext2_fail_metadata_io();
     rc = -1;
   }
   return rc;
@@ -623,7 +644,7 @@ ext2_bmap_double(struct ext2_inode *ei, uint bn, int alloc, int zero_data,
   if(!ok){
     if(new_outer){
       if(ext2_free_block(ei->addrs[EXT2_NDIRECT + 1]) < 0)
-        ext2fs.faulted = 1;
+        ext2_fail_metadata_io();
       ei->addrs[EXT2_NDIRECT + 1] = 0;
       ei->nblocks--;
     }
@@ -637,12 +658,12 @@ ext2_bmap_double(struct ext2_inode *ei, uint bn, int alloc, int zero_data,
        ext2_write_u32(ei->addrs[EXT2_NDIRECT + 1], outer_idx, inner) < 0){
       if(arc == FS_OK){
         if(ext2_free_block(inner) < 0)
-          ext2fs.faulted = 1;
+          ext2_fail_metadata_io();
         arc = FS_ERR_IO;
       }
       if(new_outer){
         if(ext2_free_block(ei->addrs[EXT2_NDIRECT + 1]) < 0)
-          ext2fs.faulted = 1;
+          ext2_fail_metadata_io();
         ei->addrs[EXT2_NDIRECT + 1] = 0;
         ei->nblocks--;
       }
@@ -656,14 +677,14 @@ ext2_bmap_double(struct ext2_inode *ei, uint bn, int alloc, int zero_data,
   if(!ok){
     if(new_inner){
       if(ext2_write_u32(ei->addrs[EXT2_NDIRECT + 1], outer_idx, 0) < 0)
-        ext2fs.faulted = 1;
+        ext2_fail_metadata_io();
       if(ext2_free_block(inner) < 0)
-        ext2fs.faulted = 1;
+        ext2_fail_metadata_io();
       ei->nblocks--;
     }
     if(new_outer){
       if(ext2_free_block(ei->addrs[EXT2_NDIRECT + 1]) < 0)
-        ext2fs.faulted = 1;
+        ext2_fail_metadata_io();
       ei->addrs[EXT2_NDIRECT + 1] = 0;
       ei->nblocks--;
     }
@@ -674,19 +695,19 @@ ext2_bmap_double(struct ext2_inode *ei, uint bn, int alloc, int zero_data,
     if(arc != FS_OK || ext2_write_u32(inner, inner_idx, blockno) < 0){
       if(arc == FS_OK){
         if(ext2_free_block(blockno) < 0)
-          ext2fs.faulted = 1;
+          ext2_fail_metadata_io();
         arc = FS_ERR_IO;
       }
       if(new_inner){
         if(ext2_write_u32(ei->addrs[EXT2_NDIRECT + 1], outer_idx, 0) < 0)
-          ext2fs.faulted = 1;
+          ext2_fail_metadata_io();
         if(ext2_free_block(inner) < 0)
-          ext2fs.faulted = 1;
+          ext2_fail_metadata_io();
         ei->nblocks--;
       }
       if(new_outer){
         if(ext2_free_block(ei->addrs[EXT2_NDIRECT + 1]) < 0)
-          ext2fs.faulted = 1;
+          ext2_fail_metadata_io();
         ei->addrs[EXT2_NDIRECT + 1] = 0;
         ei->nblocks--;
       }
@@ -739,7 +760,7 @@ ext2_bmap_opt(struct ext2_inode *ei, uint bn, int alloc, int zero_data,
   if(!ok){
     if(new_ind){
       if(ext2_free_block(ei->addrs[EXT2_NDIRECT]) < 0)
-        ext2fs.faulted = 1;
+        ext2_fail_metadata_io();
       ei->addrs[EXT2_NDIRECT] = 0;
       ei->nblocks--;
     }
@@ -750,12 +771,12 @@ ext2_bmap_opt(struct ext2_inode *ei, uint bn, int alloc, int zero_data,
     if(arc != FS_OK || ext2_write_u32(ei->addrs[EXT2_NDIRECT], bn, blockno) < 0){
       if(arc == FS_OK){
         if(ext2_free_block(blockno) < 0)
-          ext2fs.faulted = 1;
+          ext2_fail_metadata_io();
         arc = FS_ERR_IO;
       }
       if(new_ind){
         if(ext2_free_block(ei->addrs[EXT2_NDIRECT]) < 0)
-          ext2fs.faulted = 1;
+          ext2_fail_metadata_io();
         ei->addrs[EXT2_NDIRECT] = 0;
         ei->nblocks--;
       }
@@ -841,7 +862,7 @@ ext2_itrunc_blocks(struct ext2_inode *ei)
       ei->addrs[EXT2_NDIRECT + 1] = 0;
   }
   if(rc < 0){
-    ext2fs.faulted = 1;
+    ext2_fail_metadata_io();
     return -1;
   }
   uint old_nblocks = ei->nblocks;
@@ -851,7 +872,7 @@ ext2_itrunc_blocks(struct ext2_inode *ei)
   if(ext2_sync_inode(ei) < 0){
     ei->nblocks = old_nblocks;
     ei->size = old_size;
-    ext2fs.faulted = 1;
+    ext2_fail_metadata_io();
     return -1;
   }
   return 0;
@@ -860,8 +881,14 @@ ext2_itrunc_blocks(struct ext2_inode *ei)
 static void
 ext2_reclaim_inode(struct ext2_inode *ei)
 {
+  if(ei->type == T_DIR && ext2fs.gd.bg_used_dirs_count > 0){
+    ext2fs.gd.bg_used_dirs_count--;
+    if(ext2_write_group() < 0)
+      ext2_fail_metadata_io();
+  }
   ext2_itrunc_blocks(ei);
-  ext2_free_inode(ei->inum);
+  if(ext2_free_inode(ei->inum) < 0)
+    ext2_fail_metadata_io();
 }
 
 // ---- Directory operations ----
@@ -1157,11 +1184,18 @@ static void
 ext2_teardown_session(void)
 {
   if(ext2fs.used){
-    for(int i = 0; i < NINODE; i++){
-      if(itable[i].used && itable[i].nlink == 0)
-        ext2_reclaim_inode(&itable[i]);
+    if(!ext2fs.faulted){
+      for(int i = 0; i < NINODE; i++){
+        if(itable[i].used && itable[i].nlink == 0)
+          ext2_reclaim_inode(&itable[i]);
+      }
+      (void)ext2_commit_flush();
+    } else {
+      bcache_invalidate(&bc);
+      ext2fs.sb.s_state = EXT2_ERROR_FS;
+      if(ext2_write_super() == 0)
+        (void)bcache_flush(&bc);
     }
-    (void)bcache_flush(&bc);
     bcache_invalidate(&bc);
     memset(&ext2fs, 0, sizeof(ext2fs));
     memset(itable, 0, sizeof(itable));
@@ -1216,9 +1250,19 @@ ext2_op_mount(void *ctx, uint dev, uint64 vol_blocks, struct fs_node_info *root_
   if(rrc != FS_OK || root->type != T_DIR){
     if(root != 0)
       ei_free_slot(root);
+    bcache_invalidate(&bc);
     memset(&ext2fs, 0, sizeof(ext2fs));
     return (rrc != FS_OK) ? rrc : FS_ERR_IO;
   }
+
+  ext2fs.sb.s_state = 0;
+  if(ext2_write_super() < 0 || ext2_commit_flush() < 0){
+    ei_free_slot(root);
+    bcache_invalidate(&bc);
+    memset(&ext2fs, 0, sizeof(ext2fs));
+    return FS_ERR_IO;
+  }
+  bcache_invalidate(&bc);
 
   ext2_fill_node(root, root_out);
   return FS_OK;
@@ -1232,8 +1276,33 @@ ext2_op_unmount(void *ctx)
     if(itable[i].used && itable[i].vfs_refs > 0)
       return FS_ERR_BUSY;
   }
-  ext2_teardown_session();
-  return FS_OK;
+
+  int rc = FS_OK;
+  if(ext2fs.used){
+    int was_faulted = ext2fs.faulted;
+    if(!ext2fs.faulted){
+      for(int i = 0; i < NINODE; i++){
+        if(itable[i].used && itable[i].nlink == 0)
+          ext2_reclaim_inode(&itable[i]);
+      }
+    }
+    if(!ext2fs.faulted){
+      ext2fs.sb.s_state = EXT2_VALID_FS;
+      if(ext2_write_super() < 0 || ext2_commit_flush() < 0)
+        rc = FS_ERR_IO;
+    } else {
+      if(!was_faulted)
+        rc = FS_ERR_IO;
+      bcache_invalidate(&bc);
+      ext2fs.sb.s_state = EXT2_ERROR_FS;
+      if(ext2_write_super() == 0)
+        (void)bcache_flush(&bc);
+    }
+    bcache_invalidate(&bc);
+    memset(&ext2fs, 0, sizeof(ext2fs));
+    memset(itable, 0, sizeof(itable));
+  }
+  return rc;
 }
 
 static int
@@ -1318,9 +1387,9 @@ ext2_op_create(void *ctx, uint64 dir_inum, const char *name, uint nlen,
     int arc = ext2_alloc_block(&bno);
     if(arc != FS_OK || ext2_init_dir(inum, dp->inum, bno) < 0){
       if(bno != 0 && ext2_free_block(bno) < 0)
-        ext2fs.faulted = 1;
+        ext2_fail_metadata_io();
       if(ext2_free_inode(inum) < 0)
-        ext2fs.faulted = 1;
+        ext2_fail_metadata_io();
       (void)ext2_commit_flush();
       ei_free_slot(ei);
       return (arc != FS_OK) ? arc : FS_ERR_IO;
@@ -1336,9 +1405,9 @@ ext2_op_create(void *ctx, uint64 dir_inum, const char *name, uint nlen,
                    (type == T_DIR) ? EXT2_FT_DIR : EXT2_FT_REG_FILE);
   if(drc != FS_OK){
     if(type == T_DIR && ext2_free_block(bno) < 0)
-      ext2fs.faulted = 1;
+      ext2_fail_metadata_io();
     if(ext2_free_inode(inum) < 0)
-      ext2fs.faulted = 1;
+      ext2_fail_metadata_io();
     (void)ext2_commit_flush();
     ei_free_slot(ei);
     return drc;
@@ -1351,11 +1420,19 @@ ext2_op_create(void *ctx, uint64 dir_inum, const char *name, uint nlen,
       uint entry_off = 0;
       if(ext2_find_dirent(dp, name, nlen, 0, &entry_off) != FS_OK ||
          ext2_remove_dirent(entry_off) < 0)
-        ext2fs.faulted = 1;
+        ext2_fail_metadata_io();
       if(ext2_free_block(bno) < 0)
-        ext2fs.faulted = 1;
+        ext2_fail_metadata_io();
       if(ext2_free_inode(inum) < 0)
-        ext2fs.faulted = 1;
+        ext2_fail_metadata_io();
+      (void)ext2_commit_flush();
+      ei_free_slot(ei);
+      return FS_ERR_IO;
+    }
+    ext2fs.gd.bg_used_dirs_count++;
+    if(ext2_write_group() < 0){
+      ext2fs.gd.bg_used_dirs_count--;
+      ext2_fail_metadata_io();
       (void)ext2_commit_flush();
       ei_free_slot(ei);
       return FS_ERR_IO;
@@ -1422,7 +1499,7 @@ ext2_op_unlink(void *ctx, uint64 dir_inum, const char *name, uint nlen)
     dp->nlink--;
     if(ext2_sync_inode(dp) < 0){
       dp->nlink++;
-      ext2fs.faulted = 1;
+      ext2_fail_metadata_io();
       ei_release_temp(target);
       return FS_ERR_IO;
     }
@@ -1432,7 +1509,7 @@ ext2_op_unlink(void *ctx, uint64 dir_inum, const char *name, uint nlen)
   }
 
   if(ext2_sync_inode(target) < 0){
-    ext2fs.faulted = 1;
+    ext2_fail_metadata_io();
     ei_release_temp(target);
     return FS_ERR_IO;
   }
@@ -1482,7 +1559,7 @@ ext2_op_link(void *ctx, uint64 target_inum, uint64 dir_inum,
   if(drc != FS_OK){
     target->nlink--;
     if(ext2_sync_inode(target) < 0)
-      ext2fs.faulted = 1;
+      ext2_fail_metadata_io();
     (void)ext2_commit_flush();
     return drc;
   }
@@ -1725,7 +1802,7 @@ ext2_op_write(void *ctx, uint64 rcvid, uint64 inum, uint off, uint n)
     ei->size = off;
   if(tot > 0 || !err){
     if(ext2_sync_inode(ei) < 0 || ext2_commit_flush() < 0){
-      ext2fs.faulted = 1;
+      ext2_fail_metadata_io();
       return FS_ERR_IO;
     }
   } else {
@@ -1776,7 +1853,7 @@ ext2_op_forget(void *ctx, uint64 inum, uint64 nlookup)
       ei->vfs_refs -= nlookup;
 
     if(ei->vfs_refs == 0){
-      if(ei->nlink == 0){
+      if(ei->nlink == 0 && !ext2fs.faulted){
         ext2_reclaim_inode(ei);
         (void)ext2_commit_flush();
       }
