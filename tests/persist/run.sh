@@ -37,10 +37,13 @@ python3 "$ROOT_DIR/tests/runner/run_qemu_case.py" \
   --expect-count "persist-ext2" 2 \
   --expect-count "persist-fat" 2 \
   --expect "bigfile: ok (1048576 bytes, keep)" \
+  --expect "umount: /mnt" \
+  --expect "umount: /fat" \
   --expect-count "PERSIST_WRITE_DONE" 2 \
   --reject "panic:" \
   --reject "kerneltrap" \
   --reject "mount: failed" \
+  --reject "umount: busy or invalid" \
   --reject "bigfile: FAIL" \
   --reject "open /mnt/persist.txt failed" \
   --reject "open /fat/p.txt failed" \

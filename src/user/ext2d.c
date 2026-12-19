@@ -410,7 +410,7 @@ ext2_write_u32(uint bno, uint idx, uint val)
 }
 
 static uint
-ext2_alloc_block(void)
+ext2_alloc_block_opt(int zero_data)
 {
   struct bbuf *bp = bcache_read(&bc, ext2fs.gd.bg_block_bitmap);
   if(bp == 0)
@@ -440,17 +440,19 @@ ext2_alloc_block(void)
         return 0;
       }
 
-      struct bbuf *dbp = bcache_get(&bc, blockno);
-      if(dbp == 0){
-        ext2fs.faulted = 1;
-        return 0;
-      }
-      memset(dbp->data, 0, BLK_BSIZE);
-      rc = bcache_mark_dirty(&bc, dbp);
-      bcache_relse(&bc, dbp);
-      if(rc < 0){
-        ext2fs.faulted = 1;
-        return 0;
+      if(zero_data){
+        struct bbuf *dbp = bcache_get(&bc, blockno);
+        if(dbp == 0){
+          ext2fs.faulted = 1;
+          return 0;
+        }
+        memset(dbp->data, 0, BLK_BSIZE);
+        rc = bcache_mark_dirty(&bc, dbp);
+        bcache_relse(&bc, dbp);
+        if(rc < 0){
+          ext2fs.faulted = 1;
+          return 0;
+        }
       }
       return blockno;
     }
@@ -458,6 +460,12 @@ ext2_alloc_block(void)
 
   bcache_relse(&bc, bp);
   return 0;
+}
+
+static uint
+ext2_alloc_block(void)
+{
+  return ext2_alloc_block_opt(1);
 }
 
 static int
@@ -581,7 +589,7 @@ ext2_free_inode(uint inum)
 // ---- Block mapping & truncation ----
 
 static uint
-ext2_bmap_double(struct ext2_inode *ei, uint bn, int alloc)
+ext2_bmap_double(struct ext2_inode *ei, uint bn, int alloc, int zero_data)
 {
   uint nind = ext2fs.block_size / sizeof(uint);
   if(bn >= nind * nind)
@@ -633,7 +641,7 @@ ext2_bmap_double(struct ext2_inode *ei, uint bn, int alloc)
   if(!ok)
     return 0;
   if(blockno == 0 && alloc){
-    blockno = ext2_alloc_block();
+    blockno = ext2_alloc_block_opt(zero_data);
     if(blockno == 0 || ext2_write_u32(inner, inner_idx, blockno) < 0){
       if(blockno != 0)
         ext2_free_block(blockno);
@@ -655,11 +663,11 @@ ext2_bmap_double(struct ext2_inode *ei, uint bn, int alloc)
 }
 
 static uint
-ext2_bmap(struct ext2_inode *ei, uint bn, int alloc)
+ext2_bmap_opt(struct ext2_inode *ei, uint bn, int alloc, int zero_data)
 {
   if(bn < EXT2_NDIRECT){
     if(ei->addrs[bn] == 0 && alloc){
-      ei->addrs[bn] = ext2_alloc_block();
+      ei->addrs[bn] = ext2_alloc_block_opt(zero_data);
       if(ei->addrs[bn])
         ei->nblocks++;
     }
@@ -669,7 +677,7 @@ ext2_bmap(struct ext2_inode *ei, uint bn, int alloc)
   bn -= EXT2_NDIRECT;
   uint nind = ext2fs.block_size / sizeof(uint);
   if(bn >= nind)
-    return ext2_bmap_double(ei, bn - nind, alloc);
+    return ext2_bmap_double(ei, bn - nind, alloc, zero_data);
 
   int new_ind = 0;
   if(ei->addrs[EXT2_NDIRECT] == 0){
@@ -687,7 +695,7 @@ ext2_bmap(struct ext2_inode *ei, uint bn, int alloc)
   if(!ok)
     return 0;
   if(blockno == 0 && alloc){
-    blockno = ext2_alloc_block();
+    blockno = ext2_alloc_block_opt(zero_data);
     if(blockno == 0 || ext2_write_u32(ei->addrs[EXT2_NDIRECT], bn, blockno) < 0){
       if(blockno != 0)
         ext2_free_block(blockno);
@@ -701,6 +709,12 @@ ext2_bmap(struct ext2_inode *ei, uint bn, int alloc)
     ei->nblocks++;
   }
   return blockno;
+}
+
+static uint
+ext2_bmap(struct ext2_inode *ei, uint bn, int alloc)
+{
+  return ext2_bmap_opt(ei, bn, alloc, 1);
 }
 
 static int
@@ -1565,12 +1579,13 @@ ext2_op_write(void *ctx, uint64 rcvid, uint64 inum, uint off, uint n)
       err = FS_ERR_INVAL;
       break;
     }
-    uint bno = ext2_bmap(ei, off / ext2fs.block_size, 1);
+    int full_blk = (off % ext2fs.block_size == 0 && m == ext2fs.block_size);
+    uint bno = ext2_bmap_opt(ei, off / ext2fs.block_size, 1, full_blk ? 0 : 1);
     if(bno == 0){
       err = ext2fs.faulted ? FS_ERR_IO : FS_ERR_NOSPC;
       break;
     }
-    struct bbuf *bp = (off % ext2fs.block_size == 0 && m == ext2fs.block_size)
+    struct bbuf *bp = full_blk
                       ? bcache_get(&bc, bno)
                       : bcache_read(&bc, bno);
     if(bp == 0){
