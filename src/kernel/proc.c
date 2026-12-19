@@ -226,9 +226,10 @@ freeproc(struct proc *p)
   p->chan = 0;
   p->killed = 0;
   p->xstate = 0;
-  // Drop any delegated IRQ authority before the slot can be reused.
+  // Drop any delegated IRQ or device authority before the slot can be reused.
   // No-op for processes that never held one.
   irq_authority_release(p);
+  devmap_exit_cleanup(p);
   ipc_proc_init(p);
   p->state = UNUSED;
 
@@ -667,12 +668,13 @@ kexit(int status)
   ipc_proc_clear_image(p);
   ipc_proc_close_caps(p);
 
-  // Revoke delegated IRQ authority, quiesce bus-master DMA, and unmap MMIO
-  // windows immediately before blocking on user-space proc_notify_exit() RPCs.
-  // freeproc() repeats irq_authority_release() as an idempotent safety net.
+  // Revoke delegated IRQ/device authority, quiesce bus-master DMA, and unmap
+  // MMIO windows immediately before blocking on user-space proc_notify_exit().
+  // freeproc() repeats authority release as an idempotent safety net.
   irq_proc_exit(p);
   pmem_cleanup(p, p->pagetable);
   devmap_cleanup(p, p->pagetable);
+  devmap_exit_cleanup(p);
 
   // Notify subscribed user-space services before waking waiting parent.
   proc_notify_exit(p->pid);

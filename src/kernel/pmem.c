@@ -26,9 +26,8 @@
 #include "riscv.h"
 #include "spinlock.h"
 #include "proc.h"
+#include "devdrv.h"
 #include "defs.h"
-
-extern struct proc *initproc;
 
 void
 pmem_init(struct proc *p)
@@ -63,11 +62,13 @@ pmem_cleanup(struct proc *p, pagetable_t pt)
 }
 
 // Permission gate for pinned physical memory allocation.
-// Restricts pinned DMA page allocation to resident service processes and init.
+// Restricts pinned DMA page allocation strictly to the service process granted
+// exclusive ownership of the DMA-capable block device (DEV_ID_BLK0), so
+// non-DMA services can never allocate DMA pages or trigger DMA quiescence.
 static int
 pmem_check_perm(struct proc *p)
 {
-  if(p == 0 || ((p->flags & PFLAG_SERVICE) == 0 && p != initproc))
+  if(!proc_dev_authorized(p, DEV_ID_BLK0))
     return -1;
   return 0;
 }

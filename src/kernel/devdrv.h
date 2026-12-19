@@ -1,9 +1,10 @@
 #ifndef _KERNEL_DEVDRV_H_
 #define _KERNEL_DEVDRV_H_
 
-// Logical device identifiers for devinfo().
+// Logical device identifiers for devinfo() / dev_grant().
 #define DEV_ID_UART0   1
 #define DEV_ID_BLK0    2
+#define NDEV_ID        3
 
 // Bus / transport type reported in dev_info.bus_type.
 #define DEV_BUS_MMIO   0

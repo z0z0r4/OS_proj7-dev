@@ -8,6 +8,7 @@
 
 #include "kernel/types.h"
 #include "include/stat.h"
+#include "kernel/devdrv.h"
 #include "user/user.h"
 
 #define PMEM_FAILED ((uint64)-1)
@@ -25,6 +26,9 @@ main(void)
   uint64 pa = 0;
   uint64 pas[4];
   memset(pas, 0, sizeof(pas));
+
+  if(dev_grant(getpid(), DEV_ID_BLK0) != -1)
+    fail("unprivileged dev_grant(DEV_ID_BLK0) unexpectedly succeeded");
 
   // Unprivileged processes must be rejected for valid and invalid requests alike.
   if(pmem_alloc(1, &pa) != PMEM_FAILED)

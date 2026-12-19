@@ -40,8 +40,10 @@ test_devinfo_and_security(void)
   if(devinfo(DEV_ID_UART0, (struct dev_info *)0) != -1)
     fail("devinfo(NULL) should fail");
 
-  // Unprivileged processes must not grant/hijack/manipulate UART0_IRQ
+  // Unprivileged processes must not grant/hijack/manipulate UART0_IRQ/DEV_ID_UART0
   // or trigger kernel procdump().
+  if(dev_grant(getpid(), DEV_ID_UART0) != -1)
+    fail("unprivileged dev_grant should fail");
   if(irq_grant(getpid(), UART0_IRQ) != -1)
     fail("unprivileged irq_grant should fail");
 

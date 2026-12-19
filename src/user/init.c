@@ -384,7 +384,8 @@ launch_uartd(void)
                           caps, 2, 0, 0);
   if(pid < 0)
     return -1;
-  if(irq_grant(pid, uart_irq) < 0 ||
+  if(dev_grant(pid, DEV_ID_UART0) < 0 ||
+     irq_grant(pid, uart_irq) < 0 ||
      wait_service_ping(svc_eps[SVC_UART], UART_OP_PING) < 0){
     kill_and_reap_spawn(pid);
     return -1;
@@ -432,7 +433,8 @@ launch_virtio_diskd(void)
                           svc_tiers[SVC_BLK], caps, 1, extra, 1);
   if(pid < 0)
     return -1;
-  if(irq_grant(pid, blk_irq) < 0 ||
+  if(dev_grant(pid, DEV_ID_BLK0) < 0 ||
+     irq_grant(pid, blk_irq) < 0 ||
      wait_service_ping(svc_eps[SVC_BLK], BLK_OP_PING) < 0){
     kill_and_reap_spawn(pid);
     return -1;

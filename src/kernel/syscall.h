@@ -32,6 +32,7 @@
 #define SYS_irq_grant         45
 #define SYS_proc_hook_register   46
 #define SYS_proc_hook_unregister 47
+#define SYS_dev_grant            48
 #define SYS_pmem_alloc           49
 #define SYS_pmem_free            50
 #define SYS_exec_bind            51

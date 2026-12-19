@@ -189,8 +189,12 @@ void            irq_proc_exit(struct proc *);
 int             proc_irq_authorized(struct proc *, int);
 
 // devmap.c
+void            devmapinit(void);
 void            devmap_init(struct proc *);
 void            devmap_cleanup(struct proc *, pagetable_t);
+void            devmap_exit_cleanup(struct proc *);
+int             dev_grant_pid(int, int);
+int             proc_dev_authorized(struct proc *, int);
 int             hal_dev_mmio_allowed(uint64, uint64);
 int             hal_dev_info(int, struct dev_info *);
 

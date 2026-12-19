@@ -113,6 +113,7 @@ extern uint64 sys_fork_svc(void);
 extern uint64 sys_irq_grant(void);
 extern uint64 sys_proc_hook_register(void);
 extern uint64 sys_proc_hook_unregister(void);
+extern uint64 sys_dev_grant(void);
 extern uint64 sys_pmem_alloc(void);
 extern uint64 sys_pmem_free(void);
 extern uint64 sys_exec_bind(void);
@@ -159,6 +160,7 @@ static uint64 (*syscalls[])(void) = {
 [SYS_irq_grant]          sys_irq_grant,
 [SYS_proc_hook_register]   sys_proc_hook_register,
 [SYS_proc_hook_unregister] sys_proc_hook_unregister,
+[SYS_dev_grant]            sys_dev_grant,
 [SYS_pmem_alloc]           sys_pmem_alloc,
 [SYS_pmem_free]            sys_pmem_free,
 [SYS_exec_bind]            sys_exec_bind,

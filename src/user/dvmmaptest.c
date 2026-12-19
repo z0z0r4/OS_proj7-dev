@@ -36,6 +36,13 @@ main(void)
   if(uart_info.pa != 0 || blk_info.pa != 0)
     fail("rejected devinfo() leaked physical addresses");
 
+  if(dev_grant(getpid(), DEV_ID_UART0) != -1)
+    fail("unprivileged dev_grant(DEV_ID_UART0) unexpectedly succeeded");
+  if(dev_grant(getpid(), DEV_ID_BLK0) != -1)
+    fail("unprivileged dev_grant(DEV_ID_BLK0) unexpectedly succeeded");
+  if(dev_grant(getpid(), 0) != -1 || dev_grant(getpid(), NDEV_ID) != -1)
+    fail("unprivileged dev_grant(invalid) unexpectedly succeeded");
+
   // Unprivileged processes must be rejected for page-aligned device/physical ranges.
   if(dvmmap(DUMMY_MMIO_PA_A, DUMMY_MMIO_SZ) != MAP_FAILED)
     fail("unprivileged dvmmap(PA_A) unexpectedly succeeded");

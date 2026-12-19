@@ -18,6 +18,34 @@
 
 extern struct proc *initproc;
 
+// Orthogonal per-device exclusive authority table (mirrors irq_auth_* in irq.c,
+// never overloading IPC endpoint capabilities).
+//   - Granted exclusively by initproc via SYS_dev_grant(pid, dev_id) to a
+//     PFLAG_SERVICE driver process.
+//   - Preserved across kexec() so initproc can grant device ownership before
+//     the child executes its driver binary.
+//   - Released on kexit() / freeproc() via devmap_exit_cleanup(p) after DMA
+//     quiescence and MMIO unmap complete.
+static struct spinlock dev_auth_lock;
+static struct proc *dev_auth_owner[NDEV_ID];
+static int dev_auth_pid[NDEV_ID];
+
+static int
+dev_delegatable(int dev_id)
+{
+  return dev_id == DEV_ID_UART0 || dev_id == DEV_ID_BLK0;
+}
+
+void
+devmapinit(void)
+{
+  initlock(&dev_auth_lock, "dev_auth");
+  for(int i = 0; i < NDEV_ID; i++){
+    dev_auth_owner[i] = 0;
+    dev_auth_pid[i] = 0;
+  }
+}
+
 void
 devmap_init(struct proc *p)
 {
@@ -36,17 +64,117 @@ devmap_cleanup(struct proc *p, pagetable_t pt)
   }
 }
 
+void
+devmap_exit_cleanup(struct proc *p)
+{
+  if(p == 0)
+    return;
+  acquire(&dev_auth_lock);
+  for(int i = 0; i < NDEV_ID; i++){
+    if(dev_auth_owner[i] == p){
+      dev_auth_owner[i] = 0;
+      dev_auth_pid[i] = 0;
+    }
+  }
+  release(&dev_auth_lock);
+}
+
+static int
+dev_authority_grant(struct proc *p, int dev_id)
+{
+  if(p == 0 || !dev_delegatable(dev_id))
+    return -1;
+  if((p->flags & PFLAG_SERVICE) == 0)
+    return -1;
+
+  acquire(&dev_auth_lock);
+  if(dev_auth_owner[dev_id] != 0){
+    release(&dev_auth_lock);
+    return -1;
+  }
+  dev_auth_owner[dev_id] = p;
+  dev_auth_pid[dev_id] = __atomic_load_n(&p->pid, __ATOMIC_ACQUIRE);
+  release(&dev_auth_lock);
+  return 0;
+}
+
+int
+dev_grant_pid(int pid, int dev_id)
+{
+  if(pid <= 0 || !dev_delegatable(dev_id))
+    return -1;
+
+  for(struct proc *p = proc; p < &proc[NPROC]; p++){
+    acquire(&p->lock);
+    if(p->state != UNUSED && p->state != ZOMBIE && p->pid == pid){
+      int rc = dev_authority_grant(p, dev_id);
+      release(&p->lock);
+      return rc;
+    }
+    release(&p->lock);
+  }
+  return -1;
+}
+
+int
+proc_dev_authorized(struct proc *p, int dev_id)
+{
+  if(p == 0 || !dev_delegatable(dev_id))
+    return 0;
+  if((p->flags & PFLAG_SERVICE) == 0)
+    return 0;
+
+  acquire(&dev_auth_lock);
+  int ok = (dev_auth_owner[dev_id] == p &&
+            dev_auth_pid[dev_id] == __atomic_load_n(&p->pid, __ATOMIC_ACQUIRE));
+  release(&dev_auth_lock);
+  return ok;
+}
+
+static int
+pa_range_within(uint64 pa, uint64 size, uint64 base, uint64 limit)
+{
+  return size > 0 && base <= limit &&
+         pa >= base && pa <= limit && size <= limit - pa;
+}
+
+static int
+dev_mmio_matches_device(int dev_id, uint64 pa, uint64 size)
+{
+  struct dev_info info;
+  if(hal_dev_info(dev_id, &info) < 0)
+    return 0;
+
+  if(info.size > 0){
+    uint64 p_base = PGROUNDDOWN(info.pa);
+    uint64 p_limit = PGROUNDUP(info.pa + info.size);
+    if(pa_range_within(pa, size, p_base, p_limit))
+      return 1;
+  }
+  if(info.mmio_size > 0){
+    uint64 m_base = PGROUNDDOWN(info.mmio_pa);
+    uint64 m_limit = PGROUNDUP(info.mmio_pa + info.mmio_size);
+    if(pa_range_within(pa, size, m_base, m_limit))
+      return 1;
+  }
+  return 0;
+}
+
 // Permission and physical-range validation hook.
-// Restricts MMIO mapping to resident service processes and init, in addition
-// to enforcing the architecture MMIO whitelist.
+// Restricts MMIO mapping strictly to the service process granted exclusive
+// authority for the matching hardware device, in addition to enforcing the
+// architecture MMIO whitelist.
 static int
 devmap_check_perm(struct proc *p, uint64 pa, uint64 size)
 {
-  if(p == 0 || ((p->flags & PFLAG_SERVICE) == 0 && p != initproc))
+  if(p == 0 || !hal_dev_mmio_allowed(pa, size))
     return -1;
-  if(!hal_dev_mmio_allowed(pa, size))
-    return -1;
-  return 0;
+  for(int dev_id = 1; dev_id < NDEV_ID; dev_id++){
+    if(proc_dev_authorized(p, dev_id) &&
+       dev_mmio_matches_device(dev_id, pa, size))
+      return 0;
+  }
+  return -1;
 }
 
 // Allocate a non-overlapping virtual range [va, va + map_sz) inside
@@ -191,7 +319,7 @@ sys_devinfo(void)
   argaddr(1, &out_va);
 
   struct proc *p = myproc();
-  if(p == 0 || ((p->flags & PFLAG_SERVICE) == 0 && p != initproc))
+  if(p == 0 || (p != initproc && !proc_dev_authorized(p, dev_id)))
     return (uint64)-1;
 
   if(out_va == 0)
@@ -204,4 +332,15 @@ sys_devinfo(void)
   if(copyout(p->pagetable, out_va, (char *)&info, sizeof(info)) < 0)
     return (uint64)-1;
   return 0;
+}
+
+uint64
+sys_dev_grant(void)
+{
+  int pid, dev_id;
+  argint(0, &pid);
+  argint(1, &dev_id);
+  if(myproc() != initproc)
+    return (uint64)-1;
+  return (uint64)dev_grant_pid(pid, dev_id);
 }
