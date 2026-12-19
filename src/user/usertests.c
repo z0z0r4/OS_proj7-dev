@@ -1943,38 +1943,49 @@ dirfile(char *s)
   close(fd);
 }
 
-// test that iput() is called at the end of _namei().
-// also tests empty file names.
+// test that dentry/vnode/itable references are not leaked across
+// repeated deep path lookups, chdir/unlink cycles, and empty file names.
+// Under a pure dentry tree, a live cwd pins its ancestor chain up to the
+// mount root, so simultaneous nesting depth stays within NINODE while
+// total cycles exceed NINODE.
 void
 iref(char *s)
 {
-  int i, fd;
+  enum { IREF_DEPTH = 32, IREF_ROUNDS = 3 };
+  int r, i, fd;
 
-  for(i = 0; i < NINODE + 1; i++){
-    if(mkdir("irefd") != 0){
-      printf("%s: mkdir irefd failed\n", s);
-      exit(1);
+  for(r = 0; r < IREF_ROUNDS; r++){
+    for(i = 0; i < IREF_DEPTH; i++){
+      if(mkdir("irefd") != 0){
+        printf("%s: mkdir irefd failed\n", s);
+        exit(1);
+      }
+      if(chdir("irefd") != 0){
+        printf("%s: chdir irefd failed\n", s);
+        exit(1);
+      }
+
+      mkdir("");
+      link("README", "");
+      fd = open("", O_CREATE);
+      if(fd >= 0)
+        close(fd);
+      fd = open("xx", O_CREATE);
+      if(fd >= 0)
+        close(fd);
+      unlink("xx");
     }
-    if(chdir("irefd") != 0){
-      printf("%s: chdir irefd failed\n", s);
-      exit(1);
+
+    for(i = 0; i < IREF_DEPTH; i++){
+      if(chdir("..") != 0){
+        printf("%s: chdir .. failed\n", s);
+        exit(1);
+      }
+      if(unlink("irefd") != 0){
+        printf("%s: unlink irefd failed\n", s);
+        exit(1);
+      }
     }
-
-    mkdir("");
-    link("README", "");
-    fd = open("", O_CREATE);
-    if(fd >= 0)
-      close(fd);
-    fd = open("xx", O_CREATE);
-    if(fd >= 0)
-      close(fd);
-    unlink("xx");
-  }
-
-  // clean up
-  for(i = 0; i < NINODE + 1; i++){
-    chdir("..");
-    unlink("irefd");
   }
 
   chdir("/");
