@@ -42,8 +42,8 @@
 
 | 文件 / 目录 | 来源归属 | 许可证 | 声明方式 |
 | :--- | :--- | :--- | :--- |
-| `src/kernel/devmap.c`、`pmem.c`、`uvm.c`、`early_uart.c`、`initramfs.c`、`src/abi/blk_abi.h`、`console_abi.h`、`exec_abi.h`、`fs_abi.h`、`proc_hook_abi.h`、`uart_abi.h`、`vfs_abi.h`、`src/include/fs_param.h`、`src/user/ipc_loop.h`、`uartd.c`、`consoled.c`、`virtio_diskd.c`、`bcache.c`、`bcache.h`、`xv6fsd.c`、`xv6fs_log.c`、`xv6fs_log.h`、`ext2d.c`、`fat32d.c`、`vfsd.c`、`constest.c`、`fdtest.c`、`bcachetest.c`、`pmemtest.c`、`svcrecovertest.c`、`vfsrecovertest.c` | 本队（`OS_proj7-dev`）原创 | `BSD-2-Clause` | 文件首行 `SPDX-License-Identifier: BSD-2-Clause` + 根 [LICENSE](../LICENSE) |
-| `src/kernel/ipc.h`、`ipc.c`、`irq.h`、`irq.c`、`devdrv.h`、`initramfs.h`、`src/mkfs/mkcpio.py`、`src/user/ipctest.c`、`dvmmaptest.c` | 本队（`OS_proj7-dev`）原创 | `BSD-2-Clause` | 根 [LICENSE](../LICENSE) 与本文档统一覆盖 |
+| `src/kernel/devmap.c`、`pmem.c`、`uvm.c`、`early_uart.c`、`initramfs.c`、`src/abi/blk_abi.h`、`console_abi.h`、`exec_abi.h`、`fs_abi.h`、`proc_hook_abi.h`、`uart_abi.h`、`vfs_abi.h`、`src/include/fs_param.h`、`src/user/ipc_loop.h`、`uartd.c`、`consoled.c`、`virtio_diskd.c`、`bcache.c`、`bcache.h`、`xv6fsd.c`、`xv6fs_log.c`、`xv6fs_log.h`、`ext2d.c`、`fat32d.c`、`vfsd.c`、`constest.c`、`fdtest.c`、`bcachetest.c`、`pmemtest.c`、`svcrecovertest.c`、`vfsrecovertest.c`、`vfsinflighttest.c`、`vfsfullwritetest.c` | 本队（`OS_proj7-dev`）原创 | `BSD-2-Clause` | 文件首行 `SPDX-License-Identifier: BSD-2-Clause` + 根 [LICENSE](../LICENSE) |
+| `src/kernel/ipc.h`、`ipc.c`、`irq.h`、`irq.c`、`devdrv.h`、`initramfs.h`、`src/mkfs/mkcpio.py`、`src/user/ipctest.c`、`dvmmaptest.c`、`envtest.c` | 本队（`OS_proj7-dev`）原创 | `BSD-2-Clause` | 根 [LICENSE](../LICENSE) 与本文档统一覆盖 |
 | `src/user/cowtest.c` | 衍生自 MIT xv6-riscv labs (`cowtest.c`)，本队双架构适配 | `MIT` | [src/LICENSE](../src/LICENSE)、[NOTICE](../NOTICE) 与本文档统一覆盖 |
 | `src/kernel/hal.c`、`src/mkfs/mkfat32.c`、`src/user/hello.c`、`mount.c`、`umount.c`、`bigfile.c`、`umountstress.c`、`unlinkopen.c` | 2026 北航扩展版（`xv6-vfs-hal`），部分经本队重构 | `BSD-2-Clause` | 文件首行保留 `SPDX-License-Identifier: BSD-2-Clause` + 根 [LICENSE](../LICENSE) |
 | `src/hello.c`、`src/user/vfsbench.c`、`src/kernel/arch/loongarch/hal.c` | 2026 北航扩展版（`xv6-vfs-hal`），部分经本队调整 | `BSD-2-Clause` | 根 [LICENSE](../LICENSE)、[NOTICE](../NOTICE) 与本文档统一覆盖 |
@@ -57,7 +57,7 @@
 | 文件 / 目录 | 来源归属 | 许可证 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `tests/VFS_TESTS_PIN.txt` | 源自 `xv6-vfs-hal` 测例版本锚定文件，本队补充恢复 | `BSD-2-Clause` | 锚定 `yanjun-wen/xv6-extend-vfs` commit `21a6ac68` |
-| `tests/microkernel/run.sh`、`tests/microkernel/cmds.sh` | 本队（`OS_proj7-dev`）原创 | `BSD-2-Clause` | 双架构微内核核心机制与服务崩溃自愈回归套件，由根 [LICENSE](../LICENSE) 与本文档统一覆盖 |
+| `tests/runner/run_parallel.py`、`tests/microkernel/run.sh`、`tests/microkernel/cmds.sh` | 本队（`OS_proj7-dev`）原创 | `BSD-2-Clause` | 双架构并发 QEMU 回归调度器（首行含 `SPDX-License-Identifier: BSD-2-Clause`）及微内核核心机制与服务崩溃自愈回归套件，由根 [LICENSE](../LICENSE) 与本文档统一覆盖 |
 | `tests/check_env.sh`、`full_usertests.sh`、`run_all.sh`、`tests/runner/run_qemu_case.py`、其余 `tests/*/run.sh` 与 `tests/*/cmds.sh` | 源自 `xv6-vfs-hal`，经本队双架构改造 | `BSD-2-Clause` | 由根 [LICENSE](../LICENSE) 与本文档统一覆盖 |
 | `Makefile`、`Dockerfile` | 源自 `xv6-vfs-hal`，经本队重构双架构隔离构建 | `BSD-2-Clause` | 由根 [LICENSE](../LICENSE) 与本文档统一覆盖 |
 | `.github/scripts/check_repo.py`、`.github/workflows/*`、`.github/actions/*`、`AGENTS.md`、`.agents/*` | 本队（`OS_proj7-dev`）原创 | `BSD-2-Clause` / `CC-BY-SA-4.0` | 由根 [LICENSE](../LICENSE) 与本文档统一覆盖 |
