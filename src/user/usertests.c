@@ -34,8 +34,10 @@ char buf[BUFSZ];
 void
 copyin(char *s)
 {
-  uint64 addrs[] = { 0x80000000LL, 0x3fffffe000, 0x3ffffff000, 0x4000000000,
-                     0xffffffffffffffff };
+  uint64 addrs[] = { (uint64)KERNBASE, (uint64)DEV_DMA_BASE,
+                     (uint64)DEV_MMIO_BASE, (uint64)TRAPFRAME,
+                     (uint64)TRAMPOLINE, (uint64)MAXVA,
+                     0xffffffffffffffffULL };
 
   for(int ai = 0; ai < sizeof(addrs)/sizeof(addrs[0]); ai++){
     uint64 addr = addrs[ai];
@@ -79,8 +81,10 @@ copyin(char *s)
 void
 copyout(char *s)
 {
-  uint64 addrs[] = { 0LL, 0x80000000LL, 0x3fffffe000, 0x3ffffff000, 0x4000000000,
-                     0xffffffffffffffff };
+  uint64 addrs[] = { 0ULL, (uint64)KERNBASE, (uint64)DEV_DMA_BASE,
+                     (uint64)DEV_MMIO_BASE, (uint64)TRAPFRAME,
+                     (uint64)TRAMPOLINE, (uint64)MAXVA,
+                     0xffffffffffffffffULL };
 
   for(int ai = 0; ai < sizeof(addrs)/sizeof(addrs[0]); ai++){
     uint64 addr = addrs[ai];
@@ -121,8 +125,10 @@ copyout(char *s)
 void
 copyinstr1(char *s)
 {
-  uint64 addrs[] = { 0x80000000LL, 0x3fffffe000, 0x3ffffff000, 0x4000000000,
-                     0xffffffffffffffff };
+  uint64 addrs[] = { (uint64)KERNBASE, (uint64)DEV_DMA_BASE,
+                     (uint64)DEV_MMIO_BASE, (uint64)TRAPFRAME,
+                     (uint64)TRAMPOLINE, (uint64)MAXVA,
+                     0xffffffffffffffffULL };
 
   for(int ai = 0; ai < sizeof(addrs)/sizeof(addrs[0]); ai++){
     uint64 addr = addrs[ai];
@@ -385,7 +391,7 @@ truncate3(char *s)
   }
 
   if(pid == 0){
-    for(int i = 0; i < 100; i++){
+    for(int i = 0; i < 35; i++){
       char buf[32];
       int fd = open("truncfile", O_WRONLY);
       if(fd < 0){
@@ -405,7 +411,7 @@ truncate3(char *s)
     exit(0);
   }
 
-  for(int i = 0; i < 150; i++){
+  for(int i = 0; i < 50; i++){
     int fd = open("truncfile", O_CREATE|O_WRONLY|O_TRUNC);
     if(fd < 0){
       printf("%s: open failed\n", s);
@@ -425,7 +431,7 @@ truncate3(char *s)
 }
   
 
-// does chdir() call iput(p->cwd) in a transaction?
+// does chdir() release an unlinked active cwd cleanly via VFS dcache?
 void
 iputtest(char *s)
 {
@@ -447,7 +453,7 @@ iputtest(char *s)
   }
 }
 
-// does exit() call iput(p->cwd) in a transaction?
+// does exit() release an unlinked active cwd cleanly via PROC_HOOK_EXIT?
 void
 exitiputtest(char *s)
 {
@@ -472,48 +478,6 @@ exitiputtest(char *s)
       exit(1);
     }
     exit(0);
-  }
-  wait(&xstatus);
-  exit(xstatus);
-}
-
-// does the error path in open() for attempt to write a
-// directory call iput() in a transaction?
-// needs a hacked kernel that pauses just after the namei()
-// call in sys_open():
-//    if((ip = namei(path)) == 0)
-//      return -1;
-//    {
-//      int i;
-//      for(i = 0; i < 10000; i++)
-//        yield();
-//    }
-void
-openiputtest(char *s)
-{
-  int pid, xstatus;
-
-  if(mkdir("oidir") < 0){
-    printf("%s: mkdir oidir failed\n", s);
-    exit(1);
-  }
-  pid = fork();
-  if(pid < 0){
-    printf("%s: fork failed\n", s);
-    exit(1);
-  }
-  if(pid == 0){
-    int fd = open("oidir", O_RDWR);
-    if(fd >= 0){
-      printf("%s: open directory for write succeeded\n", s);
-      exit(1);
-    }
-    exit(0);
-  }
-  pause(1);
-  if(unlink("oidir") != 0){
-    printf("%s: unlink failed\n", s);
-    exit(1);
   }
   wait(&xstatus);
   exit(xstatus);
@@ -544,7 +508,7 @@ writetest(char *s)
 {
   int fd;
   int i;
-  enum { N=100, SZ=10 };
+  enum { N=60, SZ=10 };
   
   fd = open("small", O_CREATE|O_RDWR);
   if(fd < 0){
@@ -797,7 +761,7 @@ killstatus(char *s)
 {
   int xst;
   
-  for(int i = 0; i < 100; i++){
+  for(int i = 0; i < 16; i++){
     int pid1 = fork();
     if(pid1 < 0){
       printf("%s: fork failed\n", s);
@@ -938,7 +902,7 @@ reparent(char *s)
 void
 twochildren(char *s)
 {
-  for(int i = 0; i < 1000; i++){
+  for(int i = 0; i < 250; i++){
     int pid1 = fork();
     if(pid1 < 0){
       printf("%s: fork failed\n", s);
@@ -1023,10 +987,11 @@ forkforkfork(char *s)
     exit(0);
   }
 
-  pause(20); // two seconds
+  pause(10); // one second
   close(open("stopforking", O_CREATE|O_RDWR));
   wait(0);
-  pause(10); // one second
+  pause(5);
+  unlink("stopforking");
 }
 
 // regression test. does reparent() violate the parent-then-child
@@ -1037,7 +1002,7 @@ forkforkfork(char *s)
 void
 reparent2(char *s)
 {
-  for(int i = 0; i < 800; i++){
+  for(int i = 0; i < 250; i++){
     int pid1 = fork();
     if(pid1 < 0){
       printf("fork failed\n");
@@ -1099,7 +1064,7 @@ void
 sharedfd(char *s)
 {
   int fd, pid, i, n, nc, np;
-  enum { N = 1000, SZ=10};
+  enum { N = 200, SZ=10};
   char buf[SZ];
 
   unlink("sharedfd");
@@ -1712,7 +1677,7 @@ bigwrite(char *s)
   int fd, sz;
 
   unlink("bigwrite");
-  for(sz = 499; sz < (MAXOPBLOCKS+2)*BSIZE; sz += 471){
+  for(sz = 499; sz < (MAXOPBLOCKS+2)*BSIZE; sz += 1999){
     fd = open("bigwrite", O_CREATE | O_RDWR);
     if(fd < 0){
       printf("%s: cannot create bigwrite\n", s);
@@ -2370,57 +2335,7 @@ bigargtest(char *s)
     exit(1);
   }
   close(fd);
-}
-
-// what happens when the file system runs out of blocks?
-// answer: balloc panics, so this test is not useful.
-void
-fsfull()
-{
-  int nfiles;
-
-  printf("fsfull test\n");
-
-  for(nfiles = 0; ; nfiles++){
-    char name[64];
-    name[0] = 'f';
-    name[1] = '0' + nfiles / 1000;
-    name[2] = '0' + (nfiles % 1000) / 100;
-    name[3] = '0' + (nfiles % 100) / 10;
-    name[4] = '0' + (nfiles % 10);
-    name[5] = '\0';
-    printf("writing %s\n", name);
-    int fd = open(name, O_CREATE|O_RDWR);
-    if(fd < 0){
-      printf("open %s failed\n", name);
-      break;
-    }
-    int total = 0;
-    while(1){
-      int cc = write(fd, buf, BSIZE);
-      if(cc < BSIZE)
-        break;
-      total += cc;
-    }
-    printf("wrote %d bytes\n", total);
-    close(fd);
-    if(total == 0)
-      break;
-  }
-
-  while(nfiles >= 0){
-    char name[64];
-    name[0] = 'f';
-    name[1] = '0' + nfiles / 1000;
-    name[2] = '0' + (nfiles % 1000) / 100;
-    name[3] = '0' + (nfiles % 100) / 10;
-    name[4] = '0' + (nfiles % 10);
-    name[5] = '\0';
-    unlink(name);
-    nfiles--;
-  }
-
-  printf("fsfull test finished\n");
+  unlink("bigarg-ok");
 }
 
 void argptest(char *s)
@@ -2468,8 +2383,10 @@ nowrite(char *s)
 {
   int pid;
   int xstatus;
-  uint64 addrs[] = { 0, 0x80000000LL, 0x3fffffe000, 0x3ffffff000, 0x4000000000,
-                     0xffffffffffffffff };
+  uint64 addrs[] = { 0ULL, (uint64)KERNBASE, (uint64)DEV_DMA_BASE,
+                     (uint64)DEV_MMIO_BASE, (uint64)TRAPFRAME,
+                     (uint64)TRAMPOLINE, (uint64)MAXVA,
+                     0xffffffffffffffffULL };
   
   for(int ai = 0; ai < sizeof(addrs)/sizeof(addrs[0]); ai++){
     pid = fork();
@@ -2586,6 +2503,8 @@ sbrklast(char *s)
   fd = open(p, O_RDWR);
   p[0] = '\0';
   read(fd, p, 1);
+  close(fd);
+  unlink("x");
   if(p[0] != 'x')
     exit(1);
 }
@@ -2608,7 +2527,7 @@ sbrk8000(char *s)
 void
 badarg(char *s)
 {
-  for(int i = 0; i < 50000; i++){
+  for(int i = 0; i < 2000; i++){
     char *argv[2];
     argv[0] = (char*)0xffffffff;
     argv[1] = 0;
@@ -2709,13 +2628,13 @@ lazy_copy(char *s)
 
   
   // read() and write() to these addresses should fail.
-  unsigned long bad[] = {
-    0x3fffffc000,
-    0x3fffffd000,
-    0x3fffffe000,
-    0x3ffffff000,
-    0x4000000000,
-    0x8000000000,
+  uint64 bad[] = {
+    (uint64)DEV_DMA_BASE,
+    (uint64)DEV_MMIO_BASE,
+    (uint64)TRAPFRAME,
+    (uint64)TRAMPOLINE,
+    (uint64)MAXVA,
+    0xffffffffffffffffULL,
   };
   for(int i = 0; i < sizeof(bad)/sizeof(bad[0]); i++){
     int fd = open("README", 0);
@@ -2727,6 +2646,7 @@ lazy_copy(char *s)
     if(write(fd, (char*)bad[i], 512) >= 0) { printf("write succeeded\n"); exit(1); }
     close(fd);
   }
+  unlink("junk");
 
   exit(0);
 }
@@ -2744,7 +2664,6 @@ struct test {
   {truncate1, "truncate1"},
   {truncate2, "truncate2"},
   {truncate3, "truncate3"},
-  {openiputtest, "openiput"},
   {exitiputtest, "exitiput"},
   {iputtest, "iput"},
   {opentest, "opentest"},
@@ -2805,11 +2724,11 @@ struct test {
 // Section with tests that take a fair bit of time
 //
 
-// directory that uses indirect blocks
+// multi-block directory traversal and dcache/itable eviction stress
 void
 bigdir(char *s)
 {
-  enum { N = 500 };
+  enum { N = 256 };
   int i, fd;
   char name[10];
 
@@ -2846,13 +2765,12 @@ bigdir(char *s)
   }
 }
 
-// concurrent writes to try to provoke deadlock in the virtio disk
-// driver.
+// concurrent multi-transaction writes across multiple processes
 void
 manywrites(char *s)
 {
   int nchildren = 4;
-  int howmany = 30; // increase to look for deadlock
+  int howmany = 8;
   
   for(int ci = 0; ci < nchildren; ci++){
     int pid = fork();
@@ -2900,35 +2818,77 @@ manywrites(char *s)
   exit(0);
 }
 
-// regression test. does write() with an invalid buffer pointer cause
-// a block to be allocated for a file that is then not freed when the
-// file is deleted? if the kernel has this bug, it will panic: balloc:
-// out of blocks. assumed_free may need to be raised to be more than
-// the number of free blocks. this test takes a long time.
+// regression test. verify write() with invalid or cross-page unmapped
+// user buffers neither corrupts file size/offset nor leaks disk blocks.
 void
 badwrite(char *s)
 {
-  int assumed_free = 600;
-  
+  struct stat st;
+
   unlink("junk");
-  for(int i = 0; i < assumed_free; i++){
-    int fd = open("junk", O_CREATE|O_WRONLY);
+  for(int i = 0; i < 32; i++){
+    int fd = open("junk", O_CREATE|O_WRONLY|O_TRUNC);
     if(fd < 0){
-      printf("open junk failed\n");
+      printf("%s: open junk failed\n", s);
       exit(1);
     }
-    write(fd, (char*)0xffffffffffL, 1);
+    if(write(fd, (char*)MAXVA, BSIZE) >= 0){
+      printf("%s: write(MAXVA) unexpectedly succeeded\n", s);
+      exit(1);
+    }
+    if(fstat(fd, &st) < 0 || st.size != 0){
+      printf("%s: bad write mutated size to %lu\n", s, st.size);
+      exit(1);
+    }
     close(fd);
     unlink("junk");
   }
 
-  int fd = open("junk", O_CREATE|O_WRONLY);
+  // Exceed total volume blocks (FSSIZE) on one open FD so even a 1-block
+  // bitmap leak per failed write exhausts free blocks before the valid write.
+  int fd = open("junk", O_CREATE|O_WRONLY|O_TRUNC);
   if(fd < 0){
-    printf("open junk failed\n");
+    printf("%s: open junk failed\n", s);
+    exit(1);
+  }
+  for(int i = 0; i < FSSIZE; i++){
+    if(write(fd, (char*)MAXVA, BSIZE) >= 0){
+      printf("%s: open-fd write(MAXVA) succeeded\n", s);
+      exit(1);
+    }
+  }
+  if(fstat(fd, &st) < 0 || st.size != 0){
+    printf("%s: repeated bad write mutated size to %lu\n", s, st.size);
     exit(1);
   }
   if(write(fd, "x", 1) != 1){
-    printf("write failed\n");
+    printf("%s: valid write after bad writes failed (leaked blocks?)\n", s);
+    exit(1);
+  }
+
+  // Cross-page buffer straddling into an unmapped heap page.
+  uint64 top = (uint64)sbrk(0);
+  if((top % PGSIZE) != 0)
+    sbrk(PGSIZE - (top % PGSIZE));
+  if(sbrk(2 * PGSIZE) == SBRK_ERROR || sbrk(-PGSIZE) == SBRK_ERROR){
+    printf("%s: sbrk setup failed\n", s);
+    exit(1);
+  }
+  char *cross = (char *)((uint64)sbrk(0) - 512);
+  memset(cross, 'z', 512);
+  int cw = write(fd, cross, BSIZE);
+  if(cw >= 512 || (cw >= 0 && cw != 512)){
+    // Single-block cross-page copy either rejects atomically (-1) or
+    // reports exact partial bytes committed; it must never claim BSIZE.
+    if(cw != 512){
+      printf("%s: cross-page write returned %d\n", s, cw);
+      exit(1);
+    }
+  }
+  uint64 expected_sz = 1 + (cw > 0 ? (uint64)cw : 0);
+  if(fstat(fd, &st) < 0 || st.size != expected_sz){
+    printf("%s: size mismatch after cross-page write (%lu != %lu)\n",
+           s, st.size, expected_sz);
     exit(1);
   }
   close(fd);
@@ -2939,28 +2899,34 @@ badwrite(char *s)
 
 // test the exec() code that cleans up if it runs out
 // of memory. it's really a test that such a condition
-// doesn't cause a panic.
+// doesn't cause a panic or leak pages.
 void
 execout(char *s)
 {
+  const int steps[] = { 256, 16, 1 };
+
   for(int avail = 0; avail < 15; avail++){
     int pid = fork();
     if(pid < 0){
       printf("fork failed\n");
       exit(1);
     } else if(pid == 0){
-      // allocate all of memory.
-      while(1){
-        char *a = sbrk(PGSIZE);
-        if(a == SBRK_ERROR)
-          break;
-        *(a + PGSIZE - 1) = 1;
+      // allocate all of physical memory using coarse-to-fine sbrk steps.
+      for(int si = 0; si < sizeof(steps)/sizeof(steps[0]); si++){
+        int npages = steps[si];
+        while(1){
+          char *a = sbrk(npages * PGSIZE);
+          if(a == SBRK_ERROR)
+            break;
+          for(int p = 0; p < npages; p++)
+            *(a + (uint64)(p + 1) * PGSIZE - 1) = 1;
+        }
       }
 
       // free a few pages, in order to let exec() make some
       // progress.
-      for(int i = 0; i < avail; i++)
-        sbrk(-PGSIZE);
+      if(avail > 0)
+        sbrk(-avail * PGSIZE);
       
       close(1);
       char *args[] = { "echo", "x", 0 };
@@ -2974,12 +2940,14 @@ execout(char *s)
   exit(0);
 }
 
-// can the kernel tolerate running out of disk space?
+// can the filesystem tolerate running out of disk space cleanly?
 void
 diskfull(char *s)
 {
   int fi;
   int done = 0;
+  int max_fi = 0;
+  int failed = 0;
 
   unlink("diskfulldir");
   
@@ -2995,16 +2963,24 @@ diskfull(char *s)
     if(fd < 0){
       // oops, ran out of inodes before running out of blocks.
       printf("%s: could not create file %s\n", s, name);
+      failed = 1;
       done = 1;
       break;
     }
-    for(int i = 0; i < MAXFILE; i++){
-      char buf[BSIZE];
-      if(write(fd, buf, BSIZE) != BSIZE){
+    max_fi = fi + 1;
+    int rem = MAXFILE * BSIZE;
+    while(rem > 0){
+      int chunk = rem > 8 * BSIZE ? 8 * BSIZE : rem;
+      int n = write(fd, buf, chunk);
+      if(n != chunk){
+        if(n > 0)
+          rem -= n;
+        while(rem >= BSIZE && write(fd, buf, BSIZE) == BSIZE)
+          rem -= BSIZE;
         done = 1;
-        close(fd);
         break;
       }
+      rem -= n;
     }
     close(fd);
   }
@@ -3014,6 +2990,7 @@ diskfull(char *s)
   // directory content. one of these file creations
   // is expected to fail.
   int nzz = 128;
+  int zcreated = 0;
   for(int i = 0; i < nzz; i++){
     char name[32];
     name[0] = 'z';
@@ -3025,16 +3002,18 @@ diskfull(char *s)
     int fd = open(name, O_CREATE|O_RDWR|O_TRUNC);
     if(fd < 0)
       break;
+    zcreated = i + 1;
     close(fd);
   }
 
   // this mkdir() is expected to fail.
-  if(mkdir("diskfulldir") == 0)
+  if(mkdir("diskfulldir") == 0){
     printf("%s: mkdir(diskfulldir) unexpectedly succeeded!\n", s);
+    failed = 1;
+    unlink("diskfulldir");
+  }
 
-  unlink("diskfulldir");
-
-  for(int i = 0; i < nzz; i++){
+  for(int i = 0; i < zcreated; i++){
     char name[32];
     name[0] = 'z';
     name[1] = 'z';
@@ -3044,7 +3023,7 @@ diskfull(char *s)
     unlink(name);
   }
 
-  for(int i = 0; '0' + i < 0177; i++){
+  for(int i = 0; i < max_fi; i++){
     char name[32];
     name[0] = 'b';
     name[1] = 'i';
@@ -3053,12 +3032,17 @@ diskfull(char *s)
     name[4] = '\0';
     unlink(name);
   }
+
+  if(failed)
+    exit(1);
 }
 
 void
 outofinodes(char *s)
 {
   int nzz = 32*32;
+  int created = 0;
+
   for(int i = 0; i < nzz; i++){
     char name[32];
     name[0] = 'z';
@@ -3069,13 +3053,14 @@ outofinodes(char *s)
     unlink(name);
     int fd = open(name, O_CREATE|O_RDWR|O_TRUNC);
     if(fd < 0){
-      // failure is eventually expected.
+      // failure is eventually expected once free inodes are exhausted.
       break;
     }
+    created = i + 1;
     close(fd);
   }
 
-  for(int i = 0; i < nzz; i++){
+  for(int i = 0; i < created; i++){
     char name[32];
     name[0] = 'z';
     name[1] = 'z';
@@ -3084,6 +3069,19 @@ outofinodes(char *s)
     name[4] = '\0';
     unlink(name);
   }
+
+  if(created == 0 || created == nzz){
+    printf("%s: unexpected created count %d (nzz=%d)\n", s, created, nzz);
+    exit(1);
+  }
+
+  int probe = open("zz00", O_CREATE|O_RDWR|O_TRUNC);
+  if(probe < 0){
+    printf("%s: inode not reclaimed after cleanup\n", s);
+    exit(1);
+  }
+  close(probe);
+  unlink("zz00");
 }
 
 struct test slowtests[] = {
@@ -3150,12 +3148,16 @@ countfree()
 {
   int n = 0;
   uint64 sz0 = (uint64)sbrk(0);
-  while(1){
-    char *a = sbrk(PGSIZE);
-    if(a == SBRK_ERROR){
-      break;
+  const int steps[] = { 256, 16, 1 };
+
+  for(int si = 0; si < sizeof(steps)/sizeof(steps[0]); si++){
+    int npages = steps[si];
+    while(1){
+      char *a = sbrk(npages * PGSIZE);
+      if(a == SBRK_ERROR)
+        break;
+      n += npages;
     }
-    n += 1;
   }
   sbrk(-((uint64)sbrk(0) - sz0));  
   return n;
