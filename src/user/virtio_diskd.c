@@ -173,7 +173,6 @@ struct pending_req {
 // Driver runtime state
 static int    recv_cap;
 static int    dev_id;
-static int    hw_ready;
 static int    blk_irq;
 static uint32 bus_type;
 static uint64 disk_blocks;  // total capacity in BLK_BSIZE blocks
@@ -823,9 +822,6 @@ service_blk_irq(void)
 static int
 init_blk_hw(void)
 {
-  if(hw_ready)
-    return 0;
-
   struct dev_info info;
   if(devinfo(dev_id, &info) < 0)
     return -1;
@@ -919,8 +915,6 @@ init_blk_hw(void)
 
   status |= VIRTIO_S_DRIVER_OK;
   vt_set_status(status);
-
-  hw_ready = 1;
   return 0;
 }
 
@@ -962,11 +956,6 @@ resolve_volume(uint64 badge, uint64 *base_out, uint64 *size_out)
 static void
 handle_io_req(const struct ipc_request_msg *req)
 {
-  if(!hw_ready){
-    reply_status(req->rcvid, -1);
-    return;
-  }
-
   uint64 vol_base = 0, vol_size = 0;
   int vrc = resolve_volume(req->badge, &vol_base, &vol_size);
   if(vrc != EIPC_OK){
@@ -1022,37 +1011,26 @@ main(int argc, char *argv[])
   recv_cap = atoi(argv[1]);
   dev_id = atoi(argv[2]);
 
+  if(init_blk_hw() < 0)
+    exit(1);
+
   ipc_loop_init(&srv_loop, recv_cap);
   struct ipc_request_msg req;
   while(ipc_loop_next(&srv_loop, &req) == EIPC_OK){
     if(req.tag == IPC_TAG_NOTIFY){
-      if(hw_ready && (req.notify & BLK_IRQ_NOTIFY_BIT))
+      if(req.notify & BLK_IRQ_NOTIFY_BIT)
         service_blk_irq();
       continue;
     }
 
     if(req.tag == BLK_OP_PING){
-      struct ipc_reply_msg rep;
-      memset(&rep, 0, sizeof(rep));
-      // Only init (PID 1) triggers hardware init + irq_bind(), strictly after
-      // irq_grant() has completed, preventing SMP startup/restart races.
-      if(!hw_ready && req.sender_pid != 1){
-        rep.status = EIPC_BUSY;
-      } else {
-        rep.status = init_blk_hw();
-      }
-      ipc_loop_reply(&srv_loop, req.rcvid, &rep);
-      if(!hw_ready && req.sender_pid == 1 && rep.status < 0){
-        ipc_loop_flush(&srv_loop);
-        exit(1);
-      }
+      if(req.rcvid != 0)
+        reply_status(req.rcvid, 0);
     } else if(req.tag == BLK_OP_INFO){
-      struct ipc_reply_msg rep;
-      memset(&rep, 0, sizeof(rep));
-      uint64 vol_base = 0, vol_size = 0;
-      if(!hw_ready){
-        rep.status = -1;
-      } else {
+      if(req.rcvid != 0){
+        struct ipc_reply_msg rep;
+        memset(&rep, 0, sizeof(rep));
+        uint64 vol_base = 0, vol_size = 0;
         int vrc = resolve_volume(req.badge, &vol_base, &vol_size);
         if(vrc != EIPC_OK){
           rep.status = vrc;
@@ -1063,8 +1041,8 @@ main(int argc, char *argv[])
           rep.data[2] = BLK_MAX_IO_BLOCKS;
           rep.data[3] = req.badge;
         }
+        ipc_loop_reply(&srv_loop, req.rcvid, &rep);
       }
-      ipc_loop_reply(&srv_loop, req.rcvid, &rep);
     } else if(req.tag == BLK_OP_READ || req.tag == BLK_OP_WRITE){
       if(req.rcvid != 0)
         handle_io_req(&req);

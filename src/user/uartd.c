@@ -70,13 +70,9 @@ drain_hw_rx(void)
   return got;
 }
 
-static int hw_ready;
-
 static void
 update_tx_ier(void)
 {
-  if(!hw_ready)
-    return;
   uchar ier = IER_RX_ENABLE;
   if(tx_r != tx_w)
     ier |= IER_TX_ENABLE;
@@ -165,12 +161,6 @@ handle_write(const struct ipc_request_msg *req)
   struct ipc_reply_msg rep;
   memset(&rep, 0, sizeof(rep));
 
-  if(!hw_ready){
-    rep.status = EIPC_BUSY;
-    ipc_loop_reply(&srv_loop, req->rcvid, &rep);
-    return;
-  }
-
   uint32 n = req->grant_len[0];
   if(n == 0){
     rep.status = 0;
@@ -204,12 +194,6 @@ handle_read_poll(const struct ipc_request_msg *req)
 {
   struct ipc_reply_msg rep;
   memset(&rep, 0, sizeof(rep));
-
-  if(!hw_ready){
-    rep.status = EIPC_BUSY;
-    ipc_loop_reply(&srv_loop, req->rcvid, &rep);
-    return;
-  }
 
   // Opportunistically poll hardware FIFO as well.
   drain_hw_rx();
@@ -255,9 +239,6 @@ handle_read_poll(const struct ipc_request_msg *req)
 static int
 init_uart_hw(void)
 {
-  if(hw_ready)
-    return 0;
-
   struct dev_info info;
   if(devinfo(DEV_ID_UART0, &info) < 0)
     return -1;
@@ -282,7 +263,6 @@ init_uart_hw(void)
 
   reg_write(IER, IER_RX_ENABLE);
   drain_hw_rx();
-  hw_ready = 1;
   if(rx_r != rx_w && console_notify_cap >= 0)
     ipc_notify(console_notify_cap, CONSOLE_NOTIFY_UART_RX);
   return 0;
@@ -297,29 +277,24 @@ main(int argc, char *argv[])
   recv_cap = atoi(argv[1]);
   console_notify_cap = atoi(argv[2]);
 
+  if(init_uart_hw() < 0)
+    exit(1);
+
   ipc_loop_init(&srv_loop, recv_cap);
   struct ipc_request_msg req;
   while(ipc_loop_next(&srv_loop, &req) == EIPC_OK){
     if(req.tag == IPC_TAG_NOTIFY){
-      if(hw_ready && (req.notify & UART_IRQ_NOTIFY_BIT))
+      if(req.notify & UART_IRQ_NOTIFY_BIT)
         service_uart_hw(1);
       continue;
     }
 
     if(req.tag == UART_OP_PING){
-      struct ipc_reply_msg rep;
-      memset(&rep, 0, sizeof(rep));
-      // Only init (PID 1) triggers hardware init + irq_bind(), strictly after
-      // irq_grant() has completed, preventing SMP startup/restart races.
-      if(!hw_ready && req.sender_pid != 1){
-        rep.status = EIPC_BUSY;
-      } else {
-        rep.status = init_uart_hw();
-      }
-      ipc_loop_reply(&srv_loop, req.rcvid, &rep);
-      if(!hw_ready && req.sender_pid == 1 && rep.status < 0){
-        ipc_loop_flush(&srv_loop);
-        exit(1);
+      if(req.rcvid != 0){
+        struct ipc_reply_msg rep;
+        memset(&rep, 0, sizeof(rep));
+        rep.status = 0;
+        ipc_loop_reply(&srv_loop, req.rcvid, &rep);
       }
     } else if(req.tag == UART_OP_WRITE){
       if(req.rcvid != 0)

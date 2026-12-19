@@ -170,7 +170,6 @@ test_consoled_recovery(void)
   if(kill(old_pid) < 0)
     fail("kill consoled failed");
   wait_restart("consoled", old_pid);
-  pause(2);
   printf("OK\n");
 }
 
@@ -182,7 +181,6 @@ test_uartd_recovery(void)
   if(kill(old_pid) < 0)
     fail("kill uartd failed");
   wait_restart("uartd", old_pid);
-  pause(2);
   printf("OK\n");
 }
 
