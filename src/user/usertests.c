@@ -1789,46 +1789,62 @@ void
 fourteen(char *s)
 {
   int fd;
+  char buf[16];
 
-  // DIRSIZ is 14.
-
+  // DIRSIZ is 14: 14-char names succeed on xv6fs while >14-char names are
+  // rejected rather than silently truncating and colliding with 14-char files.
   if(mkdir("12345678901234") != 0){
     printf("%s: mkdir 12345678901234 failed\n", s);
     exit(1);
   }
-  if(mkdir("12345678901234/123456789012345") != 0){
-    printf("%s: mkdir 12345678901234/123456789012345 failed\n", s);
+  if(mkdir("123456789012345") >= 0 ||
+     mkdir("12345678901234/123456789012345") >= 0){
+    printf("%s: >14-char mkdir unexpectedly succeeded\n", s);
     exit(1);
   }
-  fd = open("123456789012345/123456789012345/123456789012345", O_CREATE);
-  if(fd < 0){
-    printf("%s: create 123456789012345/123456789012345/123456789012345 failed\n", s);
+  if(mkdir("12345678901234/12345678901234") != 0){
+    printf("%s: mkdir 12345678901234/12345678901234 failed\n", s);
     exit(1);
   }
-  close(fd);
-  fd = open("12345678901234/12345678901234/12345678901234", 0);
+
+  fd = open("12345678901234/12345678901234/12345678901234", O_CREATE | O_RDWR);
   if(fd < 0){
-    printf("%s: open 12345678901234/12345678901234/12345678901234 failed\n", s);
+    printf("%s: create 14-char nested file failed\n", s);
+    exit(1);
+  }
+  if(write(fd, "FOURTEEN_OK", 11) != 11){
+    printf("%s: write 14-char nested file failed\n", s);
     exit(1);
   }
   close(fd);
 
-  if(mkdir("12345678901234/12345678901234") == 0){
-    printf("%s: mkdir 12345678901234/12345678901234 succeeded!\n", s);
-    exit(1);
-  }
-  if(mkdir("123456789012345/12345678901234") == 0){
-    printf("%s: mkdir 12345678901234/123456789012345 succeeded!\n", s);
+  if(open("12345678901234/12345678901234/123456789012345",
+          O_CREATE | O_RDWR | O_TRUNC) >= 0 ||
+     open("12345678901234/12345678901234/123456789012345", O_RDONLY) >= 0 ||
+     open("123456789012345/12345678901234/12345678901234", O_RDONLY) >= 0 ||
+     link("12345678901234/12345678901234/12345678901234",
+          "123456789012345") >= 0 ||
+     unlink("12345678901234/12345678901234/123456789012345") >= 0){
+    printf("%s: >14-char path unexpectedly accepted on xv6fs\n", s);
     exit(1);
   }
 
-  // clean up
-  unlink("123456789012345/12345678901234");
-  unlink("12345678901234/12345678901234");
-  unlink("12345678901234/12345678901234/12345678901234");
-  unlink("123456789012345/123456789012345/123456789012345");
-  unlink("12345678901234/123456789012345");
-  unlink("12345678901234");
+  // Verify the 14-char file was neither overwritten nor unlinked by 15-char ops.
+  memset(buf, 0, sizeof(buf));
+  fd = open("12345678901234/12345678901234/12345678901234", O_RDONLY);
+  if(fd < 0 || read(fd, buf, sizeof(buf) - 1) != 11 ||
+     strcmp(buf, "FOURTEEN_OK") != 0){
+    printf("%s: 14-char file corrupted by >14-char attempt\n", s);
+    exit(1);
+  }
+  close(fd);
+
+  if(unlink("12345678901234/12345678901234/12345678901234") < 0 ||
+     unlink("12345678901234/12345678901234") < 0 ||
+     unlink("12345678901234") < 0){
+    printf("%s: cleanup 14-char tree failed\n", s);
+    exit(1);
+  }
 }
 
 void

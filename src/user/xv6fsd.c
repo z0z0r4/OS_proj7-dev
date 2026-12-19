@@ -79,12 +79,14 @@ xv6_namecmp(const char *s, const char *t)
   return 0;
 }
 
-static void
-xv6_copy_name(const char *raw, uint nlen, char out[DIRSIZ])
+static int
+xv6_encode_name(const char *raw, uint nlen, char out[DIRSIZ])
 {
+  if(nlen == 0 || nlen > DIRSIZ)
+    return FS_ERR_INVAL;
   memset(out, 0, DIRSIZ);
-  uint copy_len = (nlen < DIRSIZ) ? nlen : DIRSIZ;
-  memmove(out, raw, copy_len);
+  memmove(out, raw, nlen);
+  return FS_OK;
 }
 
 // ---- Inode cache management ----
@@ -641,7 +643,8 @@ xv6_op_lookup(void *ctx, uint64 dir_inum, const char *raw_name, uint nlen,
     return FS_ERR_NOTDIR;
 
   char name[DIRSIZ];
-  xv6_copy_name(raw_name, nlen, name);
+  if(xv6_encode_name(raw_name, nlen, name) < 0)
+    return FS_ERR_INVAL;
 
   uint inum = xv6_dirlookup_inum(dp, name, 0);
   if(inum == 0)
@@ -668,7 +671,8 @@ xv6_create_common(uint64 dir_inum, const char *raw_name, uint nlen,
     return FS_ERR_NOENT;
 
   char name[DIRSIZ];
-  xv6_copy_name(raw_name, nlen, name);
+  if(xv6_encode_name(raw_name, nlen, name) < 0)
+    return FS_ERR_INVAL;
   if(xv6_namecmp(name, ".") == 0 || xv6_namecmp(name, "..") == 0)
     return FS_ERR_INVAL;
 
@@ -809,7 +813,8 @@ xv6_op_unlink(void *ctx, uint64 dir_inum, const char *raw_name, uint nlen)
     return FS_ERR_NOENT;
 
   char name[DIRSIZ];
-  xv6_copy_name(raw_name, nlen, name);
+  if(xv6_encode_name(raw_name, nlen, name) < 0)
+    return FS_ERR_INVAL;
   if(xv6_namecmp(name, ".") == 0 || xv6_namecmp(name, "..") == 0)
     return FS_ERR_INVAL;
 
@@ -897,7 +902,8 @@ xv6_op_link(void *ctx, uint64 target_inum, uint64 dir_inum,
     return FS_ERR_NOENT;
 
   char name[DIRSIZ];
-  xv6_copy_name(raw_name, nlen, name);
+  if(xv6_encode_name(raw_name, nlen, name) < 0)
+    return FS_ERR_INVAL;
 
   if(xv6_log_begin(&xlog) < 0)
     return FS_ERR_IO;
