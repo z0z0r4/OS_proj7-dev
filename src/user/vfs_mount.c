@@ -97,12 +97,9 @@ vfs_remount_root(void)
 
   for(int i = 0; i < NPROC; i++){
     if(procs[i].used && procs[i].cwd != 0 &&
-       procs[i].cwd->mnt == root &&
-       procs[i].cwd->inum == new_root->d_vnode->inum &&
-       procs[i].cwd != new_root->d_vnode){
-      struct vnode *prev = procs[i].cwd;
-      procs[i].cwd = vdup(new_root->d_vnode);
-      vput_ext(prev, 0);
+       procs[i].cwd == old_root){
+      procs[i].cwd = dget(new_root);
+      dput_ext(old_root, 0);
     }
   }
 
@@ -257,14 +254,15 @@ namex(int pid, char *path, int nameiparent, char *name)
   if(*path == '/'){
     vp = vfs_root();
   } else {
+    struct dentry *sd = 0;
     struct vfs_proc *pr = find_or_alloc_proc(pid);
-    if(pr == 0 || pr->cwd == 0 ||
-       (pr->cwd->mnt == &mtable[0] && mtable[0].root != 0 &&
-        mtable[0].root->d_vnode != 0 &&
-        pr->cwd->inum == mtable[0].root->d_vnode->inum && !vp_is_live(pr->cwd)))
-      vp = vfs_root();
-    else
-      vp = vdup(pr->cwd);
+    if(pr != 0 && pr->cwd != 0){
+      int attached = (pr->cwd->d_sib_pprev != 0) ||
+                     ((pr->cwd->d_flags & DFLAGS_ROOT) != 0);
+      if(attached && pr->cwd->d_vnode != 0 && vp_is_live(pr->cwd->d_vnode))
+        sd = pr->cwd;
+    }
+    vp = (sd != 0) ? vdup(sd->d_vnode) : 0;
   }
   if(vp == 0)
     return 0;
@@ -494,15 +492,33 @@ vfs_start_dentry_for_pid(int pid, const char *path)
 
   struct vfs_proc *pr = find_or_alloc_proc(pid);
   if(pr == 0 || pr->cwd == 0)
-    return vfs_root_dentry();
+    return 0;
 
-  for(int i = 0; i < NDENTRY; i++){
-    struct dentry *d = &dtable[i];
-    if(d->d_valid && d->d_vnode == pr->cwd &&
-       ((d->d_sib_pprev != 0) || (d->d_flags & DFLAGS_ROOT)))
-      return dget(d);
+  if(pr->cwd->d_mnt == &mtable[0] &&
+     (mtable[0].state != MOUNTED || mtable[0].dead)){
+    (void)vfs_remount_root();
   }
-  return vfs_root_dentry();
+
+  struct dentry *cwd = pr->cwd;
+  if(cwd == 0 || !cwd->d_valid)
+    return 0;
+
+  int attached = (cwd->d_sib_pprev != 0) || ((cwd->d_flags & DFLAGS_ROOT) != 0);
+  if(!attached || cwd->d_mnt == 0 || cwd->d_mnt->state != MOUNTED ||
+     cwd->d_mnt->dead || cwd->d_mnt_gen != cwd->d_mnt->gen ||
+     (cwd->d_flags & DFLAGS_UNBACKED))
+    return 0;
+
+  return dget(cwd);
+}
+
+struct dentry *
+vfs_namei_dentry(int pid, char *path)
+{
+  if(path == 0)
+    return 0;
+  struct dentry *start = vfs_start_dentry_for_pid(pid, path);
+  return vfs_walk_dentry_from(start, path, 0, 0);
 }
 
 int

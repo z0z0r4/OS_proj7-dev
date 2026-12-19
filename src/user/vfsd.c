@@ -522,17 +522,17 @@ handle_chdir(const struct ipc_request_msg *req)
   if(pr == 0)
     return -1;
 
-  struct vnode *vn = vfs_namei(req->sender_pid, path);
-  if(vn == 0)
+  struct dentry *dd = vfs_namei_dentry(req->sender_pid, path);
+  if(dd == 0)
     return -1;
-  if(vn->type != T_DIR){
-    vput(vn);
+  if(dd->d_vnode == 0 || dd->d_vnode->type != T_DIR){
+    dput(dd);
     return -1;
   }
 
   if(pr->cwd != 0)
-    vput(pr->cwd);
-  pr->cwd = vn;
+    dput(pr->cwd);
+  pr->cwd = dd;
   return 0;
 }
 

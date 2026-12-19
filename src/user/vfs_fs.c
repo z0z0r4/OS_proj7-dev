@@ -150,8 +150,8 @@ vfs_mount_busy(struct mount *mnt)
 
   for(int i = 0; i < NPROC; i++){
     if(procs[i].used && procs[i].cwd != 0 &&
-       procs[i].cwd->mnt == mnt &&
-       procs[i].cwd->mnt_gen == mnt->gen)
+       procs[i].cwd->d_mnt == mnt &&
+       procs[i].cwd->d_mnt_gen == mnt->gen)
       return 1;
   }
 

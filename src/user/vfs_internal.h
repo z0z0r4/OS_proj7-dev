@@ -116,10 +116,10 @@ struct vfs_file {
 };
 
 struct vfs_proc {
-  int           used;
-  int           pid;
-  short         ofile[NOFILE];
-  struct vnode *cwd;
+  int            used;
+  int            pid;
+  short          ofile[NOFILE];
+  struct dentry *cwd;
 };
 
 struct vfs_pipe {
@@ -245,6 +245,7 @@ int            vfs_remount_root(void);
 int            vfs_mount_root(void);
 struct dentry *vfs_root_dentry(void);
 struct vnode  *vfs_root(void);
+struct dentry *vfs_namei_dentry(int pid, char *path);
 struct mount *vfs_mountpoint(struct vnode *vp);
 struct vnode *vfs_mounted_root(struct vnode *vp);
 struct vnode *vfs_lookup(struct vnode *dp, const char *name);

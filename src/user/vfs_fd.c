@@ -45,7 +45,7 @@ find_or_alloc_proc(int pid)
   struct vfs_proc *vp = find_proc(pid);
   if(vp != 0){
     if(vp->cwd == 0)
-      vp->cwd = vfs_root();
+      vp->cwd = vfs_root_dentry();
     return vp;
   }
   if(pid <= 0)
@@ -56,7 +56,7 @@ find_or_alloc_proc(int pid)
       procs[i].pid = pid;
       for(int fd = 0; fd < NOFILE; fd++)
         procs[i].ofile[fd] = -1;
-      procs[i].cwd = vfs_root();
+      procs[i].cwd = vfs_root_dentry();
       return &procs[i];
     }
   }
@@ -430,14 +430,14 @@ handle_hook_fork(const struct ipc_request_msg *req)
     }
     if(parent->cwd != 0){
       if(child->cwd != 0)
-        vput(child->cwd);
-      child->cwd = vdup(parent->cwd);
+        dput(child->cwd);
+      child->cwd = dget(parent->cwd);
     }
   } else {
     for(int fd = 0; fd < NOFILE; fd++)
       child->ofile[fd] = -1;
     if(child->cwd == 0)
-      child->cwd = vfs_root();
+      child->cwd = vfs_root_dentry();
   }
 
   return 0;
@@ -470,7 +470,7 @@ handle_hook_exit(const struct ipc_request_msg *req)
       }
     }
     if(vp->cwd != 0){
-      vput(vp->cwd);
+      dput(vp->cwd);
       vp->cwd = 0;
     }
     vp->used = 0;
