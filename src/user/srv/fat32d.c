@@ -38,6 +38,10 @@
 #define FAT32_ATTR_ARCH      0x20U
 #define FAT32_ATTR_LFN       0x0fU
 
+#define FAT32_CLN_SHUT_BIT   0x08000000U
+#define FAT32_HRD_ERR_BIT    0x04000000U
+#define FAT32_CLEAN_MASK     (FAT32_CLN_SHUT_BIT | FAT32_HRD_ERR_BIT)
+
 #define BPB_BYTSPERSEC       11
 #define BPB_SECPERCLUS       13
 #define BPB_RSVDSECCNT       14
@@ -48,6 +52,7 @@
 #define BPB_TOTSEC32         32
 #define BPB_FATSZ32          36
 #define BPB_ROOTCLUS         44
+#define BPB_FSINFO           48
 #define BPB_FSTYPE           82
 #define BPB_BOOTSIG          510
 
@@ -58,6 +63,7 @@ struct fat32_fs {
   uint   sec_per_clus;
   uint   cluster_size;
   uint   rsvd_sec;
+  uint   fsinfo_sec;
   uint   num_fats;
   uint   fat_sz;
   uint   total_sec;
@@ -401,10 +407,64 @@ fat32_read_fat(uint clus, uint *val)
 }
 
 static int
+fat32_get_clean_state(int *clean_out)
+{
+  int all_clean = 1;
+  uchar buf[4];
+  for(uint i = 0; i < fat32fs.num_fats; i++){
+    if(bcache_read_bytes(&bc, fat32_fat_offset(i, 1), buf, sizeof(buf)) !=
+       (int)sizeof(buf))
+      return -1;
+    if((fat32_get32(buf) & FAT32_CLEAN_MASK) != FAT32_CLEAN_MASK)
+      all_clean = 0;
+  }
+  *clean_out = all_clean;
+  return 0;
+}
+
+static int
+fat32_set_clean_state(int clean, int io_ok)
+{
+  uchar buf[4];
+  for(uint i = 0; i < fat32fs.num_fats; i++){
+    uint64 off = fat32_fat_offset(i, 1);
+    if(bcache_read_bytes(&bc, off, buf, sizeof(buf)) != (int)sizeof(buf))
+      return -1;
+    uint orig = fat32_get32(buf);
+    uint raw = orig;
+    if(clean)
+      raw |= FAT32_CLN_SHUT_BIT;
+    else
+      raw &= ~FAT32_CLN_SHUT_BIT;
+    if(io_ok)
+      raw |= FAT32_HRD_ERR_BIT;
+    else
+      raw &= ~FAT32_HRD_ERR_BIT;
+    if(raw != orig){
+      fat32_put32(buf, raw);
+      if(bcache_write_bytes_dirty(&bc, off, buf, sizeof(buf)) !=
+         (int)sizeof(buf))
+        return -1;
+    }
+  }
+  return 0;
+}
+
+static void
+fat32_fail_metadata_io(void)
+{
+  if(fat32fs.faulted)
+    return;
+  fat32fs.faulted = 1;
+  if(fat32fs.used)
+    (void)fat32_set_clean_state(0, 0);
+}
+
+static int
 fat32_commit_flush(void)
 {
   if(bcache_flush(&bc) < 0){
-    fat32fs.faulted = 1;
+    fat32_fail_metadata_io();
     return -1;
   }
   return 0;
@@ -421,7 +481,7 @@ fat32_write_fat(uint clus, uint val)
     if(bcache_write_bytes_dirty(&bc, fat32_fat_offset(i, clus), buf, sizeof(buf)) !=
        (int)sizeof(buf)){
       if(i > 0)
-        fat32fs.faulted = 1;
+        fat32_fail_metadata_io();
       return -1;
     }
   }
@@ -508,7 +568,7 @@ fat32_link_fat_pair(uint prev_clus, uint newclus)
       bcache_relse(&bc, bp);
       if(rc < 0){
         if(i > 0)
-          fat32fs.faulted = 1;
+          fat32_fail_metadata_io();
         return -1;
       }
     } else {
@@ -517,11 +577,11 @@ fat32_link_fat_pair(uint prev_clus, uint newclus)
       fat32_put32(b_lnk, newclus & FAT32_MASK);
       if(bcache_write_bytes_dirty(&bc, off_new, b_eoc, 4) != 4){
         if(i > 0)
-          fat32fs.faulted = 1;
+          fat32_fail_metadata_io();
         return -1;
       }
       if(bcache_write_bytes_dirty(&bc, off_prev, b_lnk, 4) != 4){
-        fat32fs.faulted = 1;
+        fat32_fail_metadata_io();
         return -1;
       }
     }
@@ -566,16 +626,16 @@ fat32_free_after(uint first)
   uint hops = 0;
   while(!fat32_is_eoc(cur)){
     if(cur < 2 || cur > fat32fs.nclus + 1 || ++hops > fat32fs.nclus){
-      fat32fs.faulted = 1;
+      fat32_fail_metadata_io();
       return -1;
     }
     uint next = 0;
     if(fat32_read_fat(cur, &next) < 0){
-      fat32fs.faulted = 1;
+      fat32_fail_metadata_io();
       return -1;
     }
     if(fat32_write_fat(cur, 0) < 0){
-      fat32fs.faulted = 1;
+      fat32_fail_metadata_io();
       return -1;
     }
     if(cur < fat32fs.next_free)
@@ -593,7 +653,7 @@ fat32_free_chain(uint first)
   if(fat32_free_after(first) < 0)
     return -1;
   if(fat32_write_fat(first, 0) < 0){
-    fat32fs.faulted = 1;
+    fat32_fail_metadata_io();
     return -1;
   }
   if(first < fat32fs.next_free)
@@ -1258,6 +1318,7 @@ fat32_parse_bpb(const uchar *boot, uint64 vol_blocks, struct fat32_fs *fs)
   fs->bytes_per_sec = fat32_get16(boot + BPB_BYTSPERSEC);
   fs->sec_per_clus = boot[BPB_SECPERCLUS];
   fs->rsvd_sec = fat32_get16(boot + BPB_RSVDSECCNT);
+  fs->fsinfo_sec = fat32_get16(boot + BPB_FSINFO);
   fs->num_fats = boot[BPB_NUMFATS];
   fs->total_sec = fat32_get32(boot + BPB_TOTSEC32);
   fs->fat_sz = fat32_get32(boot + BPB_FATSZ32);
@@ -1306,11 +1367,18 @@ static void
 fat32_teardown_session(void)
 {
   if(fat32fs.used){
-    for(int i = 0; i < NINODE; i++){
-      if(ntable[i].used && ntable[i].nlink == 0)
-        fat32_free_chain(ntable[i].first_clus);
+    if(!fat32fs.faulted){
+      for(int i = 0; i < NINODE; i++){
+        if(ntable[i].used && ntable[i].nlink == 0 &&
+           fat32_free_chain(ntable[i].first_clus) < 0)
+          fat32_fail_metadata_io();
+      }
+      (void)fat32_commit_flush();
+    } else {
+      bcache_invalidate(&bc);
+      if(fat32_set_clean_state(0, 0) == 0)
+        (void)bcache_flush(&bc);
     }
-    (void)bcache_flush(&bc);
     bcache_invalidate(&bc);
     memset(&fat32fs, 0, sizeof(fat32fs));
     memset(ntable, 0, sizeof(ntable));
@@ -1342,11 +1410,19 @@ fat32_op_mount(void *ctx, uint dev, uint64 vol_blocks, struct fs_node_info *root
     return FS_ERR_INVAL;
 
   fat32fs = fs;
-  fat32fs.used = 1;
   fat32fs.next_free = 2;
+
+  int clean = 0;
+  if(fat32_get_clean_state(&clean) < 0){
+    bcache_invalidate(&bc);
+    memset(&fat32fs, 0, sizeof(fat32fs));
+    return FS_ERR_IO;
+  }
+  (void)clean;
 
   struct fat32_node *root = fn_alloc_slot();
   if(root == 0){
+    bcache_invalidate(&bc);
     memset(&fat32fs, 0, sizeof(fat32fs));
     return FS_ERR_NOMEM;
   }
@@ -1357,6 +1433,15 @@ fat32_op_mount(void *ctx, uint dev, uint64 vol_blocks, struct fs_node_info *root
   root->size = 0;
   root->first_clus = fat32fs.root_clus;
   root->dirent_off = 0;
+
+  if(fat32_set_clean_state(0, 1) < 0 || bcache_flush(&bc) < 0){
+    fn_free_slot(root);
+    bcache_invalidate(&bc);
+    memset(&fat32fs, 0, sizeof(fat32fs));
+    return FS_ERR_IO;
+  }
+  bcache_invalidate(&bc);
+  fat32fs.used = 1;
 
   fat32_fill_node(root, root_out);
   return FS_OK;
@@ -1370,8 +1455,32 @@ fat32_op_unmount(void *ctx)
     if(ntable[i].used && ntable[i].vfs_refs > 0)
       return FS_ERR_BUSY;
   }
-  fat32_teardown_session();
-  return FS_OK;
+
+  int rc = FS_OK;
+  if(fat32fs.used){
+    int was_faulted = fat32fs.faulted;
+    if(!fat32fs.faulted){
+      for(int i = 0; i < NINODE; i++){
+        if(ntable[i].used && ntable[i].nlink == 0 &&
+           fat32_free_chain(ntable[i].first_clus) < 0)
+          fat32_fail_metadata_io();
+      }
+    }
+    if(!fat32fs.faulted){
+      if(fat32_set_clean_state(1, 1) < 0 || fat32_commit_flush() < 0)
+        rc = FS_ERR_IO;
+    } else {
+      if(!was_faulted)
+        rc = FS_ERR_IO;
+      bcache_invalidate(&bc);
+      if(fat32_set_clean_state(0, 0) == 0)
+        (void)bcache_flush(&bc);
+    }
+    bcache_invalidate(&bc);
+    memset(&fat32fs, 0, sizeof(fat32fs));
+    memset(ntable, 0, sizeof(ntable));
+  }
+  return rc;
 }
 
 static int
@@ -1488,7 +1597,7 @@ fat32_op_create(void *ctx, uint64 dir_inum, const char *name, uint nlen,
                                   name83, &entry_off, lfn_offs, &lfn_cnt);
   if(nrc != FS_OK){
     if(clus != 0 && fat32_free_chain(clus) < 0)
-      fat32fs.faulted = 1;
+      fat32_fail_metadata_io();
     (void)fat32_commit_flush();
     return nrc;
   }
@@ -1507,13 +1616,13 @@ fat32_op_create(void *ctx, uint64 dir_inum, const char *name, uint nlen,
       drc = fat32_add_entry(clus, dotdot, FAT32_ATTR_DIR, dotdot_clus, 0, &dot_off);
     if(drc != FS_OK){
       if(fat32_remove_entry(entry_off) < 0)
-        fat32fs.faulted = 1;
+        fat32_fail_metadata_io();
       for(int i = 0; i < lfn_cnt; i++){
         if(fat32_remove_entry(lfn_offs[i]) < 0)
-          fat32fs.faulted = 1;
+          fat32_fail_metadata_io();
       }
       if(fat32_free_chain(clus) < 0)
-        fat32fs.faulted = 1;
+        fat32_fail_metadata_io();
       (void)fat32_commit_flush();
       return drc;
     }
@@ -1530,13 +1639,13 @@ fat32_op_create(void *ctx, uint64 dir_inum, const char *name, uint nlen,
   int grc = fn_get_entry(&de, entry_off, 1, &fn);
   if(grc != FS_OK){
     if(fat32_remove_entry(entry_off) < 0)
-      fat32fs.faulted = 1;
+      fat32_fail_metadata_io();
     for(int i = 0; i < lfn_cnt; i++){
       if(fat32_remove_entry(lfn_offs[i]) < 0)
-        fat32fs.faulted = 1;
+        fat32_fail_metadata_io();
     }
     if(clus != 0 && fat32_free_chain(clus) < 0)
-      fat32fs.faulted = 1;
+      fat32_fail_metadata_io();
     (void)fat32_commit_flush();
     return grc;
   }
@@ -1592,7 +1701,7 @@ fat32_op_unlink(void *ctx, uint64 dir_inum, const char *name, uint nlen)
   }
   for(int i = 0; i < loc.lfn_cnt; i++){
     if(fat32_remove_entry(loc.lfn_offs[i]) < 0)
-      fat32fs.faulted = 1;
+      fat32_fail_metadata_io();
   }
 
   target->dirent_off = 0;
@@ -1857,7 +1966,7 @@ fat32_op_write(void *ctx, uint64 rcvid, uint64 inum, uint off, uint n)
     fn->size = off;
   if(tot > 0 || !err){
     if(fat32_sync_node(fn) < 0 || fat32_commit_flush() < 0){
-      fat32fs.faulted = 1;
+      fat32_fail_metadata_io();
       return FS_ERR_IO;
     }
   } else {
@@ -1896,7 +2005,7 @@ fat32_op_trunc(void *ctx, uint64 inum)
 
   if(fn->first_clus >= 2){
     if(fat32_free_chain(fn->first_clus) < 0){
-      fat32fs.faulted = 1;
+      fat32_fail_metadata_io();
       (void)fat32_commit_flush();
       return FS_ERR_IO;
     }
@@ -1909,12 +2018,12 @@ fat32_op_trunc(void *ctx, uint64 inum)
   if(fat32_sync_node(fn) < 0){
     if(fn->first_clus == 0 && old_size > 0)
       fn->size = old_size;
-    fat32fs.faulted = 1;
+    fat32_fail_metadata_io();
     (void)fat32_commit_flush();
     return FS_ERR_IO;
   }
   if(fat32_commit_flush() < 0){
-    fat32fs.faulted = 1;
+    fat32_fail_metadata_io();
     return FS_ERR_IO;
   }
   return FS_OK;
@@ -1932,8 +2041,9 @@ fat32_op_forget(void *ctx, uint64 inum, uint64 nlookup)
       fn->vfs_refs -= nlookup;
 
     if(fn->vfs_refs == 0){
-      if(fn->nlink == 0){
-        fat32_free_chain(fn->first_clus);
+      if(fn->nlink == 0 && !fat32fs.faulted){
+        if(fat32_free_chain(fn->first_clus) < 0)
+          fat32_fail_metadata_io();
         (void)fat32_commit_flush();
       }
       fn_free_slot(fn);
