@@ -11,9 +11,10 @@
 // Synchronization note: ready handshake, settle ticks, and the synchronous VFS
 // barrier round-trip maximize scheduling probability that the child is parked
 // in WAIT_PIPE_READ when vfsd dies without observing internal vfsd state.
-// A single pass here plus a single pass in vfsfullwritetest adds only two vfsd
-// restarts (well within init's SVC_MAX_RAPID_RESTARTS = 5 window of 50 ticks),
-// avoiding multi-hundred-tick artificial sleep padding.
+// A single 55-tick spacing pause before killing vfsd guarantees init's
+// 50-tick rapid-crash window (SVC_RAPID_WINDOW_TICKS = 50,
+// SVC_MAX_RAPID_RESTARTS = 5) resets after preceding recovery suites even on
+// fast unloaded TCG hosts.
 
 #include "kernel/types.h"
 #include "include/fcntl.h"
@@ -21,6 +22,7 @@
 #include "user/user.h"
 
 #define VFSINFLIGHT_ROUNDS           1
+#define VFSINFLIGHT_SPACING_TICKS   55
 #define VFSINFLIGHT_SETTLE_TICKS     2
 #define VFSINFLIGHT_WAIT_ITERS     100
 
@@ -381,6 +383,8 @@ run_round(int round)
   char c = 0;
 
   init_round_ctx(&rc, round);
+  if(pause(VFSINFLIGHT_SPACING_TICKS) < 0)
+    fail_live(&rc, "spacing pause failed");
   unlink(rc.file_path);
 
   rc.old_pid = findpid("vfsd");
