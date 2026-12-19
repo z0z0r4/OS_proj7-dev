@@ -21,21 +21,22 @@ ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 XV6_DIR = os.path.join(ROOT_DIR, "src")
 
 # Canonical suite catalog: (base_name, loongarch_target, estimated_weight_sec)
-# Canonical order matches root Makefile / tests/run_all.sh; dispatch uses
-# Longest-Processing-Time-first (weight descending) to minimize makespan.
+# Canonical order matches root Makefile / tests/run_all.sh plus WAL/orphan crash;
+# dispatch uses Longest-Processing-Time-first (weight descending) to minimize makespan.
 SUITE_CATALOG = [
-    ("test_baseline", "loongarch_baseline", 190),
+    ("test_baseline", "loongarch_baseline", 60),
     ("public_vfs", "loongarch_public_vfs", 10),
-    ("ext2", "loongarch_ext2", 30),
+    ("ext2", "loongarch_ext2", 28),
     ("fat32", "loongarch_fat32", 22),
     ("error", "loongarch_error", 15),
-    ("semantics", "loongarch_semantics", 28),
+    ("semantics", "loongarch_semantics", 26),
     ("persist", "loongarch_persist", 38),
     ("smp", "loongarch_smp", 155),
-    ("mount_lifecycle", "loongarch_mount_lifecycle", 26),
-    ("remount_io", "loongarch_remount_io", 70),
-    ("mount_storm", "loongarch_mount_storm", 19),
-    ("microkernel", "loongarch_microkernel", 75),
+    ("mount_lifecycle", "loongarch_mount_lifecycle", 24),
+    ("remount_io", "loongarch_remount_io", 48),
+    ("mount_storm", "loongarch_mount_storm", 18),
+    ("microkernel", "loongarch_microkernel", 68),
+    ("crash", "loongarch_crash", 16),
 ]
 
 
@@ -48,11 +49,23 @@ class SuiteTask:
     weight: int
 
     @property
-    def run_script(self) -> str:
-        return os.path.join(ROOT_DIR, "tests", self.suite_dir, "run.sh")
+    def command(self) -> list[str]:
+        if self.suite_dir == "crash":
+            return [sys.executable, os.path.join(XV6_DIR, "test-xv6.py"), "crash"]
+        return ["bash", os.path.join(ROOT_DIR, "tests", self.suite_dir, "run.sh")]
+
+    @property
+    def workdir(self) -> str:
+        if self.suite_dir == "crash":
+            return XV6_DIR
+        return ROOT_DIR
 
     @property
     def runner_log(self) -> str:
+        if self.suite_dir == "crash":
+            return os.path.join(
+                ROOT_DIR, "build", self.arch, f"parallel-{self.target}.log"
+            )
         return os.path.join(
             ROOT_DIR, "tests", self.suite_dir, "logs", f"parallel-{self.target}.log"
         )
@@ -245,32 +258,6 @@ def run_repo_check() -> float:
     return time.monotonic() - t0
 
 
-def baseline_uses_legacy_test_xv6() -> bool:
-    run_sh = os.path.join(ROOT_DIR, "tests", "test_baseline", "run.sh")
-    try:
-        with open(run_sh, "r", encoding="utf-8") as f:
-            return "test-xv6.py" in f.read()
-    except OSError:
-        return False
-
-
-def wait_legacy_baseline_fs_ready(task: SuiteTask, proc: subprocess.Popen) -> None:
-    """Wait past legacy test-xv6.py reset_fs() unlink window (~0.4s) if used."""
-    build_fs = os.path.join(ROOT_DIR, "build", task.arch, "fs.img")
-    deadline = time.monotonic() + 6.0
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            return
-        try:
-            with open(task.runner_log, "r", encoding="utf-8", errors="replace") as f:
-                content = f.read()
-            if "qemu-system-" in content and os.path.isfile(build_fs):
-                return
-        except OSError:
-            pass
-        time.sleep(0.05)
-
-
 def terminate_process_group(proc: subprocess.Popen) -> None:
     try:
         os.killpg(proc.pid, signal.SIGTERM)
@@ -325,7 +312,6 @@ def execute_parallel(
         key=lambda t: (-t.weight, 0 if t.arch == "riscv" else 1, t.canonical_idx),
     )
     total = len(queue)
-    legacy_baseline = baseline_uses_legacy_test_xv6()
 
     # Active entries: (task, proc, log_handle, start_monotonic)
     active: list[tuple[SuiteTask, subprocess.Popen, object, float]] = []
@@ -362,8 +348,8 @@ def execute_parallel(
                     flush=True,
                 )
                 proc = subprocess.Popen(
-                    ["bash", task.run_script],
-                    cwd=ROOT_DIR,
+                    task.command,
+                    cwd=task.workdir,
                     stdin=subprocess.DEVNULL,
                     stdout=logf,
                     stderr=subprocess.STDOUT,
@@ -371,9 +357,6 @@ def execute_parallel(
                     preexec_fn=os.setsid,
                 )
                 active.append((task, proc, logf, t_start))
-
-                if legacy_baseline and task.suite_dir == "test_baseline":
-                    wait_legacy_baseline_fs_ready(task, proc)
 
             if not active:
                 break
@@ -472,7 +455,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         nargs="+",
         default=[],
         metavar="SUITE",
-        help="subset of suites (e.g. microkernel ext2 or loongarch_smp); default all 12",
+        help="subset of suites (e.g. microkernel crash ext2 or loongarch_smp); default all 13 (26 dual-arch targets)",
     )
     parser.add_argument(
         "--clean",

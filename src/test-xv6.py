@@ -38,6 +38,23 @@ LOGSTRESS_CHUNK = 2000
 BASE_FS_IMG = None
 CRASH_DIR = None
 CRASH_FS_IMG = None
+ACTIVE_QEMU = None
+
+
+def copy_disk_image(src_path, dst_path):
+    try:
+        run(
+            ["cp", "--reflink=auto", src_path, dst_path],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        shutil.copyfile(src_path, dst_path)
+
+
+def _handle_sigterm(signum, _frame):
+    raise SystemExit(128 + signum)
 
 
 def ensure_crash_workspace():
@@ -66,7 +83,7 @@ def ensure_crash_workspace():
         print(f"base fs.img not found: {BASE_FS_IMG}")
         sys.exit(1)
 
-    CRASH_DIR = tempfile.mkdtemp(prefix="crash-", dir=BUILD_DIR)
+    CRASH_DIR = tempfile.mkdtemp(prefix=f"xv6-crash-{TEST_ARCH}-")
     CRASH_FS_IMG = os.path.join(CRASH_DIR, "fs.img")
 
 
@@ -86,12 +103,11 @@ def fs_img_path():
 class QEMU(object):
 
     def __init__(self, reset=False):
+        global ACTIVE_QEMU
         ensure_crash_workspace()
         if reset or not os.path.exists(CRASH_FS_IMG):
             self.reset_fs()
-        else:
-            os.utime(CRASH_FS_IMG, None)
-        q = ["make", f"ARCH={TEST_ARCH}", f"FSIMG={CRASH_FS_IMG}", "qemu"]
+        q = ["make", f"ARCH={TEST_ARCH}", f"FSIMG={CRASH_FS_IMG}", "qemu-prebuilt"]
         self.proc = subprocess.Popen(
             q,
             cwd=SRC_DIR,
@@ -100,6 +116,7 @@ class QEMU(object):
             stderr=subprocess.STDOUT,
             preexec_fn=os.setsid,
         )
+        ACTIVE_QEMU = self
         self.output = ""
         self.outbytes = bytearray()
         if not self.wait_output(r"(?:^|\n)\$ ", timeout=30):
@@ -108,8 +125,7 @@ class QEMU(object):
 
     def reset_fs(self):
         try:
-            shutil.copyfile(BASE_FS_IMG, CRASH_FS_IMG)
-            os.utime(CRASH_FS_IMG, None)
+            copy_disk_image(BASE_FS_IMG, CRASH_FS_IMG)
         except OSError as e:
             print(f"reset_fs failed: {e}")
             sys.exit(1)
@@ -169,6 +185,7 @@ class QEMU(object):
                 pass
 
     def stop(self):
+        global ACTIVE_QEMU
         try:
             os.killpg(self.proc.pid, signal.SIGTERM)
         except ProcessLookupError:
@@ -184,6 +201,8 @@ class QEMU(object):
                 self.proc.wait(timeout=2.0)
             except Exception:
                 pass
+        if ACTIVE_QEMU is self:
+            ACTIVE_QEMU = None
 
     def read(self, timeout=0.5, idle_timeout=0.05):
         fd = self.proc.stdout.fileno()
@@ -557,10 +576,14 @@ def main():
     if any(name == "test_crash" for name, _ in matched):
         matched = [("test_crash", test_crash)]
 
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+
     try:
         for _, fn in matched:
             fn()
     finally:
+        if ACTIVE_QEMU is not None:
+            ACTIVE_QEMU.stop()
         cleanup_crash_workspace()
 
 
