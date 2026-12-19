@@ -11,7 +11,10 @@
 #include "kernel/devdrv.h"
 #include "user/user.h"
 
-#define MAP_FAILED ((uint64)-1)
+#define MAP_FAILED      ((uint64)-1)
+#define DUMMY_MMIO_PA_A 0x10000000UL
+#define DUMMY_MMIO_PA_B 0x20000000UL
+#define DUMMY_MMIO_SZ   4096UL
 
 static void
 fail(const char *msg)
@@ -24,19 +27,23 @@ int
 main(void)
 {
   struct dev_info uart_info, blk_info;
-  if(devinfo(DEV_ID_UART0, &uart_info) != 0)
-    fail("devinfo(DEV_ID_UART0) failed");
-  if(devinfo(DEV_ID_BLK0, &blk_info) != 0)
-    fail("devinfo(DEV_ID_BLK0) failed");
+  memset(&uart_info, 0, sizeof(uart_info));
+  memset(&blk_info, 0, sizeof(blk_info));
+  if(devinfo(DEV_ID_UART0, &uart_info) != -1)
+    fail("unprivileged devinfo(DEV_ID_UART0) unexpectedly succeeded");
+  if(devinfo(DEV_ID_BLK0, &blk_info) != -1)
+    fail("unprivileged devinfo(DEV_ID_BLK0) unexpectedly succeeded");
+  if(uart_info.pa != 0 || blk_info.pa != 0)
+    fail("rejected devinfo() leaked physical addresses");
 
-  // Unprivileged processes must be rejected even for whitelisted device ranges.
-  if(dvmmap(uart_info.pa, uart_info.size) != MAP_FAILED)
-    fail("unprivileged uart0 dvmmap unexpectedly succeeded");
-  if(dvmmap(blk_info.pa, blk_info.size) != MAP_FAILED)
-    fail("unprivileged blk0 dvmmap unexpectedly succeeded");
+  // Unprivileged processes must be rejected for page-aligned device/physical ranges.
+  if(dvmmap(DUMMY_MMIO_PA_A, DUMMY_MMIO_SZ) != MAP_FAILED)
+    fail("unprivileged dvmmap(PA_A) unexpectedly succeeded");
+  if(dvmmap(DUMMY_MMIO_PA_B, DUMMY_MMIO_SZ) != MAP_FAILED)
+    fail("unprivileged dvmmap(PA_B) unexpectedly succeeded");
 
-  // Invalid sizes, wraparound, and non-whitelisted addresses must also fail.
-  if(dvmmap(uart_info.pa, 0) != MAP_FAILED)
+  // Invalid sizes, wraparound, and unmapping must also fail.
+  if(dvmmap(DUMMY_MMIO_PA_A, 0) != MAP_FAILED)
     fail("zero-size dvmmap unexpectedly succeeded");
   if(dvmmap((uint64)-0x1000UL, 0x2000UL) != MAP_FAILED)
     fail("wraparound dvmmap unexpectedly succeeded");

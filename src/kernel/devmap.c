@@ -190,6 +190,10 @@ sys_devinfo(void)
   argint(0, &dev_id);
   argaddr(1, &out_va);
 
+  struct proc *p = myproc();
+  if(p == 0 || ((p->flags & PFLAG_SERVICE) == 0 && p != initproc))
+    return (uint64)-1;
+
   if(out_va == 0)
     return (uint64)-1;
 
@@ -197,7 +201,7 @@ sys_devinfo(void)
   if(hal_dev_info(dev_id, &info) < 0)
     return (uint64)-1;
 
-  if(copyout(myproc()->pagetable, out_va, (char *)&info, sizeof(info)) < 0)
+  if(copyout(p->pagetable, out_va, (char *)&info, sizeof(info)) < 0)
     return (uint64)-1;
   return 0;
 }

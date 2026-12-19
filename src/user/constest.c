@@ -6,10 +6,14 @@
 //
 
 #include "kernel/types.h"
+#include "kernel/memlayout.h"
 #include "include/stat.h"
 #include "kernel/ipc.h"
 #include "kernel/devdrv.h"
 #include "user/user.h"
+
+#define DUMMY_MMIO_PA 0x10000000UL
+#define DUMMY_MMIO_SZ 4096UL
 
 static void
 fail(const char *msg)
@@ -24,10 +28,13 @@ test_devinfo_and_security(void)
   struct dev_info info;
   memset(&info, 0, sizeof(info));
 
-  if(devinfo(DEV_ID_UART0, &info) != 0)
-    fail("devinfo(DEV_ID_UART0) failed");
-  if(info.pa == 0 || info.size == 0 || info.irq <= 0)
-    fail("devinfo(DEV_ID_UART0) returned invalid fields");
+  // Unprivileged processes must be denied devinfo() so hardware PAs/IRQs never leak.
+  if(devinfo(DEV_ID_UART0, &info) != -1)
+    fail("unprivileged devinfo(DEV_ID_UART0) should fail");
+  if(devinfo(DEV_ID_BLK0, &info) != -1)
+    fail("unprivileged devinfo(DEV_ID_BLK0) should fail");
+  if(info.pa != 0 || info.size != 0 || info.irq != 0)
+    fail("rejected devinfo() leaked hardware descriptor fields");
   if(devinfo(999, &info) != -1)
     fail("devinfo(invalid) should fail");
   if(devinfo(DEV_ID_UART0, (struct dev_info *)0) != -1)
@@ -35,7 +42,7 @@ test_devinfo_and_security(void)
 
   // Unprivileged processes must not grant/hijack/manipulate UART0_IRQ
   // or trigger kernel procdump().
-  if(irq_grant(getpid(), info.irq) != -1)
+  if(irq_grant(getpid(), UART0_IRQ) != -1)
     fail("unprivileged irq_grant should fail");
 
   int ep = ipc_ep_create();
@@ -45,15 +52,15 @@ test_devinfo_and_security(void)
   if(rcap < 0)
     fail("ipc_cap_mint CAP_R failed");
 
-  if(irq_bind(info.irq, rcap, 1) != EIPC_BUSY)
+  if(irq_bind(UART0_IRQ, rcap, 1) != EIPC_BUSY)
     fail("hijacking active UART0_IRQ should return EIPC_BUSY");
-  if(irq_ack(info.irq, rcap) != EIPC_PERM)
+  if(irq_ack(UART0_IRQ, rcap) != EIPC_PERM)
     fail("unprivileged irq_ack should return EIPC_PERM");
-  if(irq_enable(info.irq, rcap) != EIPC_PERM)
+  if(irq_enable(UART0_IRQ, rcap) != EIPC_PERM)
     fail("unprivileged irq_enable should return EIPC_PERM");
-  if(irq_disable(info.irq, rcap) != EIPC_PERM)
+  if(irq_disable(UART0_IRQ, rcap) != EIPC_PERM)
     fail("unprivileged irq_disable should return EIPC_PERM");
-  if(irq_unbind(info.irq, rcap) != EIPC_PERM)
+  if(irq_unbind(UART0_IRQ, rcap) != EIPC_PERM)
     fail("unprivileged irq_unbind should return EIPC_PERM");
 
   ipc_close(rcap);
@@ -61,7 +68,7 @@ test_devinfo_and_security(void)
 
   if(procdump() != -1)
     fail("unprivileged procdump should fail");
-  if(dvmmap(info.pa, info.size) != (uint64)-1)
+  if(dvmmap(DUMMY_MMIO_PA, DUMMY_MMIO_SZ) != (uint64)-1)
     fail("unprivileged dvmmap should fail");
   uint64 pa = 0;
   if(pmem_alloc(1, &pa) != (uint64)-1)
