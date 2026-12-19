@@ -87,9 +87,11 @@ test_ext2d_recovery(void)
   if(mount("ext2", "/mnt", 2) < 0)
     fail("initial mount ext2 failed");
   write_and_verify("/mnt/rec_pre", "EXT2_PRE_CRASH_OK");
-  mkdir("/mnt/sub");
-  if(mount("fat32", "/mnt/sub", 3) < 0)
-    fail("nested mount fat32 on /mnt/sub failed");
+  mkdir("/mnt/a");
+  mkdir("/mnt/a/b");
+  mkdir("/mnt/a/b/sub");
+  if(mount("fat32", "/mnt/a/b/sub", 3) < 0)
+    fail("nested mount fat32 on /mnt/a/b/sub failed");
 
   int old_pid = must_findpid("ext2d");
   if(kill(old_pid) < 0)
@@ -102,27 +104,41 @@ test_ext2d_recovery(void)
 
   wait_restart("ext2d", old_pid);
 
-  // Child mount /mnt/sub (fat32d) remains reachable by parent vnode object
-  // identity even while parent /mnt (ext2d) is unmounted/stale after restart.
-  write_and_verify("/mnt/sub/NESTED.TXT", "FAT32_CHILD_REACHABLE");
-  if(unlink("/mnt/sub/NESTED.TXT") < 0)
-    fail("unlink nested /mnt/sub probe failed");
+  // Quarantined parent /mnt fails direct access honestly after ext2d crash.
+  if(open("/mnt/rec_pre", O_RDONLY) >= 0)
+    fail("quarantined ext2 file unexpectedly opened");
+  if(open("/mnt/a", O_RDONLY) >= 0)
+    fail("quarantined ext2 skeleton dir unexpectedly opened");
+  if(open("/mnt/a/probe", O_CREATE | O_RDWR) >= 0)
+    fail("create inside quarantined ext2 skeleton unexpectedly succeeded");
 
-  // Parent /mnt cannot unmount while child /mnt/sub is still mounted, yet
-  // /mnt/sub MUST unmount cleanly even though parent ext2d restarted (AUD-12).
+  // Deep nested child mount /mnt/a/b/sub (fat32d) remains reachable across the
+  // pinned dcache skeleton, including cross-mount ".." back out to "/".
+  write_and_verify("/mnt/a/b/sub/NESTED.TXT", "FAT32_CHILD_REACHABLE");
+  write_and_verify("/rec_root_up", "ROOT_VIA_SKELETON_OK");
+  verify_read_exact("/mnt/a/b/sub/../../../../rec_root_up",
+                    "ROOT_VIA_SKELETON_OK");
+  if(unlink("/rec_root_up") < 0)
+    fail("unlink /rec_root_up failed");
+  if(unlink("/mnt/a/b/sub/NESTED.TXT") < 0)
+    fail("unlink nested /mnt/a/b/sub probe failed");
+
+  // Parent /mnt cannot unmount while child /mnt/a/b/sub is still mounted, yet
+  // bottom-up /mnt/a/b/sub -> /mnt unmount succeeds cleanly without deadlock.
   if(umount("/mnt") >= 0)
-    fail("parent /mnt unmounted while nested /mnt/sub still mounted");
-  if(umount("/mnt/sub") < 0)
-    fail("nested /mnt/sub unmount deadlocked after parent ext2d restart");
+    fail("parent /mnt unmounted while nested /mnt/a/b/sub still mounted");
+  if(umount("/mnt/a/b/sub") < 0)
+    fail("nested /mnt/a/b/sub unmount deadlocked after parent ext2d restart");
   if(umount("/mnt") < 0)
-    fail("stale /mnt unmount after /mnt/sub unmount failed");
+    fail("stale /mnt unmount after /mnt/a/b/sub unmount failed");
 
   if(mount("ext2", "/mnt", 2) < 0)
     fail("remount ext2 after restart failed");
   verify_read_exact("/mnt/rec_pre", "EXT2_PRE_CRASH_OK");
   write_and_verify("/mnt/rec_post", "EXT2_POST_CRASH_OK");
   if(unlink("/mnt/rec_pre") < 0 || unlink("/mnt/rec_post") < 0 ||
-     unlink("/mnt/sub") < 0)
+     unlink("/mnt/a/b/sub") < 0 || unlink("/mnt/a/b") < 0 ||
+     unlink("/mnt/a") < 0)
     fail("unlink ext2 probes failed");
   if(umount("/mnt") < 0)
     fail("umount ext2 after recovery failed");
@@ -217,6 +233,7 @@ test_xv6fsd_recovery(void)
   printf("[6/6] testing xv6fsd crash, root auto-remount, stale-FD invalidation & orphan reclaim... ");
 
   mkdir("/mnt");
+  mkdir("/mnt/sub");
   unlink("/rec_xv6_pre");
   unlink("/rec_xv6_post");
   unlink("/rec_xv6_orphan");
@@ -298,10 +315,11 @@ test_xv6fsd_recovery(void)
   if(read(c2p[0], &sync, 1) != 1 || sync != 'R')
     fail("subdir cwd child did not reach barrier");
 
-  // Mount ext2 on /mnt before crashing xv6fsd to verify child-mount continuity.
-  if(mount("ext2", "/mnt", 2) < 0)
+  // Mount ext2 on multi-level /mnt/sub before crashing xv6fsd to verify
+  // root skeleton migration across xv6fsd restart.
+  if(mount("ext2", "/mnt/sub", 2) < 0)
     fail("mount ext2 before xv6fsd crash failed");
-  int ext2_fd = open("/mnt/ext2_during_xv6_crash", O_CREATE | O_RDWR | O_TRUNC);
+  int ext2_fd = open("/mnt/sub/ext2_during_xv6_crash", O_CREATE | O_RDWR | O_TRUNC);
   if(ext2_fd < 0)
     fail("open ext2 file before xv6fsd crash failed");
 
@@ -391,13 +409,15 @@ test_xv6fsd_recovery(void)
 
   verify_read_exact("/rec_xv6_post", "XV6_POST_ABA_SAFE");
 
-  // Active child mount (/mnt) and cross-mount ".." back to "/" remain intact.
-  verify_read_exact("/mnt/ext2_during_xv6_crash", "EXT2_ISOLATED_OK");
-  verify_read_exact("/mnt/../rec_xv6_pre", "XV6_PRE_CRASH_OK");
-  if(unlink("/mnt/ext2_during_xv6_crash") < 0)
+  // Active nested child mount (/mnt/sub) and cross-mount ".." back to "/" remain intact.
+  verify_read_exact("/mnt/sub/ext2_during_xv6_crash", "EXT2_ISOLATED_OK");
+  verify_read_exact("/mnt/sub/../../rec_xv6_pre", "XV6_PRE_CRASH_OK");
+  if(unlink("/mnt/sub/ext2_during_xv6_crash") < 0)
     fail("unlink ext2 probe after xv6fsd restart failed");
-  if(umount("/mnt") < 0)
-    fail("umount /mnt after xv6fsd restart failed");
+  if(umount("/mnt/sub") < 0)
+    fail("umount /mnt/sub after xv6fsd restart failed");
+  if(unlink("/mnt/sub") < 0)
+    fail("unlink /mnt/sub after xv6fsd restart failed");
 
   if(unlink("/rec_xv6_pre") < 0 ||
      unlink("/rec_xv6_post") < 0 ||
