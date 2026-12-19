@@ -250,7 +250,12 @@ fs_read(struct vnode *vp, void *dst, uint off, uint n)
   g.len = n;
   g.flags = IPC_GRANT_W;
 
-  return fs_call_vnode(vp, &req, &rep, &g, 1);
+  int st = fs_dispatch(vp, &req, &rep, &g, 1, 0);
+  if(st == FS_ERR_NOSPC && d_shrink_mount(vp->mnt, 1) > 0){
+    memset(&rep, 0, sizeof(rep));
+    st = fs_dispatch(vp, &req, &rep, &g, 1, 0);
+  }
+  return (st < 0) ? -1 : st;
 }
 
 int
@@ -303,7 +308,12 @@ fs_write(struct vnode *vp, const void *src, uint off, uint n)
   g.len = n;
   g.flags = IPC_GRANT_R;
 
-  return fs_call_vnode(vp, &req, &rep, &g, 1);
+  int st = fs_dispatch(vp, &req, &rep, &g, 1, 0);
+  if(st == FS_ERR_NOSPC && d_shrink_mount(vp->mnt, 1) > 0){
+    memset(&rep, 0, sizeof(rep));
+    st = fs_dispatch(vp, &req, &rep, &g, 1, 0);
+  }
+  return (st < 0) ? -1 : st;
 }
 
 int
@@ -411,7 +421,8 @@ fs_create(struct vnode *dp, const char *name, short type,
   g.flags = IPC_GRANT_R;
 
   int st = fs_dispatch(dp, &req, &rep, &g, 1, 1);
-  if(st == FS_ERR_NOMEM && d_shrink_mount(mnt, 1) > 0){
+  if((st == FS_ERR_NOMEM || st == FS_ERR_NOSPC) &&
+     d_shrink_mount(mnt, 1) > 0){
     memset(&rep, 0, sizeof(rep));
     struct vnode *rdp = (dp->mnt == &mtable[0] && mtable[0].root != 0 &&
                          mtable[0].root->d_vnode != 0 &&
@@ -432,6 +443,7 @@ fs_unlink(struct vnode *dp, const char *name)
   uint32 nlen = fs_namelen(name);
   if(dp == 0 || dp->mnt == 0 || nlen == 0)
     return -1;
+  struct mount *mnt = dp->mnt;
 
   struct ipc_request_msg req;
   struct ipc_reply_msg rep;
@@ -444,7 +456,17 @@ fs_unlink(struct vnode *dp, const char *name)
   g.len = nlen;
   g.flags = IPC_GRANT_R;
 
-  return (fs_dispatch(dp, &req, &rep, &g, 1, 1) == 0) ? 0 : -1;
+  int st = fs_dispatch(dp, &req, &rep, &g, 1, 1);
+  if((st == FS_ERR_NOMEM || st == FS_ERR_NOSPC) &&
+     d_shrink_mount(mnt, 1) > 0){
+    memset(&rep, 0, sizeof(rep));
+    struct vnode *rdp = (dp->mnt == &mtable[0] && mtable[0].root != 0 &&
+                         mtable[0].root->d_vnode != 0 &&
+                         dp->inum == mtable[0].root->d_vnode->inum)
+      ? mtable[0].root->d_vnode : dp;
+    st = fs_dispatch(rdp, &req, &rep, &g, 1, 1);
+  }
+  return (st == 0) ? 0 : -1;
 }
 
 int
@@ -454,6 +476,7 @@ fs_link(struct vnode *ip, struct vnode *dp, const char *name)
   if(!vp_is_live(ip) || !vp_is_live(dp) ||
      ip->mnt != dp->mnt || ip->mnt_gen != dp->mnt_gen || nlen == 0)
     return -1;
+  struct mount *mnt = dp->mnt;
 
   struct ipc_request_msg req;
   struct ipc_reply_msg rep;
@@ -467,7 +490,13 @@ fs_link(struct vnode *ip, struct vnode *dp, const char *name)
   g.len = nlen;
   g.flags = IPC_GRANT_R;
 
-  return (fs_call_vnode(dp, &req, &rep, &g, 1) == 0) ? 0 : -1;
+  int st = fs_dispatch(dp, &req, &rep, &g, 1, 0);
+  if((st == FS_ERR_NOMEM || st == FS_ERR_NOSPC) &&
+     d_shrink_mount(mnt, 1) > 0){
+    memset(&rep, 0, sizeof(rep));
+    st = fs_dispatch(dp, &req, &rep, &g, 1, 0);
+  }
+  return (st == 0) ? 0 : -1;
 }
 
 int
