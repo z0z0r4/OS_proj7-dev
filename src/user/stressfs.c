@@ -7,7 +7,7 @@
 //    for (i = 0; i < 40000; i++)
 //      asm volatile("");
 
-#include "kernel/types.h"
+#include "kernel/include/types.h"
 #include "include/stat.h"
 #include "user/user.h"
 #include "include/fs.h"

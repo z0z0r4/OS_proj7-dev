@@ -6,9 +6,9 @@
 // pinned physical pages or freeing unowned DMA virtual addresses.
 //
 
-#include "kernel/types.h"
+#include "kernel/include/types.h"
 #include "include/stat.h"
-#include "kernel/devdrv.h"
+#include "kernel/include/devdrv.h"
 #include "user/user.h"
 
 #define PMEM_FAILED ((uint64)-1)

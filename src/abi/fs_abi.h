@@ -1,7 +1,7 @@
 #ifndef _ABI_FS_ABI_H_
 #define _ABI_FS_ABI_H_
 
-#include "kernel/types.h"
+#include "kernel/include/types.h"
 
 // Maximum single path-component name length accepted over FS IPC (bytes).
 // Covers xv6fs (DIRSIZ=14), ext2 (255), and FAT32 backends uniformly.

@@ -2,14 +2,14 @@
 // virtio_diskd, xv6fsd, ext2d, fat32d, vfsd) with least-privilege capabilities
 // and launches sh.
 
-#include "kernel/types.h"
+#include "kernel/include/types.h"
 #include "include/stat.h"
-#include "kernel/param.h"
+#include "kernel/include/param.h"
 #include "include/fs_param.h"
 #include "include/fs.h"
 #include "include/file.h"
-#include "kernel/ipc.h"
-#include "kernel/devdrv.h"
+#include "kernel/include/ipc.h"
+#include "kernel/include/devdrv.h"
 #include "abi/uart_abi.h"
 #include "abi/console_abi.h"
 #include "abi/vfs_abi.h"

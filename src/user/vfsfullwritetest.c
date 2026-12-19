@@ -16,7 +16,7 @@
 // state. Running one crisp pass keeps total rapid vfsd restarts well below
 // init's SVC_MAX_RAPID_RESTARTS = 5 threshold without multi-second pauses.
 
-#include "kernel/types.h"
+#include "kernel/include/types.h"
 #include "include/fcntl.h"
 #include "include/file.h"
 #include "include/fs_param.h"

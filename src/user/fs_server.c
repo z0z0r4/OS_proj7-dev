@@ -3,8 +3,8 @@
 // Shared user-space filesystem daemon IPC server framework (fs_server).
 //
 
-#include "kernel/types.h"
-#include "kernel/ipc.h"
+#include "kernel/include/types.h"
+#include "kernel/include/ipc.h"
 #include "abi/blk_abi.h"
 #include "abi/fs_abi.h"
 #include "user/user.h"

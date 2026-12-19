@@ -1,7 +1,7 @@
-#include "kernel/types.h"
-#include "kernel/memlayout.h"
-#include "kernel/ipc.h"
-#include "kernel/irq.h"
+#include "kernel/include/types.h"
+#include "kernel/include/memlayout.h"
+#include "kernel/include/ipc.h"
+#include "kernel/include/irq.h"
 #include "abi/vfs_abi.h"
 #include "user/user.h"
 

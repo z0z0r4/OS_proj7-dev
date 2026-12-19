@@ -13,11 +13,11 @@
 //     directory slot is reused while an unlinked FD remains open).
 //
 
-#include "kernel/types.h"
-#include "kernel/param.h"
+#include "kernel/include/types.h"
+#include "kernel/include/param.h"
 #include "include/fs_param.h"
 #include "include/stat.h"
-#include "kernel/ipc.h"
+#include "kernel/include/ipc.h"
 #include "abi/blk_abi.h"
 #include "abi/fs_abi.h"
 #include "user/user.h"

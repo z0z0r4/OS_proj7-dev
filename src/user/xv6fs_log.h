@@ -14,8 +14,8 @@
 #ifndef _USER_XV6FS_LOG_H_
 #define _USER_XV6FS_LOG_H_
 
-#include "kernel/types.h"
-#include "kernel/param.h"
+#include "kernel/include/types.h"
+#include "kernel/include/param.h"
 #include "include/fs_param.h"
 #include "user/bcache.h"
 

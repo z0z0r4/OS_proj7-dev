@@ -13,11 +13,11 @@
 //     rcvid replies and zero-bounce-copy ipc_grant_read()/ipc_grant_write().
 //
 
-#include "kernel/types.h"
-#include "kernel/param.h"
+#include "kernel/include/types.h"
+#include "kernel/include/param.h"
 #include "include/fs_param.h"
-#include "kernel/ipc.h"
-#include "kernel/devdrv.h"
+#include "kernel/include/ipc.h"
+#include "kernel/include/devdrv.h"
 #include "abi/blk_abi.h"
 #include "user/user.h"
 #include "user/ipc_loop.h"

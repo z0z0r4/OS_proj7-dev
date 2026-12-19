@@ -3,8 +3,8 @@
 // User-space LRU block cache library (bcache).
 //
 
-#include "kernel/types.h"
-#include "kernel/ipc.h"
+#include "kernel/include/types.h"
+#include "kernel/include/ipc.h"
 #include "abi/blk_abi.h"
 #include "user/user.h"
 #include "user/bcache.h"

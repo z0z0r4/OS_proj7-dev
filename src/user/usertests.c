@@ -1,14 +1,14 @@
-#include "kernel/param.h"
+#include "kernel/include/param.h"
 #include "include/fs_param.h"
-#include "kernel/types.h"
+#include "kernel/include/types.h"
 #include "include/stat.h"
 #include "user/user.h"
 #include "include/fs.h"
 #include "abi/fs_abi.h"
 #include "include/fcntl.h"
-#include "kernel/syscall.h"
-#include "kernel/memlayout.h"
-#include "kernel/riscv.h"
+#include "kernel/include/syscall.h"
+#include "kernel/include/memlayout.h"
+#include "kernel/include/riscv.h"
 
 //
 // Tests xv6 system calls.  usertests without arguments runs them all

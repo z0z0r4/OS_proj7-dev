@@ -26,7 +26,7 @@
 // tolerates leftovers from an interrupted run at startup.
 //
 
-#include "kernel/types.h"
+#include "kernel/include/types.h"
 #include "include/fs_param.h"
 #include "include/stat.h"
 #include "include/fcntl.h"

@@ -5,9 +5,9 @@
 // raw byte-stream TX/RX and async RX notifications to consoled.
 //
 
-#include "kernel/types.h"
-#include "kernel/ipc.h"
-#include "kernel/devdrv.h"
+#include "kernel/include/types.h"
+#include "kernel/include/ipc.h"
+#include "kernel/include/devdrv.h"
 #include "abi/uart_abi.h"
 #include "abi/console_abi.h"
 #include "user/user.h"

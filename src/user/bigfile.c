@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause
-#include "kernel/types.h"
+#include "kernel/include/types.h"
 #include "include/stat.h"
 #include "user/user.h"
 #include "include/fcntl.h"

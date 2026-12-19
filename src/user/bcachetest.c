@@ -3,8 +3,8 @@
 // Unit and IPC integration tests for the user-space bcache library.
 //
 
-#include "kernel/types.h"
-#include "kernel/ipc.h"
+#include "kernel/include/types.h"
+#include "kernel/include/ipc.h"
 #include "abi/blk_abi.h"
 #include "user/user.h"
 #include "user/bcache.h"

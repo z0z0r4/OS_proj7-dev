@@ -5,46 +5,44 @@ BUILD ?= ../build/$(ARCH)
 HOST_BUILD ?= ../build/host
 
 COMMON_OBJS = \
-  $K/uvm.o \
-  $K/early_uart.o \
-  $K/printf.o \
-  $K/kalloc.o \
-  $K/spinlock.o \
-  $K/string.o \
-  $K/main.o \
-  $K/syscall.o \
-  $K/sysproc.o \
-  $K/exec.o \
-  $K/ipc.o \
-  $K/irq.o \
-  $K/devmap.o \
-  $K/pmem.o \
-  $K/initramfs.o \
+  $K/mm/uvm.o \
+  $K/dev/early_uart.o \
+  $K/core/printf.o \
+  $K/mm/kalloc.o \
+  $K/core/spinlock.o \
+  $K/core/string.o \
+  $K/core/main.o \
+  $K/core/proc.o \
+  $K/core/syscall.o \
+  $K/core/sysproc.o \
+  $K/core/exec.o \
+  $K/ipc/ipc.o \
+  $K/dev/irq.o \
+  $K/dev/devmap.o \
+  $K/mm/pmem.o \
+  $K/core/initramfs.o \
   $K/initramfs_data.o
 
 ifeq ($(ARCH),riscv)
 ARCH_OBJS = \
-  $K/entry.o \
-  $K/start.o \
-  $K/vm.o \
-  $K/proc.o \
-  $K/swtch.o \
-  $K/trampoline.o \
-  $K/trap.o \
-  $K/kernelvec.o \
-  $K/hal.o \
-  $K/plic.o
-KERNEL_LD = $K/kernel.ld
+  $K/arch/riscv/entry.o \
+  $K/arch/riscv/start.o \
+  $K/arch/riscv/vm.o \
+  $K/arch/riscv/swtch.o \
+  $K/arch/riscv/trampoline.o \
+  $K/arch/riscv/trap.o \
+  $K/arch/riscv/kernelvec.o \
+  $K/arch/riscv/hal.o \
+  $K/arch/riscv/plic.o
 USER_LD = $U/user.ld
-ARCH_CFLAGS = -DARCH_RISCV -mcmodel=medany
-ARCH_ASFLAGS =
+ARCH_CFLAGS = -DARCH_RISCV -I$K/include -I$K/arch/riscv -mcmodel=medany
+ARCH_ASFLAGS = -DARCH_RISCV -I$K/include -I$K/arch/riscv
 QEMU = qemu-system-riscv64
 else ifeq ($(ARCH),loongarch)
 ARCH_OBJS = \
   $K/arch/loongarch/entry.o \
   $K/arch/loongarch/start.o \
   $K/arch/loongarch/vm.o \
-  $K/proc.o \
   $K/arch/loongarch/swtch.o \
   $K/arch/loongarch/uservec.o \
   $K/arch/loongarch/kernelvec.o \
@@ -54,14 +52,15 @@ ARCH_OBJS = \
   $K/arch/loongarch/hal.o \
   $K/arch/loongarch/apic.o \
   $K/arch/loongarch/extioi.o
-KERNEL_LD = $K/arch/loongarch/kernel.ld
 USER_LD = $K/arch/loongarch/user.ld
-ARCH_CFLAGS = -DARCH_LOONGARCH -I$K -I$K/arch/loongarch -march=loongarch64 -mabi=lp64s
-ARCH_ASFLAGS = -DARCH_LOONGARCH -I$K -I$K/arch/loongarch -march=loongarch64 -mabi=lp64s
+ARCH_CFLAGS = -DARCH_LOONGARCH -I$K/include -I$K/arch/loongarch -march=loongarch64 -mabi=lp64s
+ARCH_ASFLAGS = -DARCH_LOONGARCH -I$K/include -I$K/arch/loongarch -march=loongarch64 -mabi=lp64s
 QEMU = qemu-system-loongarch64
 else
 $(error unsupported ARCH=$(ARCH))
 endif
+
+KERNEL_LD = $K/arch/$(ARCH)/kernel.ld
 
 OBJS = $(addprefix $(BUILD)/, $(ARCH_OBJS) $(COMMON_OBJS))
 KERNEL_OUT = $(BUILD)/$K/kernel
@@ -166,7 +165,7 @@ $(BUILD)/$K/%.o: $K/%.S
 	$(CC) $(ARCH_ASFLAGS) -g -c -o $@ $<
 
 tags: $(OBJS)
-	etags kernel/*.S kernel/*.c
+	etags kernel/*/*.S kernel/*/*.c kernel/arch/*/*.S kernel/arch/*/*.c
 
 ULIB = $(BUILD)/$U/ulib.o $(BUILD)/$U/usys.o $(BUILD)/$U/printf.o $(BUILD)/$U/umalloc.o $(BUILD)/$U/env.o
 BCACHE_LIB = $(BUILD)/$U/bcache.o
@@ -250,7 +249,7 @@ $(BUILD)/$U/_fat32d: $(BUILD)/$U/fat32d.o $(FS_SERVER_LIB) $(BCACHE_LIB) $(ULIB)
 	$(OBJDUMP) -S $@ > $(BUILD)/$U/fat32d.asm
 	$(OBJDUMP) -t $@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $(BUILD)/$U/fat32d.sym
 
-$(MKFS): mkfs/mkfs.c include/fs.h include/fs_param.h $K/param.h
+$(MKFS): mkfs/mkfs.c include/fs.h include/fs_param.h $K/include/param.h
 	@mkdir -p $(dir $@)
 	gcc -I. -o $@ mkfs/mkfs.c
 
@@ -363,7 +362,7 @@ $(FSIMG): $(MKFS) README hello.c tests/cmds.sh tests/hello.c $(BUILD)/tests/test
 	cat $(EXT2IMG) >> $@
 	cat $(FAT32IMG) >> $@
 
--include $(BUILD)/kernel/*.d $(BUILD)/kernel/arch/loongarch/*.d $(BUILD)/user/*.d
+-include $(BUILD)/kernel/*/*.d $(BUILD)/kernel/arch/*/*.d $(BUILD)/user/*.d $(BUILD)/kernel/*.d
 
 clean:
 	rm -rf $(BUILD)

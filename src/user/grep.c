@@ -1,6 +1,6 @@
 // Simple grep.  Only supports ^ . * $ operators.
 
-#include "kernel/types.h"
+#include "kernel/include/types.h"
 #include "include/stat.h"
 #include "include/fcntl.h"
 #include "user/user.h"

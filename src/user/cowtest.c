@@ -2,8 +2,8 @@
 // tests for copy-on-write fork() implementation.
 //
 
-#include "kernel/types.h"
-#include "kernel/memlayout.h"
+#include "kernel/include/types.h"
+#include "kernel/include/memlayout.h"
 #include "user/user.h"
 
 #ifdef ARCH_LOONGARCH

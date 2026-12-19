@@ -17,7 +17,7 @@
 #ifndef _USER_BCACHE_H_
 #define _USER_BCACHE_H_
 
-#include "kernel/types.h"
+#include "kernel/include/types.h"
 #include "abi/blk_abi.h"
 
 #define BCACHE_MAX_BUFS 128U

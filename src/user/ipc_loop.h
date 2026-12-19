@@ -8,8 +8,8 @@
 #ifndef _USER_IPC_LOOP_H_
 #define _USER_IPC_LOOP_H_
 
-#include "kernel/types.h"
-#include "kernel/ipc.h"
+#include "kernel/include/types.h"
+#include "kernel/include/ipc.h"
 
 struct ipc_loop {
   int recv_cap;

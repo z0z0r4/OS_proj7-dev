@@ -1,7 +1,7 @@
 // Shell.
 
-#include "kernel/types.h"
-#include "kernel/param.h"
+#include "kernel/include/types.h"
+#include "kernel/include/param.h"
 #include "user/user.h"
 #include "include/fcntl.h"
 

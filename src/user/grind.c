@@ -2,16 +2,16 @@
 // run random system calls in parallel forever.
 //
 
-#include "kernel/param.h"
+#include "kernel/include/param.h"
 #include "include/fs_param.h"
-#include "kernel/types.h"
+#include "kernel/include/types.h"
 #include "include/stat.h"
 #include "user/user.h"
 #include "include/fs.h"
 #include "include/fcntl.h"
-#include "kernel/syscall.h"
-#include "kernel/memlayout.h"
-#include "kernel/riscv.h"
+#include "kernel/include/syscall.h"
+#include "kernel/include/memlayout.h"
+#include "kernel/include/riscv.h"
 
 // from FreeBSD.
 int

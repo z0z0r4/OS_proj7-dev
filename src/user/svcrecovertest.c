@@ -8,7 +8,7 @@
 // completely clean post-recovery mount/dcache/FD state at completion.
 //
 
-#include "kernel/types.h"
+#include "kernel/include/types.h"
 #include "include/stat.h"
 #include "include/fcntl.h"
 #include "user/user.h"

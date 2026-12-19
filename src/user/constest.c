@@ -5,11 +5,11 @@
 // reads/writes, lazy-page fault-in across grants, and multi-writer concurrency.
 //
 
-#include "kernel/types.h"
-#include "kernel/memlayout.h"
+#include "kernel/include/types.h"
+#include "kernel/include/memlayout.h"
 #include "include/stat.h"
-#include "kernel/ipc.h"
-#include "kernel/devdrv.h"
+#include "kernel/include/ipc.h"
+#include "kernel/include/devdrv.h"
 #include "user/user.h"
 
 #define DUMMY_MMIO_PA 0x10000000UL

@@ -6,8 +6,8 @@
 // vfsd asynchronously whenever committed input lines become available.
 //
 
-#include "kernel/types.h"
-#include "kernel/ipc.h"
+#include "kernel/include/types.h"
+#include "kernel/include/ipc.h"
 #include "abi/uart_abi.h"
 #include "abi/console_abi.h"
 #include "abi/vfs_abi.h"

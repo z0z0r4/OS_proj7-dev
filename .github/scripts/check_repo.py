@@ -4,7 +4,7 @@
 Checks:
   1. Relative markdown links (no broken or absolute/file:// links).
   2. Tracked generated artifacts and secret files.
-  3. Kernel IPC purity (src/kernel/ipc.c must not include FS/driver headers).
+  3. Kernel IPC purity (src/kernel/ipc/ipc.c must not include FS/driver headers).
   4. Shared ABI header purity (no conditional compilation except outer include
      guard, and no hardware physical address constants).
   5. Reserved kernel ELF symbol purity check (detects residual FS/driver symbols
@@ -38,7 +38,7 @@ IPC_FORBIDDEN_INCLUDE_RE = re.compile(
 SHARED_ABI_HEADER_RE = re.compile(
     r"^src/(?:"
     r"(?:include|common|abi)/.+\.h$"
-    r"|kernel/(?:.*_abi|ipc|ipc_[^/]+|bootfs|initramfs|devdrv)\.h$"
+    r"|kernel/(?:include/)?(?:.*_abi|ipc|ipc_[^/]+|bootfs|initramfs|devdrv)\.h$"
     r")"
 )
 
@@ -220,16 +220,16 @@ def check_tracked_artifacts(files: list[str]) -> list[str]:
 
 
 def check_kernel_ipc_purity() -> list[str]:
-    ipc_path = os.path.join(ROOT, "src", "kernel", "ipc.c")
+    ipc_path = os.path.join(ROOT, "src", "kernel", "ipc", "ipc.c")
     if not os.path.exists(ipc_path):
-        print("[repo-check] src/kernel/ipc.c not present yet; skipping IPC purity check")
+        print("[repo-check] src/kernel/ipc/ipc.c not present yet; skipping IPC purity check")
         return []
     errors = []
     with open(ipc_path, "r", encoding="utf-8") as f:
         for lineno, line in enumerate(f, 1):
             if IPC_FORBIDDEN_INCLUDE_RE.match(line):
                 errors.append(
-                    f"src/kernel/ipc.c:{lineno}: forbidden subsystem include: {line.strip()}"
+                    f"src/kernel/ipc/ipc.c:{lineno}: forbidden subsystem include: {line.strip()}"
                 )
     print("[repo-check] checked kernel IPC purity")
     return errors
@@ -444,7 +444,7 @@ def main(argv: list[str] | None = None) -> int:
     # subsystem whose legacy kernel implementation file has been removed.
     if args.check_elf:
         active_elf_rules = [(cat, rx) for cat, rx, _ in ELF_FORBIDDEN_SYMBOL_RULES]
-    elif os.path.exists(os.path.join(ROOT, "src", "kernel", "ipc.c")):
+    elif os.path.exists(os.path.join(ROOT, "src", "kernel", "ipc", "ipc.c")):
         active_elf_rules = [
             (cat, rx)
             for cat, rx, legacy_src in ELF_FORBIDDEN_SYMBOL_RULES

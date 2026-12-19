@@ -13,7 +13,7 @@
 #ifndef _USER_FS_SERVER_H_
 #define _USER_FS_SERVER_H_
 
-#include "kernel/types.h"
+#include "kernel/include/types.h"
 #include "abi/fs_abi.h"
 #include "user/ipc_loop.h"
 

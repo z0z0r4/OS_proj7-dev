@@ -9,12 +9,12 @@
 //   6. Privilege & hook-spoofing isolation checks
 //
 
-#include "kernel/types.h"
-#include "kernel/param.h"
+#include "kernel/include/types.h"
+#include "kernel/include/param.h"
 #include "include/fs_param.h"
 #include "include/stat.h"
 #include "include/fcntl.h"
-#include "kernel/ipc.h"
+#include "kernel/include/ipc.h"
 #include "abi/proc_hook_abi.h"
 #include "abi/vfs_abi.h"
 #include "abi/exec_abi.h"

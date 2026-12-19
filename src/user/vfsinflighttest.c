@@ -15,7 +15,7 @@
 // restarts (well within init's SVC_MAX_RAPID_RESTARTS = 5 window of 50 ticks),
 // avoiding multi-hundred-tick artificial sleep padding.
 
-#include "kernel/types.h"
+#include "kernel/include/types.h"
 #include "include/fcntl.h"
 #include "include/file.h"
 #include "user/user.h"
