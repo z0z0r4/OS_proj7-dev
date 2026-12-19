@@ -24,7 +24,7 @@ LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 FORBIDDEN_GENERATED_RE = re.compile(
     r"(^|/)\.env(\.[^/]+)?$"
     r"|\.(img|asm|sym)$"
-    r"|^src/user/usys\.S$"
+    r"|^src/user/(?:lib/)?usys\.S$"
     r"|^src/\.arch-"
     r"|^build/"
 )

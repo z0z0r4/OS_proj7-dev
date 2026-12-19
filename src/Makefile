@@ -34,7 +34,6 @@ ARCH_OBJS = \
   $K/arch/riscv/kernelvec.o \
   $K/arch/riscv/hal.o \
   $K/arch/riscv/plic.o
-USER_LD = $U/user.ld
 ARCH_CFLAGS = -DARCH_RISCV -I$K/include -I$K/arch/riscv -mcmodel=medany
 ARCH_ASFLAGS = -DARCH_RISCV -I$K/include -I$K/arch/riscv
 QEMU = qemu-system-riscv64
@@ -52,7 +51,6 @@ ARCH_OBJS = \
   $K/arch/loongarch/hal.o \
   $K/arch/loongarch/apic.o \
   $K/arch/loongarch/extioi.o
-USER_LD = $K/arch/loongarch/user.ld
 ARCH_CFLAGS = -DARCH_LOONGARCH -I$K/include -I$K/arch/loongarch -march=loongarch64 -mabi=lp64s
 ARCH_ASFLAGS = -DARCH_LOONGARCH -I$K/include -I$K/arch/loongarch -march=loongarch64 -mabi=lp64s
 QEMU = qemu-system-loongarch64
@@ -61,6 +59,7 @@ $(error unsupported ARCH=$(ARCH))
 endif
 
 KERNEL_LD = $K/arch/$(ARCH)/kernel.ld
+USER_LD = $U/lib/user_$(ARCH).ld
 
 OBJS = $(addprefix $(BUILD)/, $(ARCH_OBJS) $(COMMON_OBJS))
 KERNEL_OUT = $(BUILD)/$K/kernel
@@ -167,22 +166,34 @@ $(BUILD)/$K/%.o: $K/%.S
 tags: $(OBJS)
 	etags kernel/*/*.S kernel/*/*.c kernel/arch/*/*.S kernel/arch/*/*.c
 
-ULIB = $(BUILD)/$U/ulib.o $(BUILD)/$U/usys.o $(BUILD)/$U/printf.o $(BUILD)/$U/umalloc.o $(BUILD)/$U/env.o
-BCACHE_LIB = $(BUILD)/$U/bcache.o
-VFSD_OBJS = $(BUILD)/$U/vfsd.o $(BUILD)/$U/vfs_dcache.o $(BUILD)/$U/vfs_fs.o $(BUILD)/$U/vfs_mount.o $(BUILD)/$U/vfs_fd.o
-FS_SERVER_LIB = $(BUILD)/$U/fs_server.o
+ULIB = $(BUILD)/$U/lib/ulib.o $(BUILD)/$U/lib/usys.o $(BUILD)/$U/lib/printf.o $(BUILD)/$U/lib/umalloc.o $(BUILD)/$U/lib/env.o
+BCACHE_LIB = $(BUILD)/$U/lib/bcache.o
+VFSD_OBJS = $(BUILD)/$U/srv/vfsd.o $(BUILD)/$U/srv/vfs_dcache.o $(BUILD)/$U/srv/vfs_fs.o $(BUILD)/$U/srv/vfs_mount.o $(BUILD)/$U/srv/vfs_fd.o
+FS_SERVER_LIB = $(BUILD)/$U/srv/fs_server.o
 
-$(BUILD)/$U/_%: $(BUILD)/$U/%.o $(ULIB) $(USER_LD)
+$(BUILD)/$U/_%: $(BUILD)/$U/bin/%.o $(ULIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(LD) $(LDFLAGS) -T $(USER_LD) -o $@ $< $(ULIB)
 	$(OBJDUMP) -S $@ > $(BUILD)/$U/$*.asm
 	$(OBJDUMP) -t $@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $(BUILD)/$U/$*.sym
 
-$(BUILD)/$U/usys.S: $U/usys.pl
+$(BUILD)/$U/_%: $(BUILD)/$U/srv/%.o $(ULIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	perl $U/usys.pl > $@
+	$(LD) $(LDFLAGS) -T $(USER_LD) -o $@ $< $(ULIB)
+	$(OBJDUMP) -S $@ > $(BUILD)/$U/$*.asm
+	$(OBJDUMP) -t $@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $(BUILD)/$U/$*.sym
 
-$(BUILD)/$U/usys.o: $(BUILD)/$U/usys.S
+$(BUILD)/$U/_%: $(BUILD)/$U/tests/%.o $(ULIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(LD) $(LDFLAGS) -T $(USER_LD) -o $@ $< $(ULIB)
+	$(OBJDUMP) -S $@ > $(BUILD)/$U/$*.asm
+	$(OBJDUMP) -t $@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $(BUILD)/$U/$*.sym
+
+$(BUILD)/$U/lib/usys.S: $U/lib/usys.pl
+	@mkdir -p $(dir $@)
+	perl $U/lib/usys.pl > $@
+
+$(BUILD)/$U/lib/usys.o: $(BUILD)/$U/lib/usys.S
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
@@ -212,16 +223,16 @@ $(BUILD)/$K/initramfs_data.o: $(BUILD)/$K/initramfs_data.S $(INITRAMFS_CPIO)
 	@mkdir -p $(dir $@)
 	$(CC) $(ARCH_ASFLAGS) -c -o $@ $<
 
-$(BUILD)/$U/_forktest: $(BUILD)/$U/forktest.o $(ULIB)
+$(BUILD)/$U/_forktest: $(BUILD)/$U/tests/forktest.o $(ULIB)
 	# forktest has less library code linked in - needs to be small
 	# in order to be able to max out the proc table.
 	@mkdir -p $(dir $@)
-	$(LD) $(LDFLAGS) -N -e main -Ttext 0 -o $@ $(BUILD)/$U/forktest.o $(BUILD)/$U/ulib.o $(BUILD)/$U/usys.o
+	$(LD) $(LDFLAGS) -N -e main -Ttext 0 -o $@ $(BUILD)/$U/tests/forktest.o $(BUILD)/$U/lib/ulib.o $(BUILD)/$U/lib/usys.o
 	$(OBJDUMP) -S $@ > $(BUILD)/$U/forktest.asm
 
-$(BUILD)/$U/_bcachetest: $(BUILD)/$U/bcachetest.o $(BCACHE_LIB) $(ULIB) $(USER_LD)
+$(BUILD)/$U/_bcachetest: $(BUILD)/$U/tests/bcachetest.o $(BCACHE_LIB) $(ULIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(LD) $(LDFLAGS) -T $(USER_LD) -o $@ $(BUILD)/$U/bcachetest.o $(BCACHE_LIB) $(ULIB)
+	$(LD) $(LDFLAGS) -T $(USER_LD) -o $@ $(BUILD)/$U/tests/bcachetest.o $(BCACHE_LIB) $(ULIB)
 	$(OBJDUMP) -S $@ > $(BUILD)/$U/bcachetest.asm
 	$(OBJDUMP) -t $@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $(BUILD)/$U/bcachetest.sym
 
@@ -231,21 +242,21 @@ $(BUILD)/$U/_vfsd: $(VFSD_OBJS) $(ULIB) $(USER_LD)
 	$(OBJDUMP) -S $@ > $(BUILD)/$U/vfsd.asm
 	$(OBJDUMP) -t $@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $(BUILD)/$U/vfsd.sym
 
-$(BUILD)/$U/_xv6fsd: $(BUILD)/$U/xv6fsd.o $(BUILD)/$U/xv6fs_log.o $(FS_SERVER_LIB) $(BCACHE_LIB) $(ULIB) $(USER_LD)
+$(BUILD)/$U/_xv6fsd: $(BUILD)/$U/srv/xv6fsd.o $(BUILD)/$U/srv/xv6fs_log.o $(FS_SERVER_LIB) $(BCACHE_LIB) $(ULIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(LD) $(LDFLAGS) -T $(USER_LD) -o $@ $(BUILD)/$U/xv6fsd.o $(BUILD)/$U/xv6fs_log.o $(FS_SERVER_LIB) $(BCACHE_LIB) $(ULIB)
+	$(LD) $(LDFLAGS) -T $(USER_LD) -o $@ $(BUILD)/$U/srv/xv6fsd.o $(BUILD)/$U/srv/xv6fs_log.o $(FS_SERVER_LIB) $(BCACHE_LIB) $(ULIB)
 	$(OBJDUMP) -S $@ > $(BUILD)/$U/xv6fsd.asm
 	$(OBJDUMP) -t $@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $(BUILD)/$U/xv6fsd.sym
 
-$(BUILD)/$U/_ext2d: $(BUILD)/$U/ext2d.o $(FS_SERVER_LIB) $(BCACHE_LIB) $(ULIB) $(USER_LD)
+$(BUILD)/$U/_ext2d: $(BUILD)/$U/srv/ext2d.o $(FS_SERVER_LIB) $(BCACHE_LIB) $(ULIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(LD) $(LDFLAGS) -T $(USER_LD) -o $@ $(BUILD)/$U/ext2d.o $(FS_SERVER_LIB) $(BCACHE_LIB) $(ULIB)
+	$(LD) $(LDFLAGS) -T $(USER_LD) -o $@ $(BUILD)/$U/srv/ext2d.o $(FS_SERVER_LIB) $(BCACHE_LIB) $(ULIB)
 	$(OBJDUMP) -S $@ > $(BUILD)/$U/ext2d.asm
 	$(OBJDUMP) -t $@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $(BUILD)/$U/ext2d.sym
 
-$(BUILD)/$U/_fat32d: $(BUILD)/$U/fat32d.o $(FS_SERVER_LIB) $(BCACHE_LIB) $(ULIB) $(USER_LD)
+$(BUILD)/$U/_fat32d: $(BUILD)/$U/srv/fat32d.o $(FS_SERVER_LIB) $(BCACHE_LIB) $(ULIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(LD) $(LDFLAGS) -T $(USER_LD) -o $@ $(BUILD)/$U/fat32d.o $(FS_SERVER_LIB) $(BCACHE_LIB) $(ULIB)
+	$(LD) $(LDFLAGS) -T $(USER_LD) -o $@ $(BUILD)/$U/srv/fat32d.o $(FS_SERVER_LIB) $(BCACHE_LIB) $(ULIB)
 	$(OBJDUMP) -S $@ > $(BUILD)/$U/fat32d.asm
 	$(OBJDUMP) -t $@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $(BUILD)/$U/fat32d.sym
 
@@ -362,7 +373,7 @@ $(FSIMG): $(MKFS) README hello.c tests/cmds.sh tests/hello.c $(BUILD)/tests/test
 	cat $(EXT2IMG) >> $@
 	cat $(FAT32IMG) >> $@
 
--include $(BUILD)/kernel/*/*.d $(BUILD)/kernel/arch/*/*.d $(BUILD)/user/*.d $(BUILD)/kernel/*.d
+-include $(BUILD)/kernel/*/*.d $(BUILD)/kernel/arch/*/*.d $(BUILD)/user/*/*.d $(BUILD)/kernel/*.d
 
 clean:
 	rm -rf $(BUILD)
@@ -372,7 +383,7 @@ clean:
 	$K/kernel fs.img ext2.img fat32.img .arch-* .gdbinit \
 	mkfs/mkfs mkfs/mkfat32 \
 	tests/test1 tests/test2 tests/hello \
-	$U/usys.S $U/_*
+	$U/lib/usys.S $U/usys.S $U/_*
 
 clean-all: clean
 	rm -rf ../build
