@@ -9,11 +9,6 @@
 #include "user/user.h"
 #include "user/bcache.h"
 
-// Static staging buffer for multi-block batched IPC transfers (kept out of
-// user stacks; all FS services using bcache are single-threaded).
-static uchar bcache_io_stage[BLK_MAX_IO_BLOCKS * BLK_BSIZE];
-static struct bbuf *bcache_flush_list[128];
-
 static void
 list_unlink(struct bbuf *b)
 {
@@ -107,7 +102,7 @@ bcache_do_io(struct bcache *bc, uint64 blockno, uchar *buf, int is_write)
 static int
 bcache_init_common(struct bcache *bc, struct bbuf *bufs, uint nbufs)
 {
-  if(bc == 0 || bufs == 0 || nbufs == 0)
+  if(bc == 0 || bufs == 0 || nbufs == 0 || nbufs > BCACHE_MAX_BUFS)
     return -1;
 
   memset(bc, 0, sizeof(*bc));
@@ -246,50 +241,50 @@ bcache_flush(struct bcache *bc)
 
   for(;;){
     uint n = 0;
-    for(uint i = 0; i < bc->nbufs && n < 128U; i++){
+    for(uint i = 0; i < bc->nbufs && n < BCACHE_MAX_BUFS; i++){
       if(bc->bufs[i].dirty)
-        bcache_flush_list[n++] = &bc->bufs[i];
+        bc->flush_list[n++] = &bc->bufs[i];
     }
     if(n == 0)
       break;
 
     // Insertion sort dirty pointers by ascending blockno for contiguous batching.
     for(uint i = 1; i < n; i++){
-      struct bbuf *key = bcache_flush_list[i];
+      struct bbuf *key = bc->flush_list[i];
       uint j = i;
-      while(j > 0 && bcache_flush_list[j - 1]->blockno > key->blockno){
-        bcache_flush_list[j] = bcache_flush_list[j - 1];
+      while(j > 0 && bc->flush_list[j - 1]->blockno > key->blockno){
+        bc->flush_list[j] = bc->flush_list[j - 1];
         j--;
       }
-      bcache_flush_list[j] = key;
+      bc->flush_list[j] = key;
     }
 
     for(uint i = 0; i < n; ){
       uint run = 1;
-      uint64 start_blk = bcache_flush_list[i]->blockno;
+      uint64 start_blk = bc->flush_list[i]->blockno;
       while(i + run < n && run < BLK_MAX_IO_BLOCKS &&
-            bcache_flush_list[i + run]->blockno == start_blk + run)
+            bc->flush_list[i + run]->blockno == start_blk + run)
         run++;
 
       int rc;
       if(run == 1){
-        rc = bcache_do_io(bc, start_blk, bcache_flush_list[i]->data, 1);
+        rc = bcache_do_io(bc, start_blk, bc->flush_list[i]->data, 1);
       } else {
         for(uint k = 0; k < run; k++)
-          memmove(bcache_io_stage + k * BLK_BSIZE,
-                  bcache_flush_list[i + k]->data, BLK_BSIZE);
-        rc = bcache_do_io_batch(bc, start_blk, run, bcache_io_stage, 1);
+          memmove(bc->io_stage + k * BLK_BSIZE,
+                  bc->flush_list[i + k]->data, BLK_BSIZE);
+        rc = bcache_do_io_batch(bc, start_blk, run, bc->io_stage, 1);
       }
 
       if(rc < 0){
         for(uint k = 0; k < run; k++)
-          bcache_flush_list[i + k]->valid = 0;
+          bc->flush_list[i + k]->valid = 0;
         return -1;
       }
 
       for(uint k = 0; k < run; k++){
-        bcache_flush_list[i + k]->valid = 1;
-        bcache_flush_list[i + k]->dirty = 0;
+        bc->flush_list[i + k]->valid = 1;
+        bc->flush_list[i + k]->dirty = 0;
       }
       bc->writes += run;
       flushed_any = 1;

@@ -12,11 +12,13 @@
 #define MOCK_BLOCKS 16U
 #define CACHE_SLOTS 4U
 
-// Keep all large buffers in .bss (user stacks are 4 KiB).
-static uchar        g_disk[MOCK_BLOCKS][BLK_BSIZE];
-static struct bbuf  g_bufs[CACHE_SLOTS];
-static uchar        g_wbuf[4096];
-static uchar        g_rbuf[4096];
+// Keep all large buffers and bcache instances in .bss (off user stacks).
+static uchar         g_disk[MOCK_BLOCKS][BLK_BSIZE];
+static struct bbuf   g_bufs[CACHE_SLOTS];
+static struct bcache bc;
+static struct bcache bad_bc;
+static uchar         g_wbuf[4096];
+static uchar         g_rbuf[4096];
 
 struct mock_dev {
   uchar (*disk)[BLK_BSIZE];
@@ -91,7 +93,6 @@ mock_io(void *ctx, uint64 blockno, uchar *buf, int is_write)
 static void
 test_invalid_args(void)
 {
-  struct bcache bc;
   struct mock_dev dev;
   reset_mock_disk(&dev);
 
@@ -101,6 +102,10 @@ test_invalid_args(void)
     fail("init accepted null bufs");
   if(bcache_init(&bc, g_bufs, 0, 0) != -1)
     fail("init accepted zero nbufs");
+  if(bcache_init(&bc, g_bufs, BCACHE_MAX_BUFS + 1, 0) != -1)
+    fail("init accepted nbufs > BCACHE_MAX_BUFS");
+  if(bcache_init_ops(&bc, g_bufs, BCACHE_MAX_BUFS + 1, mock_io, &dev) != -1)
+    fail("init_ops accepted nbufs > BCACHE_MAX_BUFS");
   if(bcache_init(&bc, g_bufs, CACHE_SLOTS, -1) != -1)
     fail("init accepted negative blk_cap");
   if(bcache_init_ops(&bc, g_bufs, CACHE_SLOTS, 0, 0) != -1)
@@ -150,7 +155,6 @@ test_invalid_args(void)
 static void
 test_lru_and_hits(void)
 {
-  struct bcache bc;
   struct mock_dev dev;
   reset_mock_disk(&dev);
 
@@ -212,7 +216,6 @@ test_lru_and_hits(void)
 static void
 test_write_pin_exhaustion(void)
 {
-  struct bcache bc;
   struct mock_dev dev;
   reset_mock_disk(&dev);
 
@@ -313,7 +316,6 @@ test_write_pin_exhaustion(void)
 static void
 test_io_errors_no_leak(void)
 {
-  struct bcache bc;
   struct mock_dev dev;
   reset_mock_disk(&dev);
 
@@ -379,7 +381,6 @@ test_io_errors_no_leak(void)
 static void
 test_byte_range_helpers(void)
 {
-  struct bcache bc;
   struct mock_dev dev;
   reset_mock_disk(&dev);
 
@@ -590,7 +591,6 @@ test_ipc_backend(void)
   ipc_close(boot_srv);
 
   // Unbadged (badge == 0) CAP_W must be rejected for disk I/O.
-  struct bcache bad_bc;
   if(bcache_init(&bad_bc, g_bufs, CACHE_SLOTS, unbadged_cap) != 0)
     fail("unbadged bcache_init failed");
   if(bcache_read(&bad_bc, 0) != 0)
@@ -598,8 +598,6 @@ test_ipc_backend(void)
   ipc_close(unbadged_cap);
 
   // Parent acts as FS service using bcache_init(..., cli_cap).
-
-  struct bcache bc;
   if(bcache_init(&bc, g_bufs, CACHE_SLOTS, cli_cap) != 0)
     fail("ipc bcache_init failed");
 
@@ -734,7 +732,6 @@ test_ipc_backend(void)
 static void
 test_dirty_flush_and_eviction(void)
 {
-  struct bcache bc;
   struct mock_dev dev;
   reset_mock_disk(&dev);
 

@@ -20,6 +20,8 @@
 #include "kernel/types.h"
 #include "abi/blk_abi.h"
 
+#define BCACHE_MAX_BUFS 128U
+
 struct bbuf {
   int          valid;           // 1 if data[] holds valid block contents
   int          dirty;           // 1 if data[] has uncommitted modifications
@@ -45,6 +47,8 @@ struct bcache {
   uint64        writes;         // Backend block writes completed
   uint64        flushes;        // bcache_flush() calls that wrote dirty blocks
   uint64        batch_ios;      // Multi-block (>1) backend IPCs completed
+  uchar         io_stage[BLK_MAX_IO_BLOCKS * BLK_BSIZE];
+  struct bbuf  *flush_list[BCACHE_MAX_BUFS];
 };
 
 // Initialize a block cache backed by a block driver IPC capability (CAP_W).
