@@ -25,17 +25,18 @@ Each component retains its original copyright and license notice.
    - License: MIT / xv6-derived (Copyright 2006-2020 Frans Kaashoek, Robert
      Morris, and Russ Cox; LoongArch port referencing Prof. Zhang Fuxin's
      initial version)
-   - Scope: Base LoongArch64 boot, trap, TLB, APIC/EXTIOI, and VM files under
-     src/kernel/arch/loongarch/, extensively modified by xv6-vfs-hal and
-     OS_proj7-dev.
+   - Scope: Base LoongArch64 boot, trap, TLB, APIC/EXTIOI, VM, and linker files
+     under src/kernel/arch/loongarch/ and src/user/lib/user_loongarch.ld,
+     extensively modified by xv6-vfs-hal and OS_proj7-dev.
 
 4. xv6-extend-vfs Official VFS Test Cases
    - Upstream: https://github.com/yanjun-wen/xv6-extend-vfs
    - Pinned Commit: 21a6ac6805e3f7309da5576423eb4feb0efc8566 (2026-02-10)
    - License: GNU General Public License v3.0 (GPL-3.0-only; see
      LICENSES/GPL-3.0-only.txt)
-   - Scope: Standalone user-space test cases src/user/test1.c, src/user/test2.c,
-     src/tests/hello.c, and src/tests/cmds.sh (see tests/VFS_TESTS_PIN.txt).
+   - Scope: Standalone user-space test cases src/user/tests/test1.c,
+     src/user/tests/test2.c, src/tests/hello.c, and src/tests/cmds.sh (see
+     tests/VFS_TESTS_PIN.txt).
 
 5. Web Teaching Console Dependencies (web/package.json)
    - Runtime & build-time npm packages installed via npm (not vendored in git):

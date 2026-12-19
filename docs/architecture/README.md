@@ -75,10 +75,10 @@ flowchart TB
   - **纯控制面工厂与唯一 `CAP_R`**：`ipc_ep_create()` 返回纯控制面句柄 `CAP_GRANT_R | CAP_GRANT_W`（仅计入 `ep->refcnt` 保住端点槽位跨重启不释放，不占用接收者、`send_refs` 或代次级内核源计数 `ksources_refs`）；每个端点全系统同一时刻最多只允许存在 **1 个** `CAP_R`（绑定唯一 `ep->receiver` 与全局单调递增的 `ep->receiver_epoch`，有剩余 `CAP_R` 时重复签发返回 `EIPC_BUSY`），在唯一 `CAP_R` 关闭或接收进程执行 `kexec()` 切换镜像时立即清空/推进 `receiver_epoch`、归零代次级 `ksources_refs`、清理旧 `BLOCKED_REPLY` 与定向 `ipc_kcall` 并解绑硬件中断路由（`proc_hook` 与 `exec_bind` 无需跨层回调、凭 `EIPC_DEAD` / `!ipc_ep_epoch_alive` 被动回收），彻底杜绝跨服务重启的 ABA 串台；
   - **数据面正交与 Badge 单调性**：`CAP_W` 对应同步阻塞发送/调用，`CAP_N` 仅允许非阻塞 `ipc_notify`（均计入 `send_refs`，下层向上层仅持 `CAP_N` 物理杜绝上行同步阻塞成环）；`CAP_R` 与 `CAP_GRANT_R` 强制 `badge == 0`，仅 `badge == 0` 的 `CAP_GRANT_W` 可盖上新身份戳，已带非零 `badge` 的句柄严禁改戳；
   - **`fork()` 最小权限继承与显式 `ipc_grant_cap` 注入**：`fork()` 仅复制纯数据面发送/通知能力（`CAP_W` / `CAP_N`）并继承父进程当前 `topo_tier`（`topo_tier` 一旦非零终生不可修改，且系统服务段 `100..255` 仅允许 `init` 一次性设定），`CAP_R` 与 `CAP_GRANT_R` / `CAP_GRANT_W` 一律不跨 `fork()` 继承；跨进程能力授予采用调用方显式 opt-in 机制（`ipc_call_caps` 声明接收配额 + 服务端 `ipc_grant_cap` 派生注入，并显式拒绝非可中断 `ipc_kcall`），内核不维护任何静态业务服务端点表。
-- **消息分离、无限制延迟应答与循环合并**：请求与应答拆分为独立固定宽度结构（无字段语义重载）；单线程或异步事件驱动服务（如 `vfsd`、`consoled`、`virtio_diskd`）借助基于调用方索引的 `rcvid` 支持任意并发调用方的乱序/延迟应答；全部常驻服务通过共享头文件 `src/user/ipc_loop.h` 将同步/异步应答与下次接收合并为单次 `ipc_reply_recv` 陷入，压缩高频多跳 IPC 陷入开销。
+- **消息分离、无限制延迟应答与循环合并**：请求与应答拆分为独立固定宽度结构（无字段语义重载）；单线程或异步事件驱动服务（如 `vfsd`、`consoled`、`virtio_diskd`）借助基于调用方索引的 `rcvid` 支持任意并发调用方的乱序/延迟应答；全部常驻服务通过共享头文件 `src/user/lib/ipc_loop.h` 将同步/异步应答与下次接收合并为单次 `ipc_reply_recv` 陷入，压缩高频多跳 IPC 陷入开销。
 - **数据面策略（明确不采用 `ipc_forward`）**：
   - 小标量与元数据结果直接走应答内联词返回；
-  - 变长缓冲区采用**随调用多槽内存授权（`ipc_call_grant` / `ipc_kcall_grant` + `ipc_grant_copy`）**，仅在直接调用对之间当次有效且不暴露调用方原始虚地址，由内核共享用户虚存模块 `src/kernel/uvm.c` 结合 `vmfault_proc` / COW 跨页表直接搬运（支持直接拷入/拷出驱动 `pmem_alloc` 物理页，零额外弹跳拷贝），拒绝 `DEV_MMIO_BASE+` 越界访问，并通过页表钉住防护并发 `kill` 悬空；
+  - 变长缓冲区采用**随调用多槽内存授权（`ipc_call_grant` / `ipc_kcall_grant` + `ipc_grant_copy`）**，仅在直接调用对之间当次有效且不暴露调用方原始虚地址，由内核共享用户虚存模块 `src/kernel/mm/uvm.c` 结合 `vmfault_proc` / COW 跨页表直接搬运（支持直接拷入/拷出驱动 `pmem_alloc` 物理页，零额外弹跳拷贝），拒绝 `DEV_MMIO_BASE+` 越界访问，并通过页表钉住防护并发 `kill` 悬空；
   - 明确放弃跨服务尾调用转发 `ipc_forward`，保证上层服务始终掌握真实返回字节数、文件偏移推进与挂载引用生命周期。
 
 ### 3. 全用户态 VFS、命名空间与进程生命周期协同
@@ -87,7 +87,7 @@ flowchart TB
 - **身份认证与生命周期同步**：内核在 IPC 请求中自动盖戳不可伪造的 `sender_pid`；通过受 `PFLAG_SERVICE` 与唯一 `CAP_R` 接收权门控的通用多订阅者同步生命周期 Hook（`proc_hook_register` / `proc_hook_unregister`，按 `(ep, receiver_epoch)` 挂载 `ksources_refs` 并被动发现过期，不维护独立 `owner_pid`，投递 `PROC_HOOK_FORK` 与 `PROC_HOOK_EXIT`），保证 `fork` 时的 FD / `cwd` 继承以及正常/异常退出时的句柄、管道唤醒与 `vnode` 引用回收无竞态且不可被 `kill` 静默跳过。
 
 ### 4. 三大独立文件系统服务与私有 `bcache` 库
-- **三进程故障与地址空间隔离**：`xv6fs`、`ext2`、`FAT32` 分别运行在独立的非特权服务进程 `xv6fsd`、`ext2d`、`fat32d` 中，各自静态链接同一份用户态 LRU 块缓存库（`src/user/bcache.c`），运行时地址空间与缓存实例完全隔离，不设全局共享 `bcache` 服务瓶颈；`xv6fsd` 在用户态完整保留物理重做日志（`xv6fs_log.c` WAL）与启动/重挂载崩溃恢复语义。
+- **三进程故障与地址空间隔离**：`xv6fs`、`ext2`、`FAT32` 分别运行在独立的非特权服务进程 `xv6fsd`、`ext2d`、`fat32d` 中，各自静态链接同一份用户态 LRU 块缓存库（`src/user/lib/bcache.c`），运行时地址空间与缓存实例完全隔离，不设全局共享 `bcache` 服务瓶颈；`xv6fsd` 在用户态完整保留物理重做日志（`xv6fs_log.c` WAL）与启动/重挂载崩溃恢复语义。
 - **统一后端协议与精确 `nlookup` 契约（`src/abi/fs_abi.h`）**：`vfsd` 与三套后端通过统一的 14 个 `FS_OP_*` 操作码通信；采用类 FUSE 的精确 `nlookup` 引用计数模型（`FS_OP_MOUNT` / `LOOKUP` / `CREATE` / `MKNOD` 递增后端 `vfs_refs`，`vfsd` 淘汰 `vnode` 时批量发送 `FS_OP_FORGET(inum, nlookup)`），既严格保留 POSIX “打开后 `unlink` 仍可读写、最后关闭后再回收磁盘块”与孤儿回收语义，又避免了每次路径查找引发分布式引用计数抖动。
 - **基于能力 `badge` 的跨 `vfsd` 重启会话重建与孤儿回收**：`init` 每次启动或重启 `vfsd` 时，为其访问 `xv6fsd`、`ext2d`、`fat32d` 的 `CAP_W` 能力盖上严格单调递增的非零 64 位会话代次 `badge`（`init` 自身的 `PING` 句柄保持 `badge == 0`），三套后端统一按 `client_badge` 执行请求门控与同代重复挂载拒绝；当 `vfsd` 异常退出并由 `init` 重启后，新 `vfsd` 以更大的 `req.badge` 发起 `FS_OP_MOUNT` 时，`xv6fsd` 重放 WAL 并执行 `xv6_ireclaim()`，`ext2d` 与 `fat32d` 则在重建缓存前主动遍历旧内存表回收原 `vfsd` 崩溃前持有的“已 `unlink` 但未关闭（`nlink == 0`）”孤儿 inode/数据块与 FAT 簇链（由 `vfsrecovertest` 验证）。
 
@@ -112,7 +112,7 @@ flowchart TB
 - **双架构自动化故障注入回归**：已将 `microkernel` / `loongarch_microkernel` 套件纳入顶层 `Makefile`、`tests/run_all.sh` 与 CI，串行覆盖 `ipctest`、`fdtest`、`constest`、`bcachetest`、`vfsrecovertest` 及连续两轮幂等 `svcrecovertest`（基于 `SYS_findpid` 动态定位服务 PID 并反复注入崩溃，验证全部 7 个核心常驻服务 `ext2d` / `fat32d` / `consoled` / `uartd` / `virtio_diskd` / `xv6fsd` / `vfsd` 的全链路隔离与自愈）。
 
 ### 8. 双架构底层基线、头文件分层与静态洁净门禁
-- **清晰的源码与参数边界**：跨层协议头统一归位至 `src/abi/*_abi.h`（严禁架构条件编译与硬件物理地址字面量），用户态文件系统类型与配额统一归位至 `src/include/`（`fs_param.h`、`fs.h`、`file.h`、`stat.h`、`fcntl.h`），内核自身资源配额收敛于 `src/kernel/param.h`；`src/Makefile` 在打包 `fs.img` 与 `initramfs` 前自动对用户态 ELF 执行 `strip` 以控制磁盘与引导镜像体积。
+- **清晰的源码与参数边界**：跨层协议头统一归位至 `src/abi/*_abi.h`（严禁架构条件编译与硬件物理地址字面量），用户态文件系统类型与配额统一归位至 `src/include/`（`fs_param.h`、`fs.h`、`file.h`、`stat.h`、`fcntl.h`），内核自身资源配额收敛于 `src/kernel/include/param.h`；`src/Makefile` 在打包 `fs.img` 与 `initramfs` 前自动对用户态 ELF 执行 `strip` 以控制磁盘与引导镜像体积。
 - **双架构一致机制、静态门禁与全量回归**：COW 物理页引用计数、多核 SMP 引导（含 LoongArch64 副核在线探测与 IPI 启动）、逻辑时钟（10 Hz）、MMIO 非缓存映射、双架构 TLB 刷新内存屏障、`volatile` PLIC 访问及 LS7A 边沿/电平中断防丢失已在双架构对齐；`.github/scripts/check_repo.py` 自动对内核 IPC 头文件纯洁性、共享 ABI 平台无关性以及 **全部 8/8 类内核 ELF 禁用符号**（`ext2`、`fat32`、`vfs`、`xv6fs`、`bio`、`log`、`virtio`、`uart/console`）执行强门禁检查；顶层 `make verify-all` 覆盖 **24 项双架构 QEMU 套件（12 套件 × 2 架构）+ 双架构全量 `usertests`**，配合双架构 `test-xv6.py crash` 持续回归。
 - **洁净基线锚点**：原始仓库基线的 57 项缺陷与后续微内核首轮深度审计（`2e9222b`）的 20 项问题均已完成闭环修复，历史记录与双架构工程红线见 [基线缺陷清单](../baseline/bugs.md)、[工程陷阱手册](../baseline/traps.md) 与 [微内核审计归档](../audit/2e9222b_audit.md)。
 
@@ -141,9 +141,9 @@ flowchart TB
   - 本队（`OS_proj7-dev` / `xv6-microkernel`）及基线团队新增/修改源码遵循 **BSD-2-Clause**（见 [LICENSE](../../LICENSE) 与 [BSD-2-Clause.txt](../../LICENSES/BSD-2-Clause.txt)）；
   - 设计文档、基线审计与 AI 提示词记录遵循 **CC-BY-SA-4.0**（见 [CC-BY-SA-4.0.txt](../../LICENSES/CC-BY-SA-4.0.txt)）。
 - **上游基线与第三方源码来源**：
-  1. **MIT `xv6-riscv` rev5**：https://github.com/mit-pdos/xv6-riscv/releases/tag/xv6-riscv-rev5 （`MIT`，见 [src/LICENSE](../../src/LICENSE)）；`src/user/cowtest.c` 衍生自 MIT xv6-riscv labs 并适配双架构；
+  1. **MIT `xv6-riscv` rev5**：https://github.com/mit-pdos/xv6-riscv/releases/tag/xv6-riscv-rev5 （`MIT`，见 [src/LICENSE](../../src/LICENSE)）；`src/user/tests/cowtest.c` 衍生自 MIT xv6-riscv labs 并适配双架构；
   2. **2026 北航扩展版（"颜值爆表"团队 `xv6-vfs-hal`）**：https://gitlab.eduxiji.net/educg-group-48534-3136859/T2026100069911110-2748 （代码 `BSD-2-Clause`，文档 `CC-BY-SA-4.0`），提供 VFS/ext2/FAT32/块层/HAL、测试编排与 Web 教学控制台基线；
-  3. **`xv6-loongarch-exp`**：https://github.com/SKT-CPUOS/xv6-loongarch-exp （`MIT` / xv6 衍生），为 `src/kernel/arch/loongarch/` 移植层提供初始基础并经基线与本队重构；
-  4. **`yanjun-wen/xv6-extend-vfs` 官方测例**：https://github.com/yanjun-wen/xv6-extend-vfs （commit `21a6ac6805e3f7309da5576423eb4feb0efc8566`，`GPL-3.0-only`，见 [GPL-3.0-only.txt](../../LICENSES/GPL-3.0-only.txt) 与 [VFS_TESTS_PIN.txt](../../tests/VFS_TESTS_PIN.txt)），包含独立用户态测试源码 `src/user/test1.c`、`src/user/test2.c`、`src/tests/hello.c` 与脚本 `src/tests/cmds.sh`。
+  3. **`xv6-loongarch-exp`**：https://github.com/SKT-CPUOS/xv6-loongarch-exp （`MIT` / xv6 衍生），为 `src/kernel/arch/loongarch/` 与 `src/user/lib/user_loongarch.ld` 移植层提供初始基础并经基线与本队重构；
+  4. **`yanjun-wen/xv6-extend-vfs` 官方测例**：https://github.com/yanjun-wen/xv6-extend-vfs （commit `21a6ac6805e3f7309da5576423eb4feb0efc8566`，`GPL-3.0-only`，见 [GPL-3.0-only.txt](../../LICENSES/GPL-3.0-only.txt) 与 [VFS_TESTS_PIN.txt](../../tests/VFS_TESTS_PIN.txt)），包含独立用户态测试源码 `src/user/tests/test1.c`、`src/user/tests/test2.c`、`src/tests/hello.c` 与脚本 `src/tests/cmds.sh`。
 
 完整逐文件来源与许可证清单见 [开源许可证与第三方源码合规说明](../compliance.md) 及仓库根目录 [NOTICE](../../NOTICE)。

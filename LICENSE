@@ -39,13 +39,14 @@ Multi-License and Third-Party Origin Notice
    under the BSD-2-Clause License (Copyright (c) 2026, the xv6-vfs-hal project team).
 
 3. LoongArch64 architecture port:
-   Files under src/kernel/arch/loongarch/ (except team-authored hal.c and
-   virtio_pci.c) are derived from xv6-loongarch-exp
+   Files under src/kernel/arch/loongarch/ (except team-authored hal.c) and
+   src/user/lib/user_loongarch.ld are derived from xv6-loongarch-exp
    (https://github.com/SKT-CPUOS/xv6-loongarch-exp, MIT / xv6-derived) and
    extensively modified by xv6-vfs-hal and OS_proj7-dev (BSD-2-Clause).
 
 4. Official VFS evaluation test cases:
-   src/user/test1.c, src/user/test2.c, src/tests/hello.c, and src/tests/cmds.sh
+   src/user/tests/test1.c, src/user/tests/test2.c, src/tests/hello.c, and
+   src/tests/cmds.sh
    are sourced from yanjun-wen/xv6-extend-vfs
    (https://github.com/yanjun-wen/xv6-extend-vfs, pinned at commit
    21a6ac6805e3f7309da5576423eb4feb0efc8566) under the GNU General Public

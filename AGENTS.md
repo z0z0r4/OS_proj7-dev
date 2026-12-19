@@ -34,7 +34,7 @@ If only docs or comments changed, skip Tier 1 and Tier 2 unless requested. Build
 - **Credentials & prompt hygiene**: Never commit `.env*`, private keys, API keys, passwords, or tokens anywhere in the repository, including `docs/AI_prompts/` records and logs.
 - **Privilege & memory boundaries**: Never bypass user/kernel permission checks, `TRAPFRAME`/`MAXVA` address bounds, DMA bus-master quiescence, or privileged RPC authorization to make a test pass.
 - **Destructive commands**: Require explicit user confirmation before destructive operations (`git reset --hard`, `git push --force`, `rm -rf` on tracked or persistent state, or wiping persistent test disk images during failure investigation).
-- **Protected & generated files**: Never hand-edit or commit generated build outputs (`build/`, `*.img`, `*.asm`, `*.sym`, `src/user/usys.S`, `src/.arch-*`); regenerate build artifacts via `make`.
+- **Protected & generated files**: Never hand-edit or commit generated build outputs (`build/`, `*.img`, `*.asm`, `*.sym`, `src/user/lib/usys.S`, `src/.arch-*`); regenerate build artifacts via `make`.
 
 ## Documentation Orientation
 
