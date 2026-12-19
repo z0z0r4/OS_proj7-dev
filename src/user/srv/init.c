@@ -57,7 +57,7 @@ static const int svc_tiers[SVC_COUNT] = {
 
 // Crash-loop protection: if a service restarts more than SVC_MAX_RAPID_RESTARTS
 // times within SVC_RAPID_WINDOW_TICKS, stop restarting and close init's
-// supervisor capability (CAP_W | CAP_GRANT_R | CAP_GRANT_W) on its endpoint.
+// supervisor capability (CAP_GRANT_R | CAP_GRANT_W) on its endpoint.
 // Because CAP_R is globally unique to the live service process (never held by
 // init), ep->receiver clears immediately whenever a service exits, failing
 // callers fast with EIPC_DEAD instead of hanging in sendq.
@@ -241,7 +241,7 @@ reopen_init_stdio(void)
 }
 
 static int
-wait_service_ping(int cli_cap, uint64 ping_op)
+call_service_ping(int cli_cap, uint64 ping_op)
 {
   struct ipc_request_msg req;
   struct ipc_reply_msg resp;
@@ -251,6 +251,17 @@ wait_service_ping(int cli_cap, uint64 ping_op)
   if(ipc_call(cli_cap, &req, &resp) != EIPC_OK || resp.status != 0)
     return -1;
   return 0;
+}
+
+static int
+ping_service(int master_ep, uint64 ping_op)
+{
+  int cli_cap = ipc_cap_mint(master_ep, CAP_W, 0);
+  if(cli_cap < 0)
+    return -1;
+  int rc = call_service_ping(cli_cap, ping_op);
+  ipc_close(cli_cap);
+  return rc;
 }
 
 static int
@@ -410,7 +421,7 @@ launch_uartd(void)
                           DEV_ID_UART0, uart_irq, caps, 2, 0, 0);
   if(pid < 0)
     return -1;
-  if(wait_service_ping(svc_eps[SVC_UART], UART_OP_PING) < 0){
+  if(ping_service(svc_eps[SVC_UART], UART_OP_PING) < 0){
     kill_and_reap_spawn(pid);
     return -1;
   }
@@ -434,7 +445,7 @@ launch_consoled(void)
                           0, 0, caps, 3, 0, 0);
   if(pid < 0)
     return -1;
-  if(wait_service_ping(svc_eps[SVC_CONSOLE], CONSOLE_OP_PING) < 0){
+  if(ping_service(svc_eps[SVC_CONSOLE], CONSOLE_OP_PING) < 0){
     kill_and_reap_spawn(pid);
     return -1;
   }
@@ -458,7 +469,7 @@ launch_virtio_diskd(void)
                           caps, 1, extra, 1);
   if(pid < 0)
     return -1;
-  if(wait_service_ping(svc_eps[SVC_BLK], BLK_OP_PING) < 0){
+  if(ping_service(svc_eps[SVC_BLK], BLK_OP_PING) < 0){
     kill_and_reap_spawn(pid);
     return -1;
   }
@@ -480,7 +491,7 @@ launch_fsd(enum svc_id id, const char *path, const char *name, uint64 vol_badge)
   int pid = spawn_service(path, name, svc_tiers[id], 0, 0, caps, 2, 0, 0);
   if(pid < 0)
     return -1;
-  if(wait_service_ping(svc_eps[id], FS_OP_PING) < 0){
+  if(ping_service(svc_eps[id], FS_OP_PING) < 0){
     kill_and_reap_spawn(pid);
     return -1;
   }
@@ -512,7 +523,7 @@ launch_vfsd(void)
                           0, 0, caps, 5, 0, 0);
   if(pid < 0)
     return -1;
-  if(wait_service_ping(svc_eps[SVC_VFS], VFS_OP_PING) < 0){
+  if(ping_service(svc_eps[SVC_VFS], VFS_OP_PING) < 0){
     kill_and_reap_spawn(pid);
     return -1;
   }
@@ -551,10 +562,11 @@ launch_service_by_id(enum svc_id id)
 // - vfsd is the stateful core FD/namespace server: restarting it restores
 //   init's own console stdio and future shells, while pre-existing FDs held
 //   by already-running user processes are invalidated by design.
-// - Because init retains only CAP_W | CAP_GRANT_R | CAP_GRANT_W (never CAP_R)
-//   on svc_eps[], ep->receiver clears immediately when a service exits and
-//   ep->receiver_epoch advances on restart, waking queued senders with
-//   EIPC_DEAD and invalidating stale kernel bindings without freeing ep.
+// - Because init retains only pure control-plane CAP_GRANT_R | CAP_GRANT_W
+//   (neither CAP_R nor permanent CAP_W) on svc_eps[], ep->receiver clears
+//   immediately when a service exits and ep->receiver_epoch advances on
+//   restart, waking queued senders with EIPC_DEAD and invalidating stale
+//   kernel bindings without freeing ep or pinning data-plane send_refs.
 // - If a service crash-loops or fails to respawn, init closes its retained
 //   supervisor capability so no further restarts occur.
 static int
@@ -685,18 +697,13 @@ bootstrap_core_services(void)
   blk_irq = blk_info.irq;
 
   for(int i = 0; i < SVC_COUNT; i++){
-    int raw = ipc_ep_create();
-    svc_eps[i] = -1;
+    // ipc_ep_create() returns pure control-plane CAP_GRANT_R | CAP_GRANT_W
+    // (ep->receiver == 0, send_refs == 0, grant_w_refs == 1): resident daemons
+    // stay listening across zero-client windows without init pinning CAP_W.
+    svc_eps[i] = ipc_ep_create();
     svc_pids[i] = -1;
     svc_last_restart[i] = 0;
     svc_crash_streak[i] = 0;
-    if(raw < 0)
-      return -1;
-    // ipc_ep_create() returns pure CAP_GRANT_R | CAP_GRANT_W (ep->receiver == 0);
-    // mint CAP_W | CAP_GRANT_R | CAP_GRANT_W so resident daemons keep send_refs > 0
-    // across boot / upstream restarts and init can ping them directly.
-    svc_eps[i] = ipc_cap_mint(raw, CAP_W | CAP_GRANT_R | CAP_GRANT_W, 0);
-    ipc_close(raw);
     if(svc_eps[i] < 0)
       return -1;
   }
@@ -708,7 +715,7 @@ bootstrap_core_services(void)
 
   // Place CAP_VFSD at fixed slot 15 for init and forked user processes.
   int vfs_cli = place_cap_at_slot(svc_eps[SVC_VFS], CAP_W, 0, CAP_VFSD);
-  if(vfs_cli != CAP_VFSD || wait_service_ping(CAP_VFSD, VFS_OP_PING) < 0)
+  if(vfs_cli != CAP_VFSD || call_service_ping(CAP_VFSD, VFS_OP_PING) < 0)
     return -1;
 
   return 0;
