@@ -65,7 +65,7 @@ endif
 
 OBJS = $(addprefix $(BUILD)/, $(ARCH_OBJS) $(COMMON_OBJS))
 KERNEL_OUT = $(BUILD)/$K/kernel
-FSIMG = $(BUILD)/fs.img
+FSIMG ?= $(BUILD)/fs.img
 EXT2IMG = $(BUILD)/ext2.img
 FAT32IMG = $(BUILD)/fat32.img
 MKFS = $(HOST_BUILD)/mkfs
@@ -145,7 +145,7 @@ endif
 
 LDFLAGS = -z max-page-size=4096
 
-.PHONY: kernel/kernel fs.img initramfs.cpio initramfs qemu qemu-gdb clean clean-all print-gdbport check-qemu-version
+.PHONY: kernel/kernel fs.img initramfs.cpio initramfs qemu qemu-prebuilt qemu-gdb clean clean-all print-gdbport check-qemu-version
 
 kernel/kernel: $(KERNEL_OUT)
 
@@ -400,6 +400,11 @@ QEMUOPTS += -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0
 endif
 
 qemu: check-qemu-version $(KERNEL_OUT) $(FSIMG)
+	$(QEMU) $(QEMUOPTS)
+
+qemu-prebuilt:
+	@test -f "$(KERNEL_OUT)" || { echo "ERROR: missing prebuilt kernel $(KERNEL_OUT)" >&2; exit 1; }
+	@test -f "$(FSIMG)" || { echo "ERROR: missing disk image $(FSIMG)" >&2; exit 1; }
 	$(QEMU) $(QEMUOPTS)
 
 .gdbinit: .gdbinit.tmpl-riscv
