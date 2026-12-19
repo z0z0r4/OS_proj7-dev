@@ -663,3 +663,23 @@ vfs_do_umount(int pid, char *path)
   memset(mnt, 0, sizeof(*mnt));
   return (um_rc == 0) ? 0 : -1;
 }
+
+int
+vfs_do_fsck(char *fstype_str, int dev)
+{
+  if(fstype_str == 0 || !vfs_valid_mount_dev(dev))
+    return -1;
+
+  enum fs_type type = vfs_parse_fstype(fstype_str);
+  if(type == FS_NONE || type == FS_XV6 || fs_cap_for(type) < 0)
+    return -1;
+
+  for(int i = 0; i < NMOUNT; i++){
+    struct mount *mnt = &mtable[i];
+    if(mnt->state != MOUNT_FREE &&
+       (mnt->fstype == type || mnt->dev == (uint)dev))
+      return -1;
+  }
+
+  return fs_fsck_volume(type, (uint)dev);
+}

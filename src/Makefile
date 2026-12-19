@@ -286,6 +286,7 @@ UPROGS=\
 	$(BUILD)/$U/_mkdir\
 	$(BUILD)/$U/_mount\
 	$(BUILD)/$U/_umount\
+	$(BUILD)/$U/_fsck\
 	$(BUILD)/$U/_umountstress\
 	$(BUILD)/$U/_rm\
 	$(BUILD)/$U/_sh\

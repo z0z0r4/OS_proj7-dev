@@ -323,6 +323,30 @@ mount(const char *fstype, const char *path, int dev)
   return resp.status;
 }
 
+int
+fsck(const char *fstype, int dev)
+{
+  if(fstype == 0)
+    return -1;
+
+  struct ipc_request_msg req;
+  struct ipc_reply_msg resp;
+  struct ipc_grant grant;
+
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = VFS_OP_FSCK;
+  req.data[0] = (uint64)dev;
+
+  grant.va = (uint64)fstype;
+  grant.len = VFS_MAX_FSTYPE;
+  grant.flags = IPC_GRANT_R;
+
+  if(ipc_call_grant(CAP_VFSD, &req, &resp, &grant, 1) != EIPC_OK)
+    return -1;
+  return resp.status;
+}
+
 //
 // wrapper so that it's OK if main() does not call exit().
 //

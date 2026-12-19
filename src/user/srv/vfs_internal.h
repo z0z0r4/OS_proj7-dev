@@ -223,6 +223,7 @@ int           fs_unlink(struct vnode *dp, const char *name);
 int           fs_link(struct vnode *ip, struct vnode *dp, const char *name);
 int           fs_mount_volume(struct mount *mnt);
 int           fs_unmount_volume(struct mount *mnt);
+int           fs_fsck_volume(enum fs_type fstype, uint dev);
 
 // vfs_dcache.c: Tree-based directory entry cache (dcache)
 void           dcache_init(void);
@@ -257,6 +258,7 @@ int           vfs_unlink_path(int pid, char *path);
 int           vfs_link_path(int pid, char *oldpath, char *newpath);
 int           vfs_do_mount(int pid, char *fstype_str, char *path, int dev);
 int           vfs_do_umount(int pid, char *path);
+int           vfs_do_fsck(char *fstype_str, int dev);
 
 // vfs_fd.c: Process / FD / Pipe / Console pumps & lifecycle hooks
 void             vfs_reply_status(uint64 rcvid, int status, uint64 d0);
