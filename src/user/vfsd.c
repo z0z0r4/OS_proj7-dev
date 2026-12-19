@@ -720,6 +720,12 @@ main(int argc, char *argv[])
   struct ipc_request_msg req;
   while(ipc_loop_next(&vfs_srv_loop, &req) == EIPC_OK){
     if(req.tag == IPC_TAG_NOTIFY){
+      if(req.notify & VFS_NOTIFY_ROOT_DOWN)
+        vfs_notify_fs_down(FS_XV6);
+      if(req.notify & VFS_NOTIFY_EXT2_DOWN)
+        vfs_notify_fs_down(FS_EXT2);
+      if(req.notify & VFS_NOTIFY_FAT32_DOWN)
+        vfs_notify_fs_down(FS_FAT32);
       if(req.notify & VFS_NOTIFY_ROOT_RESTART)
         (void)vfs_remount_root();
       if(req.notify & VFS_NOTIFY_CONSOLE_RX)

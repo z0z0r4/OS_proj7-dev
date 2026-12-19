@@ -153,7 +153,8 @@ d_kill_leaf_cascade(struct dentry *victim, int send_forget, int keep_within_budg
 
     int attached = (parent->d_sib_pprev != 0) ||
                    ((parent->d_flags & DFLAGS_ROOT) != 0);
-    if(!attached || !d_mount_live(parent) || !keep_within_budget){
+    if(!attached || (parent->d_flags & DFLAGS_UNBACKED) != 0 ||
+       !d_mount_live(parent) || !keep_within_budget){
       cur = parent;
       continue;
     }
@@ -235,7 +236,7 @@ dput_ext(struct dentry *d, int send_forget)
       return;
 
     int attached = (d->d_sib_pprev != 0) || ((d->d_flags & DFLAGS_ROOT) != 0);
-    if(!attached || !d_mount_live(d)){
+    if(!attached || (d->d_flags & DFLAGS_UNBACKED) != 0 || !d_mount_live(d)){
       struct dentry *parent = d_detach_parent_edge(d);
       struct vnode *vp = d->d_vnode;
       memset(d, 0, sizeof(*d));
@@ -349,7 +350,7 @@ d_add(struct dentry *parent, const char *name, uint len, struct vnode *vp)
 }
 
 void
-d_drop(struct dentry *d)
+d_drop_ext(struct dentry *d, int send_forget)
 {
   if(d == 0 || !d->d_valid)
     return;
@@ -362,11 +363,17 @@ d_drop(struct dentry *d)
     struct vnode *vp = d->d_vnode;
     memset(d, 0, sizeof(*d));
     if(vp != 0)
-      vput_ext(vp, 1);
+      vput_ext(vp, send_forget);
   }
 
   if(old_parent != 0)
-    dput(old_parent);
+    dput_ext(old_parent, send_forget);
+}
+
+void
+d_drop(struct dentry *d)
+{
+  d_drop_ext(d, 1);
 }
 
 void

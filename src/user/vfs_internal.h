@@ -235,12 +235,14 @@ struct dentry *dget(struct dentry *d);
 void           dput(struct dentry *d);
 void           dput_ext(struct dentry *d, int send_forget);
 void           d_drop(struct dentry *d);
+void           d_drop_ext(struct dentry *d, int send_forget);
 void           d_reparent(struct dentry *child, struct dentry *new_parent);
 int            d_shrink_mount(struct mount *mnt, int send_forget);
 int            d_subtree_has_mount(const struct dentry *root);
 
 // vfs_mount.c: Mount table & pathname resolution
-void           vfs_mark_root_stale(void);
+void           vfs_mark_mount_dead(struct mount *mnt);
+void           vfs_notify_fs_down(enum fs_type fstype);
 int            vfs_remount_root(void);
 int            vfs_mount_root(void);
 struct dentry *vfs_root_dentry(void);

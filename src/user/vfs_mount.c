@@ -21,20 +21,92 @@ vfs_parse_fstype(const char *fstype)
 }
 
 void
-vfs_mark_root_stale(void)
+vfs_mark_mount_dead(struct mount *mnt)
 {
-  struct mount *root = &mtable[0];
-  if(root->state == MOUNT_FREE)
+  if(mnt == 0 || mnt->state == MOUNT_FREE)
     return;
-  (void)d_shrink_mount(root, 0);
-  struct dentry *old_root = root->root;
-  root->root = 0;
-  root->state = MOUNT_FREE;
-  root->gen = ++mount_gen_seq;
-  if(old_root != 0){
-    d_drop(old_root);
-    dput_ext(old_root, 0);
+  mnt->dead = 1;
+  (void)d_shrink_mount(mnt, 0);
+}
+
+void
+vfs_notify_fs_down(enum fs_type fstype)
+{
+  if(fstype <= FS_NONE || fstype >= FS_MAX)
+    return;
+  for(int i = 0; i < NMOUNT; i++){
+    if(mtable[i].state != MOUNT_FREE && mtable[i].fstype == fstype)
+      vfs_mark_mount_dead(&mtable[i]);
   }
+}
+
+static void
+vfs_migrate_root_skeletons(struct mount *root, struct dentry *old_root,
+                           struct dentry *new_root)
+{
+  if(old_root == 0)
+    return;
+
+  // Iteratively drop all non-mountpoint leaf subtrees on root (such as stale
+  // non-root process cwds), leaving only chains that anchor active submounts.
+  int dropped;
+  do {
+    dropped = 0;
+    for(int i = 0; i < NDENTRY; i++){
+      struct dentry *d = &dtable[i];
+      if(d->d_valid && d->d_mnt == root &&
+         d != old_root && d != new_root &&
+         d->d_sib_pprev != 0 && d->d_children == 0 &&
+         (d->d_mounted == 0 || d->d_mounted->state == MOUNT_FREE)){
+        d_drop_ext(d, 0);
+        dropped = 1;
+      }
+    }
+  } while(dropped);
+
+  while(old_root->d_children != 0)
+    d_reparent(old_root->d_children, new_root);
+
+  // Rebind migrated submount skeleton directories top-down on the restarted
+  // root filesystem; fall back to DFLAGS_UNBACKED if WAL recovery rolled a
+  // directory back on disk so active child mounts remain reachable/unmountable.
+  struct dentry *cur = new_root->d_children;
+  while(cur != 0){
+    struct vnode *old_vp = cur->d_vnode;
+    cur->d_vnode = 0;
+    if(old_vp != 0)
+      vput_ext(old_vp, 0);
+
+    struct dentry *par = cur->d_parent;
+    struct vnode *fresh_vp = 0;
+    if(par != 0 && !(par->d_flags & DFLAGS_UNBACKED) &&
+       par->d_vnode != 0 && par->d_vnode->type == T_DIR){
+      fresh_vp = fs_lookup(par->d_vnode, cur->d_name);
+    }
+    if(fresh_vp != 0 && fresh_vp->type == T_DIR){
+      cur->d_vnode = fresh_vp;
+      cur->d_flags &= (uint8)~DFLAGS_UNBACKED;
+    } else {
+      if(fresh_vp != 0)
+        vput(fresh_vp);
+      cur->d_vnode = 0;
+      cur->d_flags |= DFLAGS_UNBACKED;
+    }
+    cur->d_mnt_gen = root->gen;
+
+    if(cur->d_children != 0){
+      cur = cur->d_children;
+      continue;
+    }
+    while(cur != new_root && cur->d_sib_next == 0)
+      cur = cur->d_parent;
+    if(cur == new_root)
+      break;
+    cur = cur->d_sib_next;
+  }
+
+  d_drop_ext(old_root, 0);
+  dput_ext(old_root, 0);
 }
 
 int
@@ -53,15 +125,16 @@ vfs_remount_root(void)
   req.data[0] = (uint64)ROOTDEV;
 
   if(ipc_call(cap, &req, &rep) != EIPC_OK){
-    vfs_mark_root_stale();
+    vfs_mark_mount_dead(root);
     return -1;
   }
   if(rep.status == FS_ERR_BUSY &&
-     root->state == MOUNTED && !root->dead && root->root != 0){
+     root->state == MOUNTED && root->root != 0){
+    root->dead = 0;
     return 0;
   }
   if(rep.status != 0){
-    vfs_mark_root_stale();
+    vfs_mark_mount_dead(root);
     return -1;
   }
 
@@ -80,7 +153,8 @@ vfs_remount_root(void)
                                         (short)rep.data[3]);
   if(new_root_vp == 0){
     root->root = old_root;
-    root->state = MOUNT_FREE;
+    root->state = (old_root != 0) ? MOUNTED : MOUNT_FREE;
+    root->dead = (old_root != 0) ? 1 : 0;
     return -1;
   }
 
@@ -88,26 +162,22 @@ vfs_remount_root(void)
   vput(new_root_vp);
   if(new_root == 0){
     root->root = old_root;
-    root->state = MOUNT_FREE;
+    root->state = (old_root != 0) ? MOUNTED : MOUNT_FREE;
+    root->dead = (old_root != 0) ? 1 : 0;
     return -1;
   }
 
   root->root = new_root;
   root->state = MOUNTED;
 
-  for(int i = 0; i < NPROC; i++){
-    if(procs[i].used && procs[i].cwd != 0 &&
-       procs[i].cwd == old_root){
-      procs[i].cwd = dget(new_root);
-      dput_ext(old_root, 0);
-    }
-  }
-
   if(old_root != 0){
-    while(old_root->d_children != 0)
-      d_reparent(old_root->d_children, new_root);
-    d_drop(old_root);
-    dput_ext(old_root, 0);
+    for(int i = 0; i < NPROC; i++){
+      if(procs[i].used && procs[i].cwd == old_root){
+        procs[i].cwd = dget(new_root);
+        dput_ext(old_root, 0);
+      }
+    }
+    vfs_migrate_root_skeletons(root, old_root, new_root);
   }
   return 0;
 }
@@ -585,7 +655,7 @@ vfs_do_umount(int pid, char *path)
   struct dentry *old_root = mnt->root;
   mnt->root = 0;
   if(old_root != 0){
-    d_drop(old_root);
+    d_drop_ext(old_root, !mnt->dead);
     dput_ext(old_root, !mnt->dead);
   }
 
