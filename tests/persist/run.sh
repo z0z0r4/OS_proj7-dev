@@ -18,11 +18,20 @@ RESULT_LOG="$LOG_DIR/result$LOG_SUFFIX.log"
 
 mkdir -p "$LOG_DIR"
 
-if [ ! -f "$ROOT_DIR/build/$TEST_ARCH/fs.img" ]; then
-  echo "[persist] fs.img not found"
+SRC_IMG="${XV6_FSIMG_SOURCE:-$ROOT_DIR/build/$TEST_ARCH/fs.img}"
+if [ ! -f "$SRC_IMG" ]; then
+  echo "[persist] fs.img not found: $SRC_IMG"
   echo "Use: make persist"
   exit 1
 fi
+
+TMP_IMG="$(mktemp "${TMPDIR:-/tmp}/xv6-${CASE_PREFIX}-fs.XXXXXX.img")" || exit 1
+cleanup_persist_img() {
+  rm -f "$TMP_IMG"
+}
+trap cleanup_persist_img EXIT INT TERM
+
+cp --reflink=auto "$SRC_IMG" "$TMP_IMG" 2>/dev/null || cp "$SRC_IMG" "$TMP_IMG" || exit 1
 
 echo "[persist] first QEMU session: write files"
 python3 "$ROOT_DIR/tests/runner/run_qemu_case.py" \
@@ -30,6 +39,7 @@ python3 "$ROOT_DIR/tests/runner/run_qemu_case.py" \
   --xv6-dir "$XV6_DIR" \
   --commands "$SCRIPT_DIR/write.cmds.sh" \
   --log "$WRITE_LOG" \
+  --fs-img "$TMP_IMG" \
   --prompt-wait \
   --cmd-timeout 180 \
   --expect "mount: ext2 on /mnt dev 2" \
@@ -57,6 +67,7 @@ if [ "$write_status" -eq 0 ]; then
     --xv6-dir "$XV6_DIR" \
     --commands "$SCRIPT_DIR/read.cmds.sh" \
     --log "$READ_LOG" \
+    --fs-img "$TMP_IMG" \
     --prompt-wait \
     --cmd-timeout 180 \
     --expect "mount: ext2 on /mnt dev 2" \
