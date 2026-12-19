@@ -38,7 +38,9 @@ python3 "$ROOT_DIR/tests/runner/run_qemu_case.py" \
   --expect "bcachetest: ALL_OK" \
   --expect "envtest: ALL_OK [TOKEN:ENV_PATH_7391]" \
   --expect "vfsrecovertest: ALL_OK" \
-  --expect-count "init: restarted vfsd" 4 \
+  --expect "vfsinflighttest: ALL_OK" \
+  --expect "vfsfullwritetest: ALL_OK" \
+  --expect-count "init: restarted vfsd" 10 \
   --expect-count "init: restarted ext2d" 2 \
   --expect-count "init: restarted fat32d" 2 \
   --expect-count "init: restarted consoled" 2 \
@@ -55,6 +57,8 @@ python3 "$ROOT_DIR/tests/runner/run_qemu_case.py" \
   --reject "bcachetest: FAIL" \
   --reject "envtest: FAIL" \
   --reject "vfsrecovertest: FAIL" \
+  --reject "vfsinflighttest: FAIL" \
+  --reject "vfsfullwritetest: FAIL" \
   --reject "svcrecovertest: FAIL" \
   --reject "crash loop detected" \
   --reject "failed to restart"

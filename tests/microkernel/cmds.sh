@@ -8,4 +8,6 @@ envtest
 vfsrecovertest
 svcrecovertest
 svcrecovertest
+vfsinflight
+vfsfullwrite
 echo MICROKERNEL_DONE

@@ -295,6 +295,8 @@ UPROGS=\
 	$(BUILD)/$U/_envtest\
 	$(BUILD)/$U/_svcrecovertest\
 	$(BUILD)/$U/_vfsrecovertest\
+	$(BUILD)/$U/_vfsinflighttest\
+	$(BUILD)/$U/_vfsfullwritetest
 
 EXT2_BLOCKS := $(shell awk '/^#define[[:space:]]+EXT2SIZE/{print $$3}' include/fs_param.h)
 
@@ -317,9 +319,21 @@ $(FAT32IMG): $(MKFAT32) include/fs_param.h
 	$(MKFAT32) $(FAT32IMG)
 
 FS_STAGE = $(BUILD)/fs_stage
-FS_UPROGS = $(patsubst $(BUILD)/$U/%,$(FS_STAGE)/$U/%,$(UPROGS))
+# xv6fs DIRSIZ is 14; stage the new tests under 14-byte names while
+# keeping the source/binary names in the build tree.
+FS_UPROGS = $(patsubst $(BUILD)/$U/%,$(FS_STAGE)/$U/%,$(filter-out $(BUILD)/$U/_vfsinflighttest $(BUILD)/$U/_vfsfullwritetest,$(UPROGS))) \
+	$(FS_STAGE)/$U/_vfsinflight \
+	$(FS_STAGE)/$U/_vfsfullwrite
 
 $(FS_STAGE)/$U/_%: $(BUILD)/$U/_%
+	@mkdir -p $(dir $@)
+	$(OBJCOPY) --strip-all $< $@
+
+$(FS_STAGE)/$U/_vfsinflight: $(BUILD)/$U/_vfsinflighttest
+	@mkdir -p $(dir $@)
+	$(OBJCOPY) --strip-all $< $@
+
+$(FS_STAGE)/$U/_vfsfullwrite: $(BUILD)/$U/_vfsfullwritetest
 	@mkdir -p $(dir $@)
 	$(OBJCOPY) --strip-all $< $@
 
