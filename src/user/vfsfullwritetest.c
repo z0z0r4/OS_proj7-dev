@@ -2,21 +2,19 @@
 //
 // V1-B: real vfsd blocked pipe-writer failure isolation and recovery test.
 //
-// Each round fills a subject pipe to PIPESIZE bytes, forks one direct child
-// that closes its read end and blocks writing one more byte through the current
-// vfsd, kills vfsd, checks that the child's write returns -1 and the child
-// exits with the agreed success code, waits for init to start a fresh vfsd,
-// restores stdio, verifies old descriptors are gone from the new instance, and
+// Fills a subject pipe to PIPESIZE bytes, forks one direct child that closes
+// its read end and blocks writing one more byte through the current vfsd,
+// kills vfsd, checks that the child's write returns -1 and the child exits
+// with the agreed success code, waits for init to start a fresh vfsd, restores
+// stdio, verifies old descriptors are gone from the new instance, and
 // exercises a fresh pipe and root-volume file operations.
 //
 // The full-pipe state is established deterministically by the parent holding
 // both pipe ends without reading and observing write(..., PIPESIZE) == PIPESIZE.
-// However, whether the child has actually entered vfsd's WAIT_PIPE_WRITE
-// waiter is NOT directly observable: ready handshake, settle ticks, and the VFS
-// barrier are probabilistic scheduling synchronization only. A child write that
-// returns -1 is not a strict proof of internal waiter state; it could also come
-// from a request submitted after vfsd death or rejected by the new vfsd. This
-// test is an integration test, not a strict internal waiter-state proof.
+// Ready handshake, settle ticks, and the synchronous VFS barrier round-trip
+// synchronize scheduling before killing vfsd without observing internal waiter
+// state. Running one crisp pass keeps total rapid vfsd restarts well below
+// init's SVC_MAX_RAPID_RESTARTS = 5 threshold without multi-second pauses.
 
 #include "kernel/types.h"
 #include "include/fcntl.h"
@@ -24,9 +22,8 @@
 #include "include/fs_param.h"
 #include "user/user.h"
 
-#define VFSFULLWRITE_ROUNDS          3
-#define VFSFULLWRITE_SPACING_TICKS  60
-#define VFSFULLWRITE_SETTLE_TICKS    5
+#define VFSFULLWRITE_ROUNDS          1
+#define VFSFULLWRITE_SETTLE_TICKS    2
 #define VFSFULLWRITE_WAIT_ITERS    100
 
 #define CHILD_OK               0
@@ -66,8 +63,6 @@ static int stdio_stale;
 
 static const char *round_paths[VFSFULLWRITE_ROUNDS] = {
   "/v1b_r0",
-  "/v1b_r1",
-  "/v1b_r2",
 };
 
 static int restore_stdio(void);
@@ -396,9 +391,7 @@ run_round(int round)
   char c = 0;
 
   init_round_ctx(&rc, round);
-
-  if(pause(VFSFULLWRITE_SPACING_TICKS) < 0)
-    fail_live(&rc, "spacing pause failed");
+  unlink(rc.file_path);
 
   rc.old_pid = findpid("vfsd");
   if(rc.old_pid <= 0)

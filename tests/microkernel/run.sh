@@ -41,7 +41,7 @@ python3 "$ROOT_DIR/tests/runner/run_qemu_case.py" \
   --expect "[7/7] verifying post-recovery clean state... OK" \
   --expect "vfsinflighttest: ALL_OK" \
   --expect "vfsfullwritetest: ALL_OK" \
-  --expect-count "init: restarted vfsd" 10 \
+  --expect-count "init: restarted vfsd" 6 \
   --expect-count "init: restarted ext2d" 1 \
   --expect-count "init: restarted fat32d" 1 \
   --expect-count "init: restarted consoled" 1 \

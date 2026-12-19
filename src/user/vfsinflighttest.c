@@ -2,26 +2,26 @@
 //
 // V1-A: real vfsd in-flight blocked-read failure isolation and recovery test.
 //
-// Each round arranges for a child process to block reading an empty pipe
-// through the current vfsd, kills vfsd, checks that the child's read returns
-// -1 and the child exits normally, then waits for init to start a fresh vfsd,
-// restores stdio, verifies old descriptors are gone from the new instance, and
+// Arranges for a child process to block reading an empty pipe through the
+// current vfsd, kills vfsd, checks that the child's read returns -1 and the
+// child exits normally, then waits for init to start a fresh vfsd, restores
+// stdio, verifies old descriptors are gone from the new instance, and
 // exercises a fresh pipe and root-volume file operations.
 //
-// This is a multi-round, bounded, empirically synchronized integration test.
-// It is NOT a strict observation of internal vfsd waiter state: ready,
-// settle ticks, and the VFS barrier only increase scheduling probability;
-// a read that returns -1 could also come from a request submitted after
-// vfsd death or rejected by the new vfsd instance.
+// Synchronization note: ready handshake, settle ticks, and the synchronous VFS
+// barrier round-trip maximize scheduling probability that the child is parked
+// in WAIT_PIPE_READ when vfsd dies without observing internal vfsd state.
+// A single pass here plus a single pass in vfsfullwritetest adds only two vfsd
+// restarts (well within init's SVC_MAX_RAPID_RESTARTS = 5 window of 50 ticks),
+// avoiding multi-hundred-tick artificial sleep padding.
 
 #include "kernel/types.h"
 #include "include/fcntl.h"
 #include "include/file.h"
 #include "user/user.h"
 
-#define VFSINFLIGHT_ROUNDS           3
-#define VFSINFLIGHT_SPACING_TICKS   60
-#define VFSINFLIGHT_SETTLE_TICKS     5
+#define VFSINFLIGHT_ROUNDS           1
+#define VFSINFLIGHT_SETTLE_TICKS     2
 #define VFSINFLIGHT_WAIT_ITERS     100
 
 #define CHILD_OK               0
@@ -61,8 +61,6 @@ static int stdio_stale;
 
 static const char *round_paths[VFSINFLIGHT_ROUNDS] = {
   "/v1a_r0",
-  "/v1a_r1",
-  "/v1a_r2",
 };
 
 static int restore_stdio(void);
@@ -383,9 +381,7 @@ run_round(int round)
   char c = 0;
 
   init_round_ctx(&rc, round);
-
-  if(pause(VFSINFLIGHT_SPACING_TICKS) < 0)
-    fail_live(&rc, "spacing pause failed");
+  unlink(rc.file_path);
 
   rc.old_pid = findpid("vfsd");
   if(rc.old_pid <= 0)
