@@ -2,10 +2,10 @@
 //
 // Idempotent fault-injection and service crash-recovery verification suite.
 // Discovers live service PIDs dynamically via findpid() (no hardcoded PIDs),
-// so it can be run repeatedly within the same QEMU session. Verifies that
-// killing resident services (ext2d, fat32d, consoled, uartd, virtio_diskd,
-// xv6fsd) does not crash the kernel or unrelated services, and that init
-// restarts each crashed service with a new PID to full functionality.
+// verifies that killing resident services (ext2d, fat32d, consoled, uartd,
+// virtio_diskd, xv6fsd) never crashes the kernel, vfsd, or unrelated services,
+// confirms init restarts each crashed service with a new PID, and asserts a
+// completely clean post-recovery mount/dcache/FD state at completion.
 //
 
 #include "kernel/types.h"
@@ -80,16 +80,38 @@ verify_read_exact(const char *path, const char *expected)
 }
 
 static void
+cleanup_startup_probes(void)
+{
+  umount("/mnt/a/b/sub");
+  umount("/mnt/sub");
+  umount("/mnt");
+  umount("/fat");
+  unlink("/mnt/a/b/sub");
+  unlink("/mnt/a/b");
+  unlink("/mnt/a");
+  unlink("/mnt/sub");
+  unlink("/mnt");
+  unlink("/fat");
+  unlink("/rec_root_check");
+  unlink("/rec_root_up");
+  unlink("/rec_blk_root");
+  unlink("/rec_xv6_pre");
+  unlink("/rec_xv6_post");
+  unlink("/rec_xv6_orphan");
+  unlink("/rec_xv6_sub");
+}
+
+static int
 test_ext2d_recovery(void)
 {
-  printf("[1/6] testing ext2d crash isolation & restart... ");
-  mkdir("/mnt");
+  printf("[1/7] testing ext2d crash isolation & restart... ");
+  if(mkdir("/mnt") < 0)
+    fail("mkdir /mnt for ext2d test failed");
   if(mount("ext2", "/mnt", 2) < 0)
     fail("initial mount ext2 failed");
   write_and_verify("/mnt/rec_pre", "EXT2_PRE_CRASH_OK");
-  mkdir("/mnt/a");
-  mkdir("/mnt/a/b");
-  mkdir("/mnt/a/b/sub");
+  if(mkdir("/mnt/a") < 0 || mkdir("/mnt/a/b") < 0 || mkdir("/mnt/a/b/sub") < 0)
+    fail("mkdir nested /mnt/a/b/sub failed");
   if(mount("fat32", "/mnt/a/b/sub", 3) < 0)
     fail("nested mount fat32 on /mnt/a/b/sub failed");
 
@@ -102,7 +124,7 @@ test_ext2d_recovery(void)
   if(unlink("/rec_root_check") < 0)
     fail("unlink root check failed");
 
-  wait_restart("ext2d", old_pid);
+  int new_pid = wait_restart("ext2d", old_pid);
 
   // Quarantined parent /mnt fails direct access honestly after ext2d crash.
   if(open("/mnt/rec_pre", O_RDONLY) >= 0)
@@ -142,14 +164,18 @@ test_ext2d_recovery(void)
     fail("unlink ext2 probes failed");
   if(umount("/mnt") < 0)
     fail("umount ext2 after recovery failed");
+  if(unlink("/mnt") < 0)
+    fail("unlink /mnt after ext2 recovery failed");
   printf("OK\n");
+  return new_pid;
 }
 
-static void
+static int
 test_fat32d_active_mount_recovery(void)
 {
-  printf("[2/6] testing fat32d crash while mounted & honest remount... ");
-  mkdir("/fat");
+  printf("[2/7] testing fat32d crash while mounted & honest remount... ");
+  if(mkdir("/fat") < 0 || mkdir("/mnt") < 0)
+    fail("mkdir /fat or /mnt for fat32d test failed");
   if(mount("fat32", "/fat", 3) < 0)
     fail("initial mount fat32 failed");
   write_and_verify("/fat/RECPRE.TXT", "FAT32_PRE_CRASH");
@@ -159,13 +185,13 @@ test_fat32d_active_mount_recovery(void)
   if(kill(old_pid) < 0)
     fail("kill fat32d failed");
 
-  wait_restart("fat32d", old_pid);
+  int new_pid = wait_restart("fat32d", old_pid);
 
   // Unrelated ext2d and xv6fsd remain fully operational while /fat is stale.
   if(mount("ext2", "/mnt", 2) < 0)
     fail("ext2 mount while fat32 crashed failed");
   write_and_verify("/mnt/iso_ok", "ISOLATION_OK");
-  if(unlink("/mnt/iso_ok") < 0 || umount("/mnt") < 0)
+  if(unlink("/mnt/iso_ok") < 0 || umount("/mnt") < 0 || unlink("/mnt") < 0)
     fail("ext2 cleanup failed");
 
   // Stale /fat handle fails honestly rather than fabricating state; umount + remount restores it.
@@ -181,59 +207,75 @@ test_fat32d_active_mount_recovery(void)
     fail("unlink fat32 probes failed");
   if(umount("/fat") < 0)
     fail("umount fat32 after recovery failed");
+  if(unlink("/fat") < 0)
+    fail("unlink /fat after fat32 recovery failed");
   printf("OK\n");
+  return new_pid;
 }
 
-static void
+static int
 test_consoled_recovery(void)
 {
-  printf("[3/6] testing consoled crash & restart... ");
+  printf("[3/7] testing consoled crash & restart... ");
   int old_pid = must_findpid("consoled");
   if(kill(old_pid) < 0)
     fail("kill consoled failed");
-  wait_restart("consoled", old_pid);
-  printf("OK\n");
+  int new_pid = wait_restart("consoled", old_pid);
+  struct stat st;
+  if(fstat(0, &st) < 0 || st.type != T_DEVICE)
+    fail("fstat(0) failed after consoled restart");
+  if(write(1, "OK\n", 3) != 3)
+    fail("console write failed after consoled restart");
+  return new_pid;
 }
 
-static void
+static int
 test_uartd_recovery(void)
 {
-  printf("[4/6] testing uartd crash, IRQ release & restart... ");
+  printf("[4/7] testing uartd crash, IRQ release & restart... ");
   int old_pid = must_findpid("uartd");
   if(kill(old_pid) < 0)
     fail("kill uartd failed");
-  wait_restart("uartd", old_pid);
-  printf("OK\n");
+  int new_pid = wait_restart("uartd", old_pid);
+  struct stat st;
+  if(fstat(0, &st) < 0 || st.type != T_DEVICE)
+    fail("fstat(0) failed after uartd restart");
+  if(write(1, "OK\n", 3) != 3)
+    fail("console write failed after uartd restart");
+  return new_pid;
 }
 
-static void
+static int
 test_virtio_diskd_recovery(void)
 {
-  printf("[5/6] testing virtio_diskd crash, DMA quiesce & restart... ");
+  printf("[5/7] testing virtio_diskd crash, DMA quiesce & restart... ");
+  if(mkdir("/mnt") < 0)
+    fail("mkdir /mnt for virtio_diskd test failed");
   int old_pid = must_findpid("virtio_diskd");
   if(kill(old_pid) < 0)
     fail("kill virtio_diskd failed");
-  wait_restart("virtio_diskd", old_pid);
+  int new_pid = wait_restart("virtio_diskd", old_pid);
 
   if(mount("ext2", "/mnt", 2) < 0)
     fail("mount ext2 after virtio_diskd restart failed");
   write_and_verify("/mnt/blk_rec", "BLK_RECOVERED_OK");
-  if(unlink("/mnt/blk_rec") < 0 || umount("/mnt") < 0)
+  if(unlink("/mnt/blk_rec") < 0 || umount("/mnt") < 0 || unlink("/mnt") < 0)
     fail("cleanup ext2 after virtio_diskd restart failed");
 
   write_and_verify("/rec_blk_root", "ROOT_BLK_RECOVERED_OK");
   if(unlink("/rec_blk_root") < 0)
     fail("cleanup root after virtio_diskd restart failed");
   printf("OK\n");
+  return new_pid;
 }
 
-static void
+static int
 test_xv6fsd_recovery(void)
 {
-  printf("[6/6] testing xv6fsd crash, root auto-remount, stale-FD invalidation & orphan reclaim... ");
+  printf("[6/7] testing xv6fsd crash, root auto-remount, stale-FD invalidation & orphan reclaim... ");
 
-  mkdir("/mnt");
-  mkdir("/mnt/sub");
+  if(mkdir("/mnt") < 0 || mkdir("/mnt/sub") < 0)
+    fail("mkdir /mnt/sub for xv6fsd test failed");
   unlink("/rec_xv6_pre");
   unlink("/rec_xv6_post");
   unlink("/rec_xv6_orphan");
@@ -332,7 +374,7 @@ test_xv6fsd_recovery(void)
     fail("ext2 write during xv6fsd crash failed");
   close(ext2_fd);
 
-  wait_restart("xv6fsd", old_pid);
+  int new_pid = wait_restart("xv6fsd", old_pid);
 
   // First touch after restart via pre-crash non-root FD must fail honestly (-1)
   // while triggering root auto-remount and WAL/orphan reclamation on xv6fsd.
@@ -416,8 +458,8 @@ test_xv6fsd_recovery(void)
     fail("unlink ext2 probe after xv6fsd restart failed");
   if(umount("/mnt/sub") < 0)
     fail("umount /mnt/sub after xv6fsd restart failed");
-  if(unlink("/mnt/sub") < 0)
-    fail("unlink /mnt/sub after xv6fsd restart failed");
+  if(unlink("/mnt/sub") < 0 || unlink("/mnt") < 0)
+    fail("unlink /mnt/sub or /mnt after xv6fsd restart failed");
 
   if(unlink("/rec_xv6_pre") < 0 ||
      unlink("/rec_xv6_post") < 0 ||
@@ -425,18 +467,74 @@ test_xv6fsd_recovery(void)
     fail("cleanup xv6 probes failed");
 
   printf("OK\n");
+  return new_pid;
+}
+
+static void
+verify_post_recovery_clean_state(int vfsd_pid, int ext2_pid, int fat32_pid,
+                                 int consoled_pid, int uart_pid,
+                                 int blk_pid, int xv6_pid)
+{
+  printf("[7/7] verifying post-recovery clean state... ");
+
+  if(must_findpid("vfsd") != vfsd_pid)
+    fail("vfsd pid changed unexpectedly across backend/driver crashes");
+  if(must_findpid("ext2d") != ext2_pid ||
+     must_findpid("fat32d") != fat32_pid ||
+     must_findpid("consoled") != consoled_pid ||
+     must_findpid("uartd") != uart_pid ||
+     must_findpid("virtio_diskd") != blk_pid ||
+     must_findpid("xv6fsd") != xv6_pid)
+    fail("restarted service pid flapped after recovery");
+
+  const char *stale_paths[] = {
+    "/mnt", "/fat", "/rec_root_check", "/rec_root_up",
+    "/rec_blk_root", "/rec_xv6_pre", "/rec_xv6_post",
+    "/rec_xv6_orphan", "/rec_xv6_sub"
+  };
+  for(int i = 0; i < (int)(sizeof(stale_paths) / sizeof(stale_paths[0])); i++){
+    if(open(stale_paths[i], O_RDONLY) >= 0)
+      fail("leftover probe or mountpoint remained on root after recovery");
+  }
+
+  // Confirm fresh concurrent mount/I/O/umount/unlink succeeds cleanly across
+  // all recovered filesystems with zero lingering dcache or mtable pins.
+  if(mkdir("/mnt") < 0 || mkdir("/fat") < 0)
+    fail("clean-state mkdir /mnt or /fat failed");
+  if(mount("ext2", "/mnt", 2) < 0 || mount("fat32", "/fat", 3) < 0)
+    fail("clean-state mount ext2/fat32 failed");
+  write_and_verify("/mnt/clean_ext2", "CLEAN_EXT2_OK");
+  write_and_verify("/fat/CLEAN.TXT", "CLEAN_FAT32_OK");
+  if(unlink("/mnt/clean_ext2") < 0 || unlink("/fat/CLEAN.TXT") < 0)
+    fail("clean-state probe unlink failed");
+  if(umount("/mnt") < 0 || umount("/fat") < 0)
+    fail("clean-state umount ext2/fat32 failed");
+  if(unlink("/mnt") < 0 || unlink("/fat") < 0)
+    fail("clean-state mountpoint unlink failed");
+
+  struct stat st;
+  if(fstat(0, &st) < 0 || st.type != T_DEVICE)
+    fail("clean-state fstat(0) failed");
+
+  printf("OK\n");
 }
 
 int
 main(int argc, char *argv[])
 {
+  (void)argc;
+  (void)argv;
   printf("=== svcrecovertest: start ===\n");
-  test_ext2d_recovery();
-  test_fat32d_active_mount_recovery();
-  test_consoled_recovery();
-  test_uartd_recovery();
-  test_virtio_diskd_recovery();
-  test_xv6fsd_recovery();
+  cleanup_startup_probes();
+  int vfsd_pid = must_findpid("vfsd");
+  int ext2_pid = test_ext2d_recovery();
+  int fat32_pid = test_fat32d_active_mount_recovery();
+  int consoled_pid = test_consoled_recovery();
+  int uart_pid = test_uartd_recovery();
+  int blk_pid = test_virtio_diskd_recovery();
+  int xv6_pid = test_xv6fsd_recovery();
+  verify_post_recovery_clean_state(vfsd_pid, ext2_pid, fat32_pid,
+                                   consoled_pid, uart_pid, blk_pid, xv6_pid);
   printf("svcrecovertest: ALL_OK\n");
   exit(0);
 }
