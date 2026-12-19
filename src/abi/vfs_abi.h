@@ -29,5 +29,8 @@
 // Async notification bits delivered to vfsd via CAP_N
 #define VFS_NOTIFY_CONSOLE_RX   (1ULL << 0)
 #define VFS_NOTIFY_ROOT_RESTART (1ULL << 1)
+#define VFS_NOTIFY_ROOT_DOWN    (1ULL << 2)
+#define VFS_NOTIFY_EXT2_DOWN    (1ULL << 3)
+#define VFS_NOTIFY_FAT32_DOWN   (1ULL << 4)
 
 #endif // _ABI_VFS_ABI_H_

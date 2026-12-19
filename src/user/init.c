@@ -79,7 +79,7 @@ static int blk_irq;
 static void
 notify_vfs(uint64 bits)
 {
-  if(svc_eps[SVC_VFS] < 0)
+  if(svc_eps[SVC_VFS] < 0 || svc_pids[SVC_VFS] <= 0)
     return;
   int ncap = ipc_cap_mint(svc_eps[SVC_VFS], CAP_N, 0);
   if(ncap >= 0){
@@ -89,9 +89,25 @@ notify_vfs(uint64 bits)
 }
 
 static void
-notify_vfs_console_change(void)
+notify_vfs_service_down(enum svc_id id)
 {
-  notify_vfs(VFS_NOTIFY_CONSOLE_RX);
+  switch(id){
+  case SVC_UART:
+  case SVC_CONSOLE:
+    notify_vfs(VFS_NOTIFY_CONSOLE_RX);
+    break;
+  case SVC_XV6FS:
+    notify_vfs(VFS_NOTIFY_ROOT_DOWN);
+    break;
+  case SVC_EXT2:
+    notify_vfs(VFS_NOTIFY_EXT2_DOWN);
+    break;
+  case SVC_FAT32:
+    notify_vfs(VFS_NOTIFY_FAT32_DOWN);
+    break;
+  default:
+    break;
+  }
 }
 
 static void
@@ -106,8 +122,7 @@ note_child_exit(int wpid)
   for(int i = 0; i < SVC_COUNT; i++){
     if(svc_pids[i] > 0 && svc_pids[i] == wpid){
       svc_pids[i] = -1;
-      if(i == SVC_UART || i == SVC_CONSOLE)
-        notify_vfs_console_change();
+      notify_vfs_service_down((enum svc_id)i);
       return;
     }
   }
@@ -159,8 +174,7 @@ close_svc_endpoint(enum svc_id id)
     svc_eps[id] = -1;
   }
   svc_pids[id] = -1;
-  if(id == SVC_UART || id == SVC_CONSOLE)
-    notify_vfs_console_change();
+  notify_vfs_service_down(id);
 }
 
 static void
