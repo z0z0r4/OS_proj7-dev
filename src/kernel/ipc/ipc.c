@@ -26,6 +26,7 @@ struct ipc_endpoint {
   struct proc *recv_waiter;         // Single BLOCKED_RECV waiter (0 if not blocked in recv)
   int refcnt;                       // Total capability references (CAP_R/W/N/GRANT_*)
   int send_refs;                    // Capabilities holding CAP_W or CAP_N
+  int grant_w_refs;                 // Capabilities holding CAP_GRANT_W (can mint CAP_W/CAP_N)
   int ksources_refs;                // Kernel input sources attached to current receiver_epoch
   struct proc *sendq_head;          // FIFO queue of BLOCKED_SEND procs
   struct proc *sendq_tail;
@@ -134,6 +135,7 @@ ipcinit(void)
     endpoints[i].recv_waiter = 0;
     endpoints[i].refcnt = 0;
     endpoints[i].send_refs = 0;
+    endpoints[i].grant_w_refs = 0;
     endpoints[i].ksources_refs = 0;
     endpoints[i].sendq_head = 0;
     endpoints[i].sendq_tail = 0;
@@ -254,7 +256,8 @@ cancel_all_pending_callers(struct proc *srv, int err)
     wakeup_idle_cpus();
 }
 
-// Wake queued senders or waiting receiver when an endpoint loses its receiver or all senders.
+// Wake queued senders or waiting receiver when an endpoint loses its receiver
+// or all current and potential producers (send_refs, grant_w_refs, ksources_refs).
 // Caller must hold ep->lock.
 static void
 ep_wake_dead_queues(struct ipc_endpoint *ep)
@@ -272,7 +275,8 @@ ep_wake_dead_queues(struct ipc_endpoint *ep)
       woke = 1;
     }
   }
-  if(ep->send_refs == 0 && ep->ksources_refs == 0 && ep->notify_pending == 0){
+  if(ep->send_refs == 0 && ep->grant_w_refs == 0 &&
+     ep->ksources_refs == 0 && ep->notify_pending == 0){
     struct proc *r = take_recv_waiter_locked(ep);
     if(r != 0){
       acquire(&r->lock);
@@ -643,9 +647,22 @@ ipc_close_slot(struct proc *p, int cap)
       ep->ksources_refs = 0;
     }
   }
-  if(rights & (CAP_W | CAP_N))
+  if(rights & (CAP_W | CAP_N)){
+    if(ep->send_refs <= 0)
+      panic("ipc_close_slot: send_refs underflow");
     ep->send_refs--;
+  }
+  if(rights & CAP_GRANT_W){
+    if(ep->grant_w_refs <= 0)
+      panic("ipc_close_slot: grant_w_refs underflow");
+    ep->grant_w_refs--;
+  }
+  if(ep->refcnt <= 0)
+    panic("ipc_close_slot: refcnt underflow");
   ep->refcnt--;
+  if(ep->refcnt == 0 && (ep->send_refs != 0 || ep->grant_w_refs != 0 ||
+                         ep->receiver != 0 || ep->ksources_refs != 0))
+    panic("ipc_close_slot: refcnt invariant");
   ep_wake_dead_queues(ep);
   if(ep->refcnt == 0)
     ep->notify_pending = 0;
@@ -1086,8 +1103,9 @@ do_ipc_recv(struct proc *self, struct ipc_endpoint *ep, uint64 umsg_addr)
     return EIPC_OK;
   }
 
-  // Priority 3: If no user senders or kernel sources exist at all, return EOF/DEAD immediately.
-  if(ep->send_refs == 0 && ep->ksources_refs == 0){
+  // Priority 3: If no active senders, CAP_GRANT_W producer authorities, or
+  // kernel sources exist at all, return EOF/DEAD immediately.
+  if(ep->send_refs == 0 && ep->grant_w_refs == 0 && ep->ksources_refs == 0){
     release(&ep->lock);
     return EIPC_DEAD;
   }
@@ -1183,6 +1201,7 @@ sys_ipc_ep_create(void)
       ep->recv_waiter = 0;
       ep->refcnt = 1;
       ep->send_refs = 0;
+      ep->grant_w_refs = 1;
       ep->ksources_refs = 0;
       ep->sendq_head = 0;
       ep->sendq_tail = 0;
@@ -1197,7 +1216,8 @@ sys_ipc_ep_create(void)
     return EIPC_NOSPACE;
 
   // Return a pure control-plane factory capability (zero active receiver or
-  // sender refs); data-plane CAP_R / CAP_W / CAP_N are derived explicitly.
+  // data-plane send_refs, grant_w_refs == 1); data-plane CAP_R / CAP_W / CAP_N
+  // are derived explicitly.
   p->ipc_caps[slot].used = 1;
   p->ipc_caps[slot].rights = CAP_GRANT_R | CAP_GRANT_W;
   p->ipc_caps[slot].badge = 0;
@@ -1269,6 +1289,8 @@ sys_ipc_cap_mint(void)
   ep->refcnt++;
   if(new_rights & (CAP_W | CAP_N))
     ep->send_refs++;
+  if(new_rights & CAP_GRANT_W)
+    ep->grant_w_refs++;
   release(&ep->lock);
 
   p->ipc_caps[dst_slot].used = 1;
@@ -1566,6 +1588,8 @@ do_ipc_grant_cap(struct proc *self, uint64 rcvid, int src_cap,
   ep->refcnt++;
   if(new_rights & (CAP_W | CAP_N))
     ep->send_refs++;
+  if(new_rights & CAP_GRANT_W)
+    ep->grant_w_refs++;
 
   caller->ipc_caps[dst_slot].used = 1;
   caller->ipc_caps[dst_slot].rights = new_rights;
