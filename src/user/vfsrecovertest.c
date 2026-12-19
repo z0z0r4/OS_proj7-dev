@@ -335,6 +335,10 @@ test_active_mount_recovery(void)
 
   crash_vfsd("root");
 
+  // Pre-crash descriptors on ext2 and FAT32 must not exist in replacement vfsd.
+  if(dup(efd) >= 0 || dup(ffd) >= 0)
+    fail("pre-crash ext2/fat32 descriptor unexpectedly valid after vfsd restart");
+
   verify_read_exact("/vrec_root", "VFS_PRE_CRASH_OK");
   write_and_verify("/vrec_new", "VFS_POST_CRASH_OK");
   verify_read_exact("/vrec_new", "VFS_POST_CRASH_OK");
@@ -506,9 +510,13 @@ test_orphan_reclaim(void)
     fail("unlink root orphan failed");
 
   create_empty("/vrec_hold");
+  int nfilled = 0;
   for(int i = 0; i < FILL_FILES && !full; i++){
     fill_name(i, name);
-    if(fill_one(name) <= 0)
+    int r = fill_one(name);
+    if(r >= 0)
+      nfilled = i + 1;
+    if(r <= 0)
       full = 1;
   }
   if(!full)
@@ -536,9 +544,10 @@ test_orphan_reclaim(void)
   if(unlink("/vrec_after") < 0)
     fail("unlink root after file failed");
 
-  for(int i = 0; i < FILL_FILES; i++){
+  for(int i = 0; i < nfilled; i++){
     fill_name(i, name);
-    unlink(name);
+    if(unlink(name) < 0)
+      fail("unlink root fill file failed");
   }
 
   // Verify ext2 orphan inode + direct/indirect blocks reclaimed on remount.

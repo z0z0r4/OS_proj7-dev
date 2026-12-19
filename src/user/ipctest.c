@@ -1582,7 +1582,7 @@ test_aud02_restart_epoch_aba(void)
 // 14. Test process-bound dependency topology tiers (proc_set_tier/proc_get_tier
 //     monotonicity & parent bootstrap gate, EIPC_TOPO truncation on self/lateral/
 //     upward/user-callback calls, CAP_N upward notification freedom, live vfsd
-//     tier=10 boundary, and kernel ipc_kcall / wait() enforcement)
+//     tier=110 boundary, and kernel ipc_kcall / wait() enforcement)
 static void
 test_ipc_topology_tier_truncation(void)
 {

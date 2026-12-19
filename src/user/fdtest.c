@@ -415,7 +415,7 @@ test_unlinkopen_crash_and_badptr(void)
   char block[512];
   memset(block, 'Z', sizeof(block));
 
-  // 24 rounds > NINODE/3: if crashed processes leaked vfiles/kslots/inodes,
+  // 24 rounds > NINODE/3: if crashed processes leaked vfiles/vnodes/inodes,
   // either NFILE, NINODE, or FSSIZE would exhaust.
   for(int iter = 0; iter < 24; iter++){
     int pid = fork();
