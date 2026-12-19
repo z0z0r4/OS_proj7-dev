@@ -8,8 +8,7 @@
 //     physical redo-log engine (xv6fs_log.c).
 //   - Talks strictly downward in the service DAG:
 //       * virtio_diskd via blk_cap (badge = BLK_VOL_XV6 partition isolation)
-//       * consoled via console_cap (CONSOLE_OP_WRITE) for WAL/reclaim logs
-//     Never holds CAP_VFSD or calls ulib printf/write(1, ...).
+//     Never holds CAP_VFSD, console capabilities, or calls ulib printf/write.
 //   - Exact nlookup reference counting (vfs_refs) preserves unlink-while-open
 //     and orphan reclamation semantics across concurrent VFS callers.
 //
@@ -21,7 +20,6 @@
 #include "include/fs.h"
 #include "kernel/ipc.h"
 #include "abi/blk_abi.h"
-#include "abi/console_abi.h"
 #include "abi/fs_abi.h"
 #include "user/user.h"
 #include "user/fs_server.h"
@@ -44,7 +42,6 @@ struct xv6_inode {
 };
 
 static int blk_cap = -1;
-static int console_cap = -1;
 
 static uint64 vol_blocks;
 static struct superblock sb;
@@ -56,55 +53,6 @@ static struct xv6_inode itable[NINODE];
 static uchar io_buf[BSIZE];
 static uchar readdir_batch[BSIZE];
 static struct fs_server fs_srv;
-
-// ---- Direct consoled diagnostic logger (never uses CAP_VFSD) ----
-
-static void
-console_log_str(const char *s)
-{
-  if(console_cap < 0 || s == 0)
-    return;
-  uint len = strlen(s);
-  if(len == 0)
-    return;
-
-  struct ipc_request_msg req;
-  struct ipc_reply_msg rep;
-  struct ipc_grant g;
-  memset(&req, 0, sizeof(req));
-  memset(&rep, 0, sizeof(rep));
-  req.tag = CONSOLE_OP_WRITE;
-  g.va = (uint64)s;
-  g.len = len;
-  g.flags = IPC_GRANT_R;
-  ipc_call_grant(console_cap, &req, &rep, &g, 1);
-}
-
-static void
-console_log_ireclaim(uint inum)
-{
-  char buf[64];
-  char tmp[16];
-  const char *prefix = "ireclaim: orphaned inode ";
-  int pos = 0;
-
-  while(prefix[pos]){
-    buf[pos] = prefix[pos];
-    pos++;
-  }
-  int n = 0;
-  uint x = inum;
-  do {
-    tmp[n++] = (char)('0' + (x % 10));
-    x /= 10;
-  } while(x != 0 && n < (int)sizeof(tmp));
-  while(--n >= 0)
-    buf[pos++] = tmp[n];
-  buf[pos++] = '\n';
-  buf[pos] = '\0';
-
-  console_log_str(buf);
-}
 
 // ---- Name & node helpers ----
 
@@ -332,7 +280,6 @@ xv6_balloc(void)
     }
     bcache_relse(&bc, bp);
   }
-  console_log_str("balloc: out of blocks\n");
   return 0;
 }
 
@@ -624,7 +571,6 @@ xv6_ireclaim(void)
     int orphan = (dip->type != 0 && dip->nlink == 0);
     bcache_relse(&bc, bp);
     if(orphan){
-      console_log_ireclaim(inum);
       struct xv6_inode *xi = xi_load(inum, 0);
       if(xi != 0){
         xv6_reclaim_inode(xi);
@@ -663,7 +609,7 @@ xv6_op_mount(void *ctx, uint dev, uint64 vblocks, struct fs_node_info *root_out)
   if(validate_superblock(&sb) < 0)
     return FS_ERR_INVAL;
 
-  if(xv6_log_init(&xlog, &bc, &sb, console_log_str) < 0)
+  if(xv6_log_init(&xlog, &bc, &sb) < 0)
     return FS_ERR_IO;
 
   xv6_ireclaim();
@@ -783,7 +729,6 @@ xv6_create_common(uint dir_inum, const char *raw_name, uint nlen,
     xlog.err = 1;
     xv6_tx_end();
     xi_free_slot(xi);
-    console_log_str("ialloc: no inodes\n");
     return FS_ERR_NOSPC;
   }
 
@@ -1267,8 +1212,6 @@ main(int argc, char *argv[])
 
   int recv_cap = atoi(argv[1]);
   blk_cap = atoi(argv[2]);
-  if(argc >= 4)
-    console_cap = atoi(argv[3]);
 
   if(fs_server_init(&fs_srv, recv_cap, blk_cap, &xv6_ops, 0) < 0)
     exit(1);

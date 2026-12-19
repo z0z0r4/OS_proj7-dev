@@ -29,8 +29,6 @@ struct xv6_logheader {
 _Static_assert(sizeof(struct xv6_logheader) < BLK_BSIZE,
                "xv6_logheader must fit in one block");
 
-typedef void (*xv6_log_msg_fn)(const char *msg);
-
 struct xv6_log {
   struct bcache *bc;
   uint           start;
@@ -39,14 +37,13 @@ struct xv6_log {
   int            active;
   int            err;
   int            needs_recover;
-  xv6_log_msg_fn msg_fn;
   struct xv6_logheader lh;
 };
 
 // Validate superblock log geometry and replay any committed WAL transaction.
 // Returns 0 on success, -1 on corrupt on-disk header or I/O failure.
 int xv6_log_init(struct xv6_log *lg, struct bcache *bc,
-                 const struct superblock *sb, xv6_log_msg_fn msg_fn);
+                 const struct superblock *sb);
 
 // Replay any committed on-disk WAL transaction deferred after an install I/O failure.
 int xv6_log_recover_pending(struct xv6_log *lg);

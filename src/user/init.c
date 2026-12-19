@@ -37,11 +37,13 @@ static const char *svc_names[SVC_COUNT] = {
 
 // Strict process-bound DAG dependency topology tiers enforced by kernel IPC truncation:
 //   untiered (init / sh / ordinary user apps == PROC_TIER_FREE == 0; user sub-tiers 1..99)
-//   -> vfsd (110) -> {xv6fsd, ext2d, fat32d} (120) -> consoled (130) -> {virtio_diskd, uartd} (140)
+//   -> vfsd (110)
+//      |-> consoled (120) -> uartd (130)
+//      \-> {xv6fsd, ext2d, fat32d} (120) -> virtio_diskd (130)
 #define SVC_TIER_VFS     110
 #define SVC_TIER_FS      120
-#define SVC_TIER_CONSOLE 130
-#define SVC_TIER_DRV     140
+#define SVC_TIER_CONSOLE 120
+#define SVC_TIER_DRV     130
 
 static const int svc_tiers[SVC_COUNT] = {
   [SVC_UART]    = SVC_TIER_DRV,
@@ -446,20 +448,16 @@ launch_virtio_diskd(void)
 }
 
 static int
-launch_fsd(enum svc_id id, const char *path, const char *name,
-           uint64 vol_badge, int with_console)
+launch_fsd(enum svc_id id, const char *path, const char *name, uint64 vol_badge)
 {
-  if(svc_eps[id] < 0 || svc_eps[SVC_BLK] < 0 ||
-     (with_console && svc_eps[SVC_CONSOLE] < 0))
+  if(svc_eps[id] < 0 || svc_eps[SVC_BLK] < 0)
     return -1;
 
-  struct svc_cap_spec caps[3] = {
-    { svc_eps[id],          CAP_R, 0 },
-    { svc_eps[SVC_BLK],     CAP_W, vol_badge },
-    { svc_eps[SVC_CONSOLE], CAP_W, 0 },
+  struct svc_cap_spec caps[2] = {
+    { svc_eps[id],      CAP_R, 0 },
+    { svc_eps[SVC_BLK], CAP_W, vol_badge },
   };
-  int ncaps = with_console ? 3 : 2;
-  int pid = spawn_service(path, name, svc_tiers[id], 0, 0, caps, ncaps, 0, 0);
+  int pid = spawn_service(path, name, svc_tiers[id], 0, 0, caps, 2, 0, 0);
   if(pid < 0)
     return -1;
   if(wait_service_ping(svc_eps[id], FS_OP_PING) < 0){
@@ -514,11 +512,11 @@ launch_service_by_id(enum svc_id id)
   case SVC_BLK:
     return launch_virtio_diskd();
   case SVC_XV6FS:
-    return launch_fsd(SVC_XV6FS, "/boot/xv6fsd", "xv6fsd", BLK_VOL_XV6, 1);
+    return launch_fsd(SVC_XV6FS, "/boot/xv6fsd", "xv6fsd", BLK_VOL_XV6);
   case SVC_EXT2:
-    return launch_fsd(SVC_EXT2, "/boot/ext2d", "ext2d", BLK_VOL_EXT2, 0);
+    return launch_fsd(SVC_EXT2, "/boot/ext2d", "ext2d", BLK_VOL_EXT2);
   case SVC_FAT32:
-    return launch_fsd(SVC_FAT32, "/boot/fat32d", "fat32d", BLK_VOL_FAT32, 0);
+    return launch_fsd(SVC_FAT32, "/boot/fat32d", "fat32d", BLK_VOL_FAT32);
   case SVC_VFS:
     return launch_vfsd();
   default:
@@ -552,13 +550,35 @@ service_deps_open(enum svc_id id)
   case SVC_BLK:
     return 1;
   case SVC_XV6FS:
-    return svc_eps[SVC_BLK] >= 0 && svc_eps[SVC_CONSOLE] >= 0;
   case SVC_EXT2:
   case SVC_FAT32:
     return svc_eps[SVC_BLK] >= 0;
   case SVC_VFS:
     return svc_eps[SVC_CONSOLE] >= 0 && svc_eps[SVC_XV6FS] >= 0 &&
            svc_eps[SVC_EXT2] >= 0 && svc_eps[SVC_FAT32] >= 0;
+  default:
+    return 0;
+  }
+}
+
+static int
+service_deps_ready(enum svc_id id)
+{
+  switch(id){
+  case SVC_UART:
+  case SVC_BLK:
+    return 1;
+  case SVC_CONSOLE:
+    return svc_eps[SVC_UART] < 0 || svc_pids[SVC_UART] > 0;
+  case SVC_XV6FS:
+  case SVC_EXT2:
+  case SVC_FAT32:
+    return svc_eps[SVC_BLK] < 0 || svc_pids[SVC_BLK] > 0;
+  case SVC_VFS:
+    return (svc_eps[SVC_CONSOLE] < 0 || svc_pids[SVC_CONSOLE] > 0) &&
+           (svc_eps[SVC_XV6FS] < 0 || svc_pids[SVC_XV6FS] > 0) &&
+           (svc_eps[SVC_EXT2] < 0 || svc_pids[SVC_EXT2] > 0) &&
+           (svc_eps[SVC_FAT32] < 0 || svc_pids[SVC_FAT32] > 0);
   default:
     return 0;
   }
@@ -606,12 +626,10 @@ recover_one_service(enum svc_id id)
   if(svc_crash_streak[id] > 1)
     sleep_and_reap((svc_crash_streak[id] - 1) * 2);
 
-  // If a lower-layer dependency crashed during our backoff, let the outer
-  // topological pass recover it first before launching this service.
-  for(int dep = 0; dep < (int)id; dep++){
-    if(svc_eps[dep] >= 0 && svc_pids[dep] <= 0)
-      return;
-  }
+  // If a lower-layer dependency in this service's subtree crashed during
+  // backoff, let the outer topological pass recover it first.
+  if(!service_deps_ready(id))
+    return;
   if(!service_deps_open(id)){
     close_svc_endpoint(id);
     if(console_alive())

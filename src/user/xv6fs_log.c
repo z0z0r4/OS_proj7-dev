@@ -11,57 +11,6 @@
 #include "user/bcache.h"
 #include "user/xv6fs_log.h"
 
-static char *
-append_str(char *p, char *end, const char *s)
-{
-  while(*s && p + 1 < end)
-    *p++ = *s++;
-  *p = '\0';
-  return p;
-}
-
-static char *
-append_int(char *p, char *end, int val)
-{
-  char tmp[16];
-  int n = 0;
-  uint x;
-
-  if(val < 0){
-    if(p + 1 < end)
-      *p++ = '-';
-    x = (uint)(-(long long)val);
-  } else {
-    x = (uint)val;
-  }
-
-  do {
-    tmp[n++] = (char)('0' + (x % 10));
-    x /= 10;
-  } while(x != 0 && n < (int)sizeof(tmp));
-
-  while(--n >= 0 && p + 1 < end)
-    *p++ = tmp[n];
-  *p = '\0';
-  return p;
-}
-
-static void
-emit_recover_msg(struct xv6_log *lg, int tail, int dst)
-{
-  if(lg->msg_fn == 0)
-    return;
-  char buf[64];
-  char *p = buf;
-  char *end = buf + sizeof(buf);
-  p = append_str(p, end, "recovering tail ");
-  p = append_int(p, end, tail);
-  p = append_str(p, end, " dst ");
-  p = append_int(p, end, dst);
-  p = append_str(p, end, "\n");
-  lg->msg_fn(buf);
-}
-
 static void
 unpin_range(struct xv6_log *lg, int from_idx, int invalidate)
 {
@@ -154,9 +103,6 @@ static int
 install_trans(struct xv6_log *lg, int recovering)
 {
   for(int tail = 0; tail < lg->lh.n; tail++){
-    if(recovering)
-      emit_recover_msg(lg, tail, lg->lh.block[tail]);
-
     struct bbuf *dbuf = bcache_get(lg->bc, (uint64)(uint)lg->lh.block[tail]);
     if(dbuf == 0){
       if(!recovering)
@@ -191,7 +137,7 @@ install_trans(struct xv6_log *lg, int recovering)
 
 int
 xv6_log_init(struct xv6_log *lg, struct bcache *bc,
-             const struct superblock *sb, xv6_log_msg_fn msg_fn)
+             const struct superblock *sb)
 {
   if(lg == 0 || bc == 0 || sb == 0)
     return -1;
@@ -204,7 +150,6 @@ xv6_log_init(struct xv6_log *lg, struct bcache *bc,
   lg->start = sb->logstart;
   lg->nlog = sb->nlog;
   lg->fssize = sb->size;
-  lg->msg_fn = msg_fn;
 
   if(read_head(lg) < 0)
     return -1;
