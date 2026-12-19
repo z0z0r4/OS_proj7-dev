@@ -132,7 +132,7 @@ vdup(struct vnode *vp)
 }
 
 void
-vput(struct vnode *vp)
+vput_ext(struct vnode *vp, int send_forget)
 {
   if(vp == 0)
     return;
@@ -143,8 +143,8 @@ vput(struct vnode *vp)
   if(vp->ref > 0)
     return;
 
-  if(!vp->valid || vp->nocache || !vp_is_live(vp)){
-    vnode_evict_inactive(vp, 1);
+  if(!send_forget || !vp->valid || vp->nocache || !vp_is_live(vp)){
+    vnode_evict_inactive(vp, send_forget);
     return;
   }
 
@@ -163,6 +163,12 @@ vput(struct vnode *vp)
   }
   if(inactive_cnt > VNODE_INACTIVE_PER_MNT && oldest != 0)
     vnode_evict_inactive(oldest, 1);
+}
+
+void
+vput(struct vnode *vp)
+{
+  vput_ext(vp, 1);
 }
 
 struct vnode *

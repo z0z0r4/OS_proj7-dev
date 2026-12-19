@@ -702,6 +702,8 @@ main(int argc, char *argv[])
   vfs_fs_caps[FS_EXT2] = atoi(argv[4]);
   vfs_fs_caps[FS_FAT32] = atoi(argv[5]);
 
+  dcache_init();
+
   // Mount root xv6fs volume (triggers WAL replay and orphan reclamation in xv6fsd)
   // and seed PID 1 (init) working directory at "/".
   if(vfs_mount_root() < 0)

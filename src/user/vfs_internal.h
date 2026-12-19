@@ -25,6 +25,9 @@
 #define VFS_DEFERRED           (-0x40000000)
 #define VNODE_INACTIVE_PER_MNT 16
 
+#define DFLAGS_UNBACKED        0x01
+#define DFLAGS_ROOT            0x02
+
 _Static_assert(CAP_VFSD < NOIPC, "CAP_VFSD must fit in NOIPC");
 _Static_assert(MAXPATH >= FS_MAXNAME + 2, "MAXPATH must accommodate '/' + FS_MAXNAME");
 
@@ -44,6 +47,7 @@ enum mount_state {
 };
 
 struct mount;
+struct dentry;
 
 struct vnode {
   uint          dev;
@@ -61,11 +65,35 @@ struct vnode {
   short         minor;
 };
 
+struct dentry {
+  uint8          d_valid;
+  uint8          d_namelen;
+  uint8          d_flags;
+  int            d_ref;
+
+  struct mount  *d_mnt;
+  uint64         d_mnt_gen;
+  struct vnode  *d_vnode;
+  struct mount  *d_mounted;
+
+  struct dentry  *d_parent;
+  struct dentry  *d_children;
+  struct dentry  *d_sib_next;
+  struct dentry **d_sib_pprev;
+
+  struct dentry  *d_lru_prev;
+  struct dentry  *d_lru_next;
+
+  char           d_name[FS_MAXNAME + 1];
+};
+
 struct mount {
   enum mount_state state;
   enum fs_type     fstype;
   uint             dev;
   uint64           gen;
+  int              dead;
+  int              dcache_lru_cnt;
   struct vnode    *mountpoint;
   struct vnode    *parent;
   struct vnode    *root;
@@ -140,6 +168,7 @@ extern uchar              vfs_stage[STAGE_SZ];
 
 extern struct mount       mtable[NMOUNT];
 extern struct vnode       vtable[NVNODE];
+extern struct dentry      dtable[NDENTRY];
 extern struct vfs_proc    procs[NPROC];
 extern struct vfs_file    vfiles[NFILE];
 extern struct vfs_pipe    pipes[NPIPE];
@@ -184,6 +213,7 @@ struct vnode *fs_attach(struct mount *mnt, uint64 inum, short type,
                         short major, short minor);
 struct vnode *vdup(struct vnode *vp);
 void          vput(struct vnode *vp);
+void          vput_ext(struct vnode *vp, int send_forget);
 void          vnode_purge_inactive_mount(struct mount *mnt, int send_forget);
 int           vfs_mount_busy(struct mount *mnt);
 
@@ -199,6 +229,21 @@ int           fs_unlink(struct vnode *dp, const char *name);
 int           fs_link(struct vnode *ip, struct vnode *dp, const char *name);
 int           fs_mount_volume(struct mount *mnt);
 int           fs_unmount_volume(struct mount *mnt);
+
+// vfs_dcache.c: Tree-based directory entry cache (dcache)
+void           dcache_init(void);
+struct dentry *d_alloc_root(struct mount *mnt, struct vnode *root_vp);
+struct dentry *d_lookup_child(struct dentry *parent, const char *name, uint len);
+struct dentry *d_find_vnode_child(struct dentry *parent, const struct vnode *vp);
+struct dentry *d_add(struct dentry *parent, const char *name, uint len,
+                     struct vnode *vp);
+struct dentry *dget(struct dentry *d);
+void           dput(struct dentry *d);
+void           dput_ext(struct dentry *d, int send_forget);
+void           d_drop(struct dentry *d);
+void           d_reparent(struct dentry *child, struct dentry *new_parent);
+int            d_shrink_mount(struct mount *mnt, int send_forget);
+int            d_subtree_has_mount(const struct dentry *root);
 
 // vfs_mount.c: Mount table & pathname resolution
 void          vfs_mark_root_stale(void);
