@@ -244,14 +244,13 @@ void           vfs_mark_root_stale(void);
 int            vfs_remount_root(void);
 int            vfs_mount_root(void);
 struct dentry *vfs_root_dentry(void);
-struct vnode  *vfs_root(void);
+struct mount  *vfs_mountpoint(struct vnode *vp);
+struct dentry *namex_dentry(int pid, char *path, int nameiparent, char *name,
+                            int allow_dead_final, int *last_is_dot_out);
 struct dentry *vfs_namei_dentry(int pid, char *path);
-struct mount *vfs_mountpoint(struct vnode *vp);
-struct vnode *vfs_mounted_root(struct vnode *vp);
-struct vnode *vfs_lookup(struct vnode *dp, const char *name);
-struct vnode *namex(int pid, char *path, int nameiparent, char *name);
-struct vnode *vfs_namei(int pid, char *path);
-struct vnode *vfs_nameiparent(int pid, char *path, char *name);
+struct dentry *vfs_nameiparent_dentry(int pid, char *path, char *name);
+struct vnode  *vfs_namei(int pid, char *path);
+struct vnode  *vfs_nameiparent(int pid, char *path, char *name);
 struct vnode *vfs_create_path(int pid, char *path, short type,
                               short major, short minor, int open_existing);
 int           vfs_unlink_path(int pid, char *path);

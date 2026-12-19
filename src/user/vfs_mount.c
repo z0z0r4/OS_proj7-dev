@@ -130,17 +130,6 @@ vfs_root_dentry(void)
   return dget(mtable[0].root);
 }
 
-struct vnode *
-vfs_root(void)
-{
-  struct dentry *d = vfs_root_dentry();
-  if(d == 0)
-    return 0;
-  struct vnode *vp = (d->d_vnode != 0) ? vdup(d->d_vnode) : 0;
-  dput(d);
-  return vp;
-}
-
 struct mount *
 vfs_mountpoint(struct vnode *vp)
 {
@@ -156,71 +145,6 @@ vfs_mountpoint(struct vnode *vp)
       return mnt;
   }
   return 0;
-}
-
-struct vnode *
-vfs_mounted_root(struct vnode *vp)
-{
-  if(vp == 0)
-    return 0;
-  for(int i = 1; i < NMOUNT; i++){
-    struct mount *mnt = &mtable[i];
-    if(mnt->state == MOUNTED &&
-       mnt->mountpoint != 0 &&
-       mnt->mountpoint->d_vnode != 0 &&
-       mnt->mountpoint->d_vnode->dev == vp->dev &&
-       mnt->mountpoint->d_vnode->inum == vp->inum &&
-       mnt->root != 0 &&
-       mnt->root->d_vnode != 0)
-      return vdup(mnt->root->d_vnode);
-  }
-  return 0;
-}
-
-static struct mount *
-vfs_child_mount_by_name(const struct vnode *dp, const char *name)
-{
-  if(dp == 0 || name == 0 || name[0] == '\0' ||
-     namecmp(name, ".") == 0 || namecmp(name, "..") == 0)
-    return 0;
-  if(dp->mnt != 0 && dp->mnt_gen != dp->mnt->gen)
-    return 0;
-  for(int i = 1; i < NMOUNT; i++){
-    struct mount *mnt = &mtable[i];
-    if(mnt->state == MOUNTED &&
-       mnt->mountpoint != 0 &&
-       mnt->mountpoint->d_parent != 0 &&
-       mnt->mountpoint->d_parent->d_vnode != 0 &&
-       mnt->mountpoint->d_parent->d_vnode->dev == dp->dev &&
-       mnt->mountpoint->d_parent->d_vnode->inum == dp->inum &&
-       namecmp(mnt->mountpoint->d_name, name) == 0)
-      return mnt;
-  }
-  return 0;
-}
-
-struct vnode *
-vfs_lookup(struct vnode *dp, const char *name)
-{
-  if(dp == 0)
-    return 0;
-
-  if(namecmp(name, "..") == 0){
-    for(int i = 1; i < NMOUNT; i++){
-      struct mount *mnt = &mtable[i];
-      if((mnt->state == MOUNTED || mnt->state == MOUNT_UNMOUNTING) &&
-         mnt->root != 0 && mnt->root->d_vnode == dp &&
-         mnt->mountpoint != 0 && mnt->mountpoint->d_parent != 0 &&
-         mnt->mountpoint->d_parent->d_vnode != 0)
-        return vdup(mnt->mountpoint->d_parent->d_vnode);
-    }
-  }
-
-  struct mount *cmnt = vfs_child_mount_by_name(dp, name);
-  if(cmnt != 0 && cmnt->mountpoint != 0 && cmnt->mountpoint->d_vnode != 0)
-    return vdup(cmnt->mountpoint->d_vnode);
-
-  return fs_lookup(dp, name);
 }
 
 static char *
@@ -246,151 +170,6 @@ skipelem(char *path, char *name, int *too_long)
   return path;
 }
 
-struct vnode *
-namex(int pid, char *path, int nameiparent, char *name)
-{
-  struct vnode *vp;
-
-  if(*path == '/'){
-    vp = vfs_root();
-  } else {
-    struct dentry *sd = 0;
-    struct vfs_proc *pr = find_or_alloc_proc(pid);
-    if(pr != 0 && pr->cwd != 0){
-      int attached = (pr->cwd->d_sib_pprev != 0) ||
-                     ((pr->cwd->d_flags & DFLAGS_ROOT) != 0);
-      if(attached && pr->cwd->d_vnode != 0 && vp_is_live(pr->cwd->d_vnode))
-        sd = pr->cwd;
-    }
-    vp = (sd != 0) ? vdup(sd->d_vnode) : 0;
-  }
-  if(vp == 0)
-    return 0;
-
-  int too_long = 0;
-  while((path = skipelem(path, name, &too_long)) != 0){
-    if(vp->type != T_DIR){
-      vput(vp);
-      return 0;
-    }
-    if(nameiparent && *path == '\0')
-      return vp;
-    struct vnode *next = vfs_lookup(vp, name);
-    if(next == 0){
-      vput(vp);
-      return 0;
-    }
-    vput(vp);
-    struct vnode *mroot = vfs_mounted_root(next);
-    if(mroot != 0){
-      vput(next);
-      next = mroot;
-    }
-    vp = next;
-  }
-  if(too_long){
-    vput(vp);
-    return 0;
-  }
-
-  if(nameiparent){
-    vput(vp);
-    return 0;
-  }
-  if(!vp_is_live(vp)){
-    vput(vp);
-    return 0;
-  }
-  return vp;
-}
-
-struct vnode *
-vfs_namei(int pid, char *path)
-{
-  char name[MAXPATH];
-  return namex(pid, path, 0, name);
-}
-
-struct vnode *
-vfs_nameiparent(int pid, char *path, char *name)
-{
-  return namex(pid, path, 1, name);
-}
-
-struct vnode *
-vfs_create_path(int pid, char *path, short type,
-                short major, short minor, int open_existing)
-{
-  char name[MAXPATH];
-  struct vnode *dp = vfs_nameiparent(pid, path, name);
-  if(dp == 0)
-    return 0;
-  if(namecmp(name, ".") == 0 || namecmp(name, "..") == 0 || dp->type != T_DIR){
-    vput(dp);
-    return 0;
-  }
-  struct vnode *vp = fs_create(dp, name, type, major, minor, open_existing);
-  vput(dp);
-  return vp;
-}
-
-int
-vfs_unlink_path(int pid, char *path)
-{
-  char name[MAXPATH];
-  struct vnode *dp = vfs_nameiparent(pid, path, name);
-  if(dp == 0)
-    return -1;
-  if(namecmp(name, ".") == 0 || namecmp(name, "..") == 0 || dp->type != T_DIR){
-    vput(dp);
-    return -1;
-  }
-
-  // Enforce mountpoint unlink rejection strictly inside single-threaded vfsd
-  // (zero reverse callbacks from filesystem daemons and zero TOCTOU window).
-  struct vnode *target = vfs_lookup(dp, name);
-  if(target == 0){
-    vput(dp);
-    return -1;
-  }
-  if(vfs_mountpoint(target) != 0){
-    vput(target);
-    vput(dp);
-    return -1;
-  }
-  vput(target);
-
-  int r = fs_unlink(dp, name);
-  vput(dp);
-  return r;
-}
-
-int
-vfs_link_path(int pid, char *oldpath, char *newpath)
-{
-  char name[MAXPATH];
-  struct vnode *ip = vfs_namei(pid, oldpath);
-  if(ip == 0)
-    return -1;
-  struct vnode *dp = vfs_nameiparent(pid, newpath, name);
-  if(dp == 0){
-    vput(ip);
-    return -1;
-  }
-  int r = -1;
-  if(ip->mnt == dp->mnt)
-    r = fs_link(ip, dp, name);
-  vput(dp);
-  vput(ip);
-  return r;
-}
-
-static int
-vfs_valid_mount_dev(int dev)
-{
-  return dev == EXT2DEV || dev == FAT32DEV;
-}
-
 static int
 d_is_dir_node(const struct dentry *d)
 {
@@ -401,29 +180,82 @@ d_is_dir_node(const struct dentry *d)
   return d->d_vnode != 0 && d->d_vnode->type == T_DIR;
 }
 
-static struct dentry *
-vfs_walk_dentry_from(struct dentry *start, char *path, int allow_dead_final,
-                     int *last_is_dot_out)
+static int
+d_final_ok(const struct dentry *d, int allow_dead_final)
 {
-  if(start == 0)
+  if(d == 0 || d->d_mnt == 0 || d->d_mnt->state != MOUNTED ||
+     d->d_mnt_gen != d->d_mnt->gen)
+    return 0;
+  if(!allow_dead_final &&
+     (d->d_mnt->dead || (d->d_flags & DFLAGS_UNBACKED)))
+    return 0;
+  return 1;
+}
+
+static struct dentry *
+vfs_start_dentry_for_pid(int pid, const char *path)
+{
+  if(*path == '/')
+    return vfs_root_dentry();
+
+  struct vfs_proc *pr = find_or_alloc_proc(pid);
+  if(pr == 0 || pr->cwd == 0)
     return 0;
 
-  struct dentry *cur = start;
-  char name[MAXPATH];
+  if(pr->cwd->d_mnt == &mtable[0] &&
+     (mtable[0].state != MOUNTED || mtable[0].dead)){
+    (void)vfs_remount_root();
+  }
+
+  struct dentry *cwd = pr->cwd;
+  if(cwd == 0 || !cwd->d_valid)
+    return 0;
+
+  int attached = (cwd->d_sib_pprev != 0) || ((cwd->d_flags & DFLAGS_ROOT) != 0);
+  if(!attached || cwd->d_mnt == 0 || cwd->d_mnt->state != MOUNTED ||
+     cwd->d_mnt->dead || cwd->d_mnt_gen != cwd->d_mnt->gen ||
+     (cwd->d_flags & DFLAGS_UNBACKED))
+    return 0;
+
+  return dget(cwd);
+}
+
+struct dentry *
+namex_dentry(int pid, char *path, int nameiparent, char *name,
+             int allow_dead_final, int *last_is_dot_out)
+{
+  if(path == 0)
+    return 0;
+
+  struct dentry *cur = vfs_start_dentry_for_pid(pid, path);
+  if(cur == 0)
+    return 0;
+
   int too_long = 0;
   int last_dot = 0;
-
   while((path = skipelem(path, name, &too_long)) != 0){
     if(!d_is_dir_node(cur)){
       dput(cur);
       return 0;
     }
 
-    if(namecmp(name, ".") == 0){
+    int is_dot = (namecmp(name, ".") == 0);
+    int is_dotdot = (namecmp(name, "..") == 0);
+    if(nameiparent && *path == '\0'){
+      if(!d_final_ok(cur, allow_dead_final)){
+        dput(cur);
+        return 0;
+      }
+      if(last_is_dot_out != 0)
+        *last_is_dot_out = (is_dot || is_dotdot);
+      return cur;
+    }
+
+    if(is_dot){
       last_dot = 1;
       continue;
     }
-    if(namecmp(name, "..") == 0){
+    if(is_dotdot){
       last_dot = 1;
       while(cur == cur->d_mnt->root && cur->d_mnt->mountpoint != 0){
         struct dentry *mp = dget(cur->d_mnt->mountpoint);
@@ -469,13 +301,7 @@ vfs_walk_dentry_from(struct dentry *start, char *path, int allow_dead_final,
     cur = next;
   }
 
-  if(too_long){
-    dput(cur);
-    return 0;
-  }
-  if(cur->d_mnt == 0 || cur->d_mnt->state != MOUNTED ||
-     cur->d_mnt_gen != cur->d_mnt->gen ||
-     (!allow_dead_final && (cur->d_mnt->dead || (cur->d_flags & DFLAGS_UNBACKED)))){
+  if(too_long || nameiparent || !d_final_ok(cur, allow_dead_final)){
     dput(cur);
     return 0;
   }
@@ -484,41 +310,115 @@ vfs_walk_dentry_from(struct dentry *start, char *path, int allow_dead_final,
   return cur;
 }
 
-static struct dentry *
-vfs_start_dentry_for_pid(int pid, const char *path)
-{
-  if(*path == '/')
-    return vfs_root_dentry();
-
-  struct vfs_proc *pr = find_or_alloc_proc(pid);
-  if(pr == 0 || pr->cwd == 0)
-    return 0;
-
-  if(pr->cwd->d_mnt == &mtable[0] &&
-     (mtable[0].state != MOUNTED || mtable[0].dead)){
-    (void)vfs_remount_root();
-  }
-
-  struct dentry *cwd = pr->cwd;
-  if(cwd == 0 || !cwd->d_valid)
-    return 0;
-
-  int attached = (cwd->d_sib_pprev != 0) || ((cwd->d_flags & DFLAGS_ROOT) != 0);
-  if(!attached || cwd->d_mnt == 0 || cwd->d_mnt->state != MOUNTED ||
-     cwd->d_mnt->dead || cwd->d_mnt_gen != cwd->d_mnt->gen ||
-     (cwd->d_flags & DFLAGS_UNBACKED))
-    return 0;
-
-  return dget(cwd);
-}
-
 struct dentry *
 vfs_namei_dentry(int pid, char *path)
 {
-  if(path == 0)
+  char name[MAXPATH];
+  return namex_dentry(pid, path, 0, name, 0, 0);
+}
+
+struct dentry *
+vfs_nameiparent_dentry(int pid, char *path, char *name)
+{
+  return namex_dentry(pid, path, 1, name, 0, 0);
+}
+
+struct vnode *
+vfs_namei(int pid, char *path)
+{
+  struct dentry *d = vfs_namei_dentry(pid, path);
+  if(d == 0)
     return 0;
-  struct dentry *start = vfs_start_dentry_for_pid(pid, path);
-  return vfs_walk_dentry_from(start, path, 0, 0);
+  struct vnode *vp = (d->d_vnode != 0 && vp_is_live(d->d_vnode))
+    ? vdup(d->d_vnode) : 0;
+  dput(d);
+  return vp;
+}
+
+struct vnode *
+vfs_nameiparent(int pid, char *path, char *name)
+{
+  struct dentry *d = vfs_nameiparent_dentry(pid, path, name);
+  if(d == 0)
+    return 0;
+  struct vnode *vp = (d->d_vnode != 0 && vp_is_live(d->d_vnode))
+    ? vdup(d->d_vnode) : 0;
+  dput(d);
+  return vp;
+}
+
+struct vnode *
+vfs_create_path(int pid, char *path, short type,
+                short major, short minor, int open_existing)
+{
+  char name[MAXPATH];
+  struct vnode *dp = vfs_nameiparent(pid, path, name);
+  if(dp == 0)
+    return 0;
+  if(namecmp(name, ".") == 0 || namecmp(name, "..") == 0 || dp->type != T_DIR){
+    vput(dp);
+    return 0;
+  }
+  struct vnode *vp = fs_create(dp, name, type, major, minor, open_existing);
+  vput(dp);
+  return vp;
+}
+
+int
+vfs_unlink_path(int pid, char *path)
+{
+  char name[MAXPATH];
+  struct vnode *dp = vfs_nameiparent(pid, path, name);
+  if(dp == 0)
+    return -1;
+  if(namecmp(name, ".") == 0 || namecmp(name, "..") == 0 || dp->type != T_DIR){
+    vput(dp);
+    return -1;
+  }
+
+  // Enforce mountpoint unlink rejection strictly inside single-threaded vfsd
+  // (zero reverse callbacks from filesystem daemons and zero TOCTOU window).
+  struct vnode *target = fs_lookup(dp, name);
+  if(target == 0){
+    vput(dp);
+    return -1;
+  }
+  if(vfs_mountpoint(target) != 0){
+    vput(target);
+    vput(dp);
+    return -1;
+  }
+  vput(target);
+
+  int r = fs_unlink(dp, name);
+  vput(dp);
+  return r;
+}
+
+int
+vfs_link_path(int pid, char *oldpath, char *newpath)
+{
+  char name[MAXPATH];
+  struct vnode *ip = vfs_namei(pid, oldpath);
+  if(ip == 0)
+    return -1;
+  struct vnode *dp = vfs_nameiparent(pid, newpath, name);
+  if(dp == 0){
+    vput(ip);
+    return -1;
+  }
+  int r = -1;
+  if(ip->mnt == dp->mnt)
+    r = fs_link(ip, dp, name);
+  vput(dp);
+  vput(ip);
+  return r;
+}
+
+static int
+vfs_valid_mount_dev(int dev)
+{
+  return dev == EXT2DEV || dev == FAT32DEV;
 }
 
 int
@@ -534,9 +434,9 @@ vfs_do_mount(int pid, char *fstype_str, char *path, int dev)
   if(path[0] == '\0' || (path[0] == '/' && path[1] == '\0'))
     return -1;
 
-  struct dentry *start = vfs_start_dentry_for_pid(pid, path);
+  char name[MAXPATH];
   int last_is_dot = 0;
-  struct dentry *mp = vfs_walk_dentry_from(start, path, 0, &last_is_dot);
+  struct dentry *mp = namex_dentry(pid, path, 0, name, 0, &last_is_dot);
   if(mp == 0)
     return -1;
   if(last_is_dot ||
@@ -607,9 +507,9 @@ vfs_do_umount(int pid, char *path)
   if(path == 0 || path[0] == '\0' || (path[0] == '/' && path[1] == '\0'))
     return -1;
 
-  struct dentry *start = vfs_start_dentry_for_pid(pid, path);
+  char name[MAXPATH];
   int last_is_dot = 0;
-  struct dentry *d = vfs_walk_dentry_from(start, path, 1, &last_is_dot);
+  struct dentry *d = namex_dentry(pid, path, 0, name, 1, &last_is_dot);
   if(d == 0)
     return -1;
 
