@@ -1,18 +1,20 @@
 #!/usr/bin/env bash
 set -u
-set -o pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 XV6_DIR="$ROOT_DIR/src"
 LOG_DIR="$SCRIPT_DIR/logs"
 TEST_ARCH="${TEST_ARCH:-riscv}"
+TEST_CPUS="${TEST_CPUS:-3}"
 LOG_SUFFIX=""
+CASE_NAME="test_baseline"
 if [ "$TEST_ARCH" != "riscv" ]; then
   LOG_SUFFIX="-$TEST_ARCH"
+  CASE_NAME="${TEST_ARCH}_baseline"
 fi
 
-TEST_LOG="$LOG_DIR/usertests-quick$LOG_SUFFIX.log"
+RAW_LOG="$LOG_DIR/usertests-quick$LOG_SUFFIX.log"
 RESULT_LOG="$LOG_DIR/result$LOG_SUFFIX.log"
 
 mkdir -p "$LOG_DIR"
@@ -23,16 +25,26 @@ if [ ! -f "$ROOT_DIR/build/$TEST_ARCH/fs.img" ]; then
   exit 1
 fi
 
-echo "[test_baseline] running usertests -q on $TEST_ARCH"
-(
-  cd "$XV6_DIR" || exit 1
-  # Hard time limit: if the guest panics, test-xv6.py blocks forever on
-  # an empty output pipe; turn that into a visible FAIL instead.
-  timeout 420 python3 test-xv6.py usertests -q
-) 2>&1 | tee "$TEST_LOG"
+echo "[test_baseline] running usertests -q on $TEST_ARCH (CPUS=$TEST_CPUS)"
+python3 "$ROOT_DIR/tests/runner/run_qemu_case.py" \
+  --case "$CASE_NAME" \
+  --xv6-dir "$XV6_DIR" \
+  --commands "$SCRIPT_DIR/cmds.sh" \
+  --log "$RAW_LOG" \
+  --cpus "$TEST_CPUS" \
+  --prompt-wait \
+  --cmd-timeout 360 \
+  --expect "usertests starting" \
+  --expect "ALL TESTS PASSED" \
+  --expect-count "BASELINE_QUICK_DONE" 2 \
+  --reject "SOME TESTS FAILED" \
+  --reject "FAILED" \
+  --reject "NO TESTS EXECUTED" \
+  --reject "panic:" \
+  --reject "kerneltrap"
 test_status=$?
 
-if [ "$test_status" -eq 0 ] && grep -q "ALL TESTS PASSED" "$TEST_LOG"; then
+if [ "$test_status" -eq 0 ]; then
   result="PASS"
 else
   result="FAIL"
@@ -41,7 +53,8 @@ fi
 {
   echo "Result: $result"
   echo "Test Status: $test_status"
-  echo "Test Log: $TEST_LOG"
+  echo "Command File: $SCRIPT_DIR/cmds.sh"
+  echo "Test Log: $RAW_LOG"
 } > "$RESULT_LOG"
 
 echo "[test_baseline] result: $result"

@@ -2,9 +2,11 @@
 import argparse
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -17,6 +19,22 @@ def read_commands(path):
                 continue
             commands.append(line)
     return commands
+
+
+def copy_disk_image(src_path, dst_path):
+    try:
+        subprocess.run(
+            ["cp", "--reflink=auto", src_path, dst_path],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        shutil.copyfile(src_path, dst_path)
+
+
+def _handle_sigterm(signum, _frame):
+    raise SystemExit(128 + signum)
 
 
 def main():
@@ -45,7 +63,12 @@ def main():
                              "seconds until all --expect patterns have appeared")
     parser.add_argument("--live", action="store_true",
                         help="mirror QEMU output to the terminal while saving the log")
+    parser.add_argument("--fs-img", default=None,
+                        help="path to disk image to attach; defaults to an isolated "
+                             "temporary copy of build/<arch>/fs.img")
     args = parser.parse_args()
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
 
     expected_counts = []
     for pattern, count_text in args.expect_count:
@@ -65,18 +88,49 @@ def main():
     print(f"[case] raw log:  {args.log}", flush=True)
     arch = os.environ.get("ARCH", "riscv")
     print(f"[case] arch:     {arch}", flush=True)
-    print(flush=True)
 
-    qemu = subprocess.Popen(
-        ["make", f"ARCH={arch}", f"CPUS={args.cpus}", "qemu"],
-        cwd=args.xv6_dir,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        preexec_fn=os.setsid,
-    )
-    os.set_blocking(qemu.stdout.fileno(), False)
+    fs_img_path = None
+    own_temp_fs_img = False
+    qemu = None
     log = bytearray()
+    result = "PASS"
+    failed_reason = ""
+    had_background = False
+
+    if args.fs_img:
+        fs_img_path = os.path.abspath(args.fs_img)
+        if not os.path.isfile(fs_img_path):
+            print(f"ERROR: --fs-img not found: {fs_img_path}", file=sys.stderr, flush=True)
+            return 1
+    else:
+        root_dir = os.path.abspath(os.path.join(args.xv6_dir, ".."))
+        src_img = os.path.abspath(
+            os.environ.get("XV6_FSIMG_SOURCE")
+            or os.path.join(root_dir, "build", arch, "fs.img")
+        )
+        if not os.path.isfile(src_img):
+            print(f"ERROR: source fs.img not found: {src_img}", file=sys.stderr, flush=True)
+            return 1
+        safe_case = re.sub(r"[^A-Za-z0-9_.-]+", "_", args.case)
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=f"xv6-{safe_case}-{arch}-",
+            suffix=".img",
+        )
+        os.close(fd)
+        fs_img_path = os.path.abspath(tmp_path)
+        own_temp_fs_img = True
+        try:
+            copy_disk_image(src_img, fs_img_path)
+        except Exception:
+            try:
+                os.remove(fs_img_path)
+            except OSError:
+                pass
+            raise
+
+    img_mode = "caller-supplied" if args.fs_img else "isolated-temp"
+    print(f"[case] fs.img:   {fs_img_path} ({img_mode})", flush=True)
+    print(flush=True)
 
     def drain(seconds):
         end = time.time() + seconds
@@ -176,11 +230,22 @@ def main():
                 quiet_since = None
         return False, "Command prompt timeout"
 
-    result = "PASS"
-    failed_reason = ""
-    had_background = False
-
     try:
+        qemu = subprocess.Popen(
+            [
+                "make",
+                f"ARCH={arch}",
+                f"CPUS={args.cpus}",
+                f"FSIMG={fs_img_path}",
+                "qemu-prebuilt",
+            ],
+            cwd=args.xv6_dir,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            preexec_fn=os.setsid,
+        )
+        os.set_blocking(qemu.stdout.fileno(), False)
         drain(args.boot_wait)
         if args.prompt_wait:
             ok, reason = wait_for_prompt(0, args.cmd_timeout)
@@ -276,40 +341,46 @@ def main():
                 result = "FAIL"
                 failed_reason = "Output count mismatch: " + "; ".join(mismatched)
     finally:
-        try:
-            if qemu.poll() is None and qemu.stdin:
-                qemu.stdin.write(b"\x01x")
-                qemu.stdin.flush()
-                qemu.wait(timeout=1.5)
-        except Exception:
-            pass
-        # Unconditionally signal the entire process group (pgid == qemu.pid
-        # from os.setsid) so orphaned qemu-system-* children are reaped even
-        # when the parent make process has already exited.
-        try:
-            os.killpg(qemu.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        except Exception:
-            pass
-        try:
-            qemu.wait(timeout=0.5)
-        except subprocess.TimeoutExpired:
-            pass
-        except Exception:
-            pass
-        try:
-            os.killpg(qemu.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        except Exception:
-            pass
-        try:
-            qemu.wait(timeout=2.0)
-        except Exception:
-            pass
+        if qemu is not None:
+            try:
+                if qemu.poll() is None and qemu.stdin:
+                    qemu.stdin.write(b"\x01x")
+                    qemu.stdin.flush()
+                    qemu.wait(timeout=1.5)
+            except Exception:
+                pass
+            # Unconditionally signal the entire process group (pgid == qemu.pid
+            # from os.setsid) so orphaned qemu-system-* children are reaped even
+            # when the parent make process has already exited.
+            try:
+                os.killpg(qemu.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except Exception:
+                pass
+            try:
+                qemu.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                pass
+            except Exception:
+                pass
+            try:
+                os.killpg(qemu.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except Exception:
+                pass
+            try:
+                qemu.wait(timeout=2.0)
+            except Exception:
+                pass
         with open(args.log, "wb") as f:
             f.write(log)
+        if own_temp_fs_img and fs_img_path:
+            try:
+                os.remove(fs_img_path)
+            except OSError:
+                pass
 
     print()
     for pattern in args.expect:

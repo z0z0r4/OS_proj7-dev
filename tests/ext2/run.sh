@@ -31,7 +31,7 @@ python3 "$ROOT_DIR/tests/runner/run_qemu_case.py" \
   --log "$RAW_LOG" \
   --prompt-wait \
   --cmd-timeout 180 \
-  --expect "mount: ext2 on /mnt dev 2" \
+  --expect-count "mount: ext2 on /mnt dev 2" 1 \
   --expect "verylongfilename.txt 2 " \
   --expect "ext2_path_beyond_legacy_128_limit_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef_tail.txt 2 " \
   --expect-count "ext2-long-ok" 2 \
@@ -40,8 +40,8 @@ python3 "$ROOT_DIR/tests/runner/run_qemu_case.py" \
   --expect-count "ext2-first" 2 \
   --expect-count "ext2-second" 2 \
   --expect-count "ext2-nested" 2 \
-  --expect "bigfile: ok" \
-  --expect "0 1 1048576" \
+  --expect-count "bigfile: ok (1048576 bytes, full)" 1 \
+  --expect-count "0 1 1048576 /mnt/hostbig.bin" 1 \
   --expect-count "EXT2_DONE" 2 \
   --reject "panic:" \
   --reject "kerneltrap" \
