@@ -280,13 +280,19 @@ main(void)
   create_empty_file("/xv6_nedir/child");
 
   write_filled_file("/xv6_evict", 'E', NBUF + 16);
-  const char *root_leaves[] = {
-    "/cat", "/echo", "/forktest", "/grep", "/init", "/kill",
-    "/ln", "/ls", "/mkdir", "/mount", "/umount", "/rm",
-    "/sh", "/wc", "/zombie", "/hello", "/test1", "/test2"
-  };
-  for(int i = 0; i < (int)(sizeof(root_leaves) / sizeof(root_leaves[0])); i++)
-    (void)stat(root_leaves[i], &st);
+  if(mkdir("/xv6_evd") < 0)
+    fail("mkdir /xv6_evd failed");
+  for(int i = 0; i < DENTRY_CACHE_PER_MNT + 4; i++){
+    char ep[32];
+    ep[0] = '/'; ep[1] = 'x'; ep[2] = 'v'; ep[3] = '6'; ep[4] = '_';
+    ep[5] = 'e'; ep[6] = 'v'; ep[7] = 'd'; ep[8] = '/'; ep[9] = 'e';
+    ep[10] = (char)('0' + ((i / 100) % 10));
+    ep[11] = (char)('0' + ((i / 10) % 10));
+    ep[12] = (char)('0' + (i % 10));
+    ep[13] = '\0';
+    create_empty_file(ep);
+    (void)stat(ep, &st);
+  }
 
   int evfd = open("/xv6_evict", O_RDONLY);
   if(evfd < 0)
