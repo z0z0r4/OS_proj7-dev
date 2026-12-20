@@ -21,7 +21,7 @@
 #include "user/lib/user.h"
 #include "user/lib/ipc_loop.h"
 
-#define STAGE_SZ               4096
+#define STAGE_SZ               16384
 #define VFS_DEFERRED           (-0x40000000)
 
 #define DFLAGS_UNBACKED        0x01

@@ -102,35 +102,55 @@ write_log(struct xv6_log *lg)
 static int
 install_trans(struct xv6_log *lg, int recovering)
 {
-  for(int tail = 0; tail < lg->lh.n; tail++){
-    struct bbuf *dbuf = bcache_get(lg->bc, (uint64)(uint)lg->lh.block[tail]);
-    if(dbuf == 0){
+  struct bbuf *dbufs[BLK_MAX_IO_BLOCKS];
+  for(int tail = 0; tail < lg->lh.n; ){
+    uint64 start_blk = (uint64)(uint)lg->lh.block[tail];
+    uint run = 1;
+    while(tail + (int)run < lg->lh.n && run < BLK_MAX_IO_BLOCKS &&
+          (uint64)(uint)lg->lh.block[tail + (int)run] == start_blk + run)
+      run++;
+
+    uint got = 0;
+    int fail = 0;
+    for(; got < run; got++){
+      struct bbuf *dbuf = bcache_get(lg->bc, start_blk + got);
+      if(dbuf == 0){
+        fail = 1;
+        break;
+      }
+      dbufs[got] = dbuf;
+      if(recovering || !dbuf->valid){
+        struct bbuf *lbuf = bcache_read(lg->bc, (uint64)(lg->start + (uint)tail + 1 + got));
+        if(lbuf == 0){
+          got++;
+          fail = 1;
+          break;
+        }
+        memmove(dbuf->data, lbuf->data, BSIZE);
+        bcache_relse(lg->bc, lbuf);
+      }
+      memmove(log_io_batch + (uint64)got * BSIZE, dbuf->data, BSIZE);
+    }
+    if(fail){
+      for(uint j = 0; j < got; j++)
+        bcache_relse(lg->bc, dbufs[j]);
       if(!recovering)
         unpin_range(lg, tail, 1);
       return -1;
     }
 
-    if(recovering || !dbuf->valid){
-      struct bbuf *lbuf = bcache_read(lg->bc, (uint64)(lg->start + (uint)tail + 1));
-      if(lbuf == 0){
-        bcache_relse(lg->bc, dbuf);
-        if(!recovering)
-          unpin_range(lg, tail, 1);
-        return -1;
-      }
-      memmove(dbuf->data, lbuf->data, BSIZE);
-      bcache_relse(lg->bc, lbuf);
+    int rc = bcache_write_contig(lg->bc, start_blk, log_io_batch, run);
+    for(uint k = 0; k < run; k++){
+      if(!recovering)
+        bcache_unpin(lg->bc, dbufs[k]);
+      bcache_relse(lg->bc, dbufs[k]);
     }
-
-    int rc = bcache_write(lg->bc, dbuf);
-    if(!recovering)
-      bcache_unpin(lg->bc, dbuf);
-    bcache_relse(lg->bc, dbuf);
     if(rc < 0){
       if(!recovering)
-        unpin_range(lg, tail + 1, 1);
+        unpin_range(lg, tail + (int)run, 1);
       return -1;
     }
+    tail += (int)run;
   }
   return 0;
 }
