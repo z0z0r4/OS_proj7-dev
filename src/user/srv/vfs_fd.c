@@ -6,6 +6,9 @@
 
 #include "user/srv/vfs_internal.h"
 
+_Static_assert(PIPESIZE > 0 && (PIPESIZE & (PIPESIZE - 1)) == 0,
+               "PIPESIZE must be a power of two");
+
 struct vfs_proc  procs[NPROC];
 struct vfs_file  vfiles[NFILE];
 struct vfs_pipe  pipes[NPIPE];
@@ -95,10 +98,11 @@ alloc_pipe_slot(void)
 {
   for(int i = 0; i < NPIPE; i++){
     if(!pipes[i].used){
-      memset(&pipes[i], 0, sizeof(pipes[i]));
       pipes[i].used = 1;
       pipes[i].readopen = 1;
       pipes[i].writeopen = 1;
+      pipes[i].nread = 0;
+      pipes[i].nwrite = 0;
       return i;
     }
   }
@@ -163,8 +167,11 @@ pipe_close_end(int pipe_id, int writable)
 
   pump_pipe(pipe_id);
 
-  if(!pi->readopen && !pi->writeopen)
-    memset(pi, 0, sizeof(*pi));
+  if(!pi->readopen && !pi->writeopen){
+    pi->used = 0;
+    pi->nread = 0;
+    pi->nwrite = 0;
+  }
 }
 
 void
@@ -210,11 +217,15 @@ pipe_step_read(struct vfs_pipe *pi, uint64 rcvid, uint32 n)
 
   uint32 avail = pi->nwrite - pi->nread;
   uint32 m = (n < avail) ? n : avail;
-  char stage[PIPESIZE];
-  for(uint32 i = 0; i < m; i++)
-    stage[i] = pi->data[(pi->nread + i) % PIPESIZE];
+  uint32 idx = pi->nread & (PIPESIZE - 1);
+  uint32 first = PIPESIZE - idx;
+  if(first > m)
+    first = m;
+  uint32 second = m - first;
 
-  int rc = ipc_grant_write(rcvid, 0, 0, stage, m);
+  int rc = ipc_grant_write(rcvid, 0, 0, &pi->data[idx], first);
+  if(rc == EIPC_OK && second > 0)
+    rc = ipc_grant_write(rcvid, 0, first, &pi->data[0], second);
   if(rc == EIPC_DEAD)
     return 1;
   if(rc != EIPC_OK){
@@ -239,7 +250,6 @@ pipe_step_write(struct vfs_pipe *pi, uint64 rcvid, uint32 n, uint32 *io_off)
     return 1;
   }
 
-  char stage[PIPESIZE];
   uint32 off = *io_off;
 
   while(off < n && (pi->nwrite - pi->nread) < PIPESIZE){
@@ -253,7 +263,15 @@ pipe_step_write(struct vfs_pipe *pi, uint64 rcvid, uint32 n, uint32 *io_off)
     if(chunk > space)
       chunk = space;
 
-    int rc = ipc_grant_read(rcvid, 0, stage, off, chunk);
+    uint32 idx = pi->nwrite & (PIPESIZE - 1);
+    uint32 first = PIPESIZE - idx;
+    if(first > chunk)
+      first = chunk;
+    uint32 second = chunk - first;
+
+    int rc = ipc_grant_read(rcvid, 0, &pi->data[idx], off, first);
+    if(rc == EIPC_OK && second > 0)
+      rc = ipc_grant_read(rcvid, 0, &pi->data[0], off + first, second);
     if(rc == EIPC_DEAD){
       *io_off = off;
       return 1;
@@ -264,8 +282,6 @@ pipe_step_write(struct vfs_pipe *pi, uint64 rcvid, uint32 n, uint32 *io_off)
       return 1;
     }
 
-    for(uint32 i = 0; i < chunk; i++)
-      pi->data[(pi->nwrite + i) % PIPESIZE] = stage[i];
     pi->nwrite += chunk;
     off += chunk;
   }
