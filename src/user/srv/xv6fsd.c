@@ -158,15 +158,16 @@ xv6_tx_end(void)
   return 0;
 }
 
-static struct xv6_inode *
-xi_find_pinned(uint64 inum)
+static int
+xi_find_pinned(uint64 inum, struct xv6_inode **out)
 {
   struct xv6_inode *xi = xi_find(inum);
   if(xi == 0 || xi->vfs_refs == 0)
-    return 0;
+    return FS_ERR_BADF;
   if(xi_ensure_valid(xi) < 0)
-    return 0;
-  return xi;
+    return FS_ERR_IO;
+  *out = xi;
+  return FS_OK;
 }
 
 static struct xv6_inode *
@@ -197,41 +198,42 @@ xi_release_temp(struct xv6_inode *xi)
     xi_free_slot(xi);
 }
 
-static struct xv6_inode *
-xi_load(uint inum, int pin)
+static int
+xi_load(uint inum, int pin, struct xv6_inode **out)
 {
   if(inum == 0 || inum >= sb.ninodes)
-    return 0;
+    return FS_ERR_IO;
   if(xlog.needs_recover){
     if(xv6_log_recover_pending(&xlog) < 0)
-      return 0;
+      return FS_ERR_IO;
     xi_invalidate_all();
   }
 
   struct xv6_inode *xi = xi_find(inum);
   if(xi != 0){
     if(xi_ensure_valid(xi) < 0)
-      return 0;
+      return FS_ERR_IO;
     if(pin)
       xi->vfs_refs++;
-    return xi;
+    *out = xi;
+    return FS_OK;
   }
 
   xi = xi_alloc_slot();
   if(xi == 0)
-    return 0;
+    return FS_ERR_NOMEM;
 
   struct bbuf *bp = bcache_read(&bc, IBLOCK(inum, sb));
   if(bp == 0){
     xi_free_slot(xi);
-    return 0;
+    return FS_ERR_IO;
   }
 
   struct dinode *dip = (struct dinode *)bp->data + (inum % IPB);
   if(dip->type == 0){
     bcache_relse(&bc, bp);
     xi_free_slot(xi);
-    return 0;
+    return FS_ERR_IO;
   }
 
   xi->inum = inum;
@@ -244,7 +246,8 @@ xi_load(uint inum, int pin)
   xi->size = dip->size;
   memmove(xi->addrs, dip->addrs, sizeof(xi->addrs));
   bcache_relse(&bc, bp);
-  return xi;
+  *out = xi;
+  return FS_OK;
 }
 
 // ---- Low-level disk block & inode primitives (caller inside xv6_log_begin) ----
@@ -262,13 +265,14 @@ xv6_bzero(uint bno)
   return rc;
 }
 
-static uint
-xv6_balloc(void)
+static int
+xv6_balloc(uint *bno_out)
 {
+  *bno_out = 0;
   for(uint b = 0; b < sb.size; b += BPB){
     struct bbuf *bp = bcache_read(&bc, BBLOCK(b, sb));
     if(bp == 0)
-      return 0;
+      return FS_ERR_IO;
     for(uint bi = 0; bi < BPB && b + bi < sb.size; bi++){
       uchar m = (uchar)(1U << (bi % 8));
       if((bp->data[bi / 8] & m) == 0){
@@ -276,15 +280,16 @@ xv6_balloc(void)
         int rc = xv6_log_write(&xlog, bp);
         bcache_relse(&bc, bp);
         if(rc < 0)
-          return 0;
+          return FS_ERR_IO;
         if(xv6_bzero(b + bi) < 0)
-          return 0;
-        return b + bi;
+          return FS_ERR_IO;
+        *bno_out = b + bi;
+        return FS_OK;
       }
     }
     bcache_relse(&bc, bp);
   }
-  return 0;
+  return FS_ERR_NOSPC;
 }
 
 static int
@@ -325,50 +330,57 @@ xv6_iupdate(const struct xv6_inode *xi)
   return rc;
 }
 
-static uint
-xv6_bmap(struct xv6_inode *xi, uint bn, int alloc)
+static int
+xv6_bmap(struct xv6_inode *xi, uint bn, int alloc, uint *addr_out)
 {
   uint addr;
+  *addr_out = 0;
 
   if(bn < NDIRECT){
     if((addr = xi->addrs[bn]) == 0){
       if(!alloc)
-        return 0;
-      addr = xv6_balloc();
-      if(addr == 0)
-        return 0;
+        return FS_OK;
+      int arc = xv6_balloc(&addr);
+      if(arc != FS_OK)
+        return arc;
       xi->addrs[bn] = addr;
     }
-    return addr;
+    *addr_out = addr;
+    return FS_OK;
   }
   bn -= NDIRECT;
 
   if(bn < NINDIRECT){
     if((addr = xi->addrs[NDIRECT]) == 0){
       if(!alloc)
-        return 0;
-      addr = xv6_balloc();
-      if(addr == 0)
-        return 0;
+        return FS_OK;
+      int arc = xv6_balloc(&addr);
+      if(arc != FS_OK)
+        return arc;
       xi->addrs[NDIRECT] = addr;
     }
     struct bbuf *bp = bcache_read(&bc, addr);
     if(bp == 0)
-      return 0;
+      return FS_ERR_IO;
     uint *a = (uint *)bp->data;
     if((addr = a[bn]) == 0 && alloc){
-      addr = xv6_balloc();
-      if(addr != 0){
-        a[bn] = addr;
-        if(xv6_log_write(&xlog, bp) < 0)
-          addr = 0;
+      int arc = xv6_balloc(&addr);
+      if(arc != FS_OK){
+        bcache_relse(&bc, bp);
+        return arc;
+      }
+      a[bn] = addr;
+      if(xv6_log_write(&xlog, bp) < 0){
+        bcache_relse(&bc, bp);
+        return FS_ERR_IO;
       }
     }
     bcache_relse(&bc, bp);
-    return addr;
+    *addr_out = addr;
+    return FS_OK;
   }
 
-  return 0;
+  return alloc ? FS_ERR_INVAL : FS_OK;
 }
 
 static int
@@ -432,12 +444,15 @@ xv6_read_local(struct xv6_inode *xi, uchar *dst, uint off, uint n)
 
   uint tot = 0;
   while(tot < n){
-    uint addr = xv6_bmap(xi, off / BSIZE, 0);
+    uint addr = 0;
+    int brc = xv6_bmap(xi, off / BSIZE, 0, &addr);
+    if(brc != FS_OK)
+      return brc;
     if(addr == 0)
       break;
     struct bbuf *bp = bcache_read(&bc, addr);
     if(bp == 0)
-      return -1;
+      return FS_ERR_IO;
     uint m = min_u(n - tot, BSIZE - (off % BSIZE));
     memmove(dst + tot, bp->data + (off % BSIZE), m);
     bcache_relse(&bc, bp);
@@ -451,22 +466,29 @@ static int
 xv6_write_local_tx(struct xv6_inode *xi, const uchar *src, uint off, uint n)
 {
   if(off > xi->size || off + n < off)
-    return -1;
+    return FS_ERR_INVAL;
   if(off + n > MAXFILE * BSIZE)
-    return -1;
+    return FS_ERR_INVAL;
 
   uint tot = 0;
+  int err = FS_ERR_IO;
   while(tot < n){
-    uint addr = xv6_bmap(xi, off / BSIZE, 1);
-    if(addr == 0)
+    uint addr = 0;
+    int brc = xv6_bmap(xi, off / BSIZE, 1, &addr);
+    if(brc != FS_OK){
+      err = brc;
       break;
+    }
     struct bbuf *bp = bcache_read(&bc, addr);
-    if(bp == 0)
+    if(bp == 0){
+      err = FS_ERR_IO;
       break;
+    }
     uint m = min_u(n - tot, BSIZE - (off % BSIZE));
     memmove(bp->data + (off % BSIZE), src + tot, m);
     if(xv6_log_write(&xlog, bp) < 0){
       bcache_relse(&bc, bp);
+      err = FS_ERR_IO;
       break;
     }
     bcache_relse(&bc, bp);
@@ -474,45 +496,59 @@ xv6_write_local_tx(struct xv6_inode *xi, const uchar *src, uint off, uint n)
     off += m;
   }
 
+  if(tot != n)
+    return err;
   if(off > xi->size)
     xi->size = off;
   if(xv6_iupdate(xi) < 0)
-    return -1;
+    return FS_ERR_IO;
   return (int)tot;
 }
 
-static uint
-xv6_dirlookup_inum(struct xv6_inode *dp, const char name[DIRSIZ], uint *poff)
+static int
+xv6_dirlookup(struct xv6_inode *dp, const char name[DIRSIZ],
+              uint *inum_out, uint *poff)
 {
   if(dp->type != T_DIR)
-    return 0;
+    return FS_ERR_NOTDIR;
 
   struct dirent de;
   for(uint off = 0; off < dp->size; off += sizeof(de)){
-    if(xv6_read_local(dp, (uchar *)&de, off, sizeof(de)) != (int)sizeof(de))
-      return 0;
+    int rr = xv6_read_local(dp, (uchar *)&de, off, sizeof(de));
+    if(rr < 0)
+      return rr;
+    if(rr != (int)sizeof(de))
+      return FS_ERR_IO;
     if(de.inum == 0)
       continue;
     if(xv6_namecmp(name, de.name) == 0){
+      if(inum_out)
+        *inum_out = de.inum;
       if(poff)
         *poff = off;
-      return de.inum;
+      return FS_OK;
     }
   }
-  return 0;
+  return FS_ERR_NOENT;
 }
 
 static int
 xv6_dirlink_tx(struct xv6_inode *dp, const char name[DIRSIZ], uint inum)
 {
-  if(xv6_dirlookup_inum(dp, name, 0) != 0)
-    return -1;
+  int lrc = xv6_dirlookup(dp, name, 0, 0);
+  if(lrc == FS_OK)
+    return FS_ERR_EXIST;
+  if(lrc != FS_ERR_NOENT)
+    return lrc;
 
   struct dirent de;
   uint off;
   for(off = 0; off < dp->size; off += sizeof(de)){
-    if(xv6_read_local(dp, (uchar *)&de, off, sizeof(de)) != (int)sizeof(de))
-      return -1;
+    int rr = xv6_read_local(dp, (uchar *)&de, off, sizeof(de));
+    if(rr < 0)
+      return rr;
+    if(rr != (int)sizeof(de))
+      return FS_ERR_IO;
     if(de.inum == 0)
       break;
   }
@@ -520,22 +556,28 @@ xv6_dirlink_tx(struct xv6_inode *dp, const char name[DIRSIZ], uint inum)
   memset(&de, 0, sizeof(de));
   memmove(de.name, name, DIRSIZ);
   de.inum = (ushort)inum;
-  if(xv6_write_local_tx(dp, (const uchar *)&de, off, sizeof(de)) != (int)sizeof(de))
-    return -1;
-  return 0;
+  int wrc = xv6_write_local_tx(dp, (const uchar *)&de, off, sizeof(de));
+  if(wrc < 0)
+    return wrc;
+  if(wrc != (int)sizeof(de))
+    return FS_ERR_IO;
+  return FS_OK;
 }
 
 static int
-xv6_isdirempty(struct xv6_inode *dp)
+xv6_check_dir_empty(struct xv6_inode *dp)
 {
   struct dirent de;
   for(uint off = 2 * sizeof(de); off < dp->size; off += sizeof(de)){
-    if(xv6_read_local(dp, (uchar *)&de, off, sizeof(de)) != (int)sizeof(de))
-      return 0;
+    int rr = xv6_read_local(dp, (uchar *)&de, off, sizeof(de));
+    if(rr < 0)
+      return rr;
+    if(rr != (int)sizeof(de))
+      return FS_ERR_IO;
     if(de.inum != 0)
-      return 0;
+      return FS_ERR_NOTEMPTY;
   }
-  return 1;
+  return FS_OK;
 }
 
 // ---- Superblock validation & orphan reclaim on mount ----
@@ -575,8 +617,8 @@ xv6_ireclaim(void)
     int orphan = (dip->type != 0 && dip->nlink == 0);
     bcache_relse(&bc, bp);
     if(orphan){
-      struct xv6_inode *xi = xi_load(inum, 0);
-      if(xi != 0){
+      struct xv6_inode *xi = 0;
+      if(xi_load(inum, 0, &xi) == FS_OK){
         xv6_reclaim_inode(xi);
         xi_free_slot(xi);
       }
@@ -618,13 +660,14 @@ xv6_op_mount(void *ctx, uint dev, uint64 vblocks, struct fs_node_info *root_out)
 
   xv6_ireclaim();
 
-  struct xv6_inode *root = xi_load(ROOTINO, 1);
-  if(root == 0 || root->type != T_DIR){
+  struct xv6_inode *root = 0;
+  int rrc = xi_load(ROOTINO, 1, &root);
+  if(rrc != FS_OK || root->type != T_DIR){
     if(root != 0){
       root->vfs_refs = 0;
       xi_free_slot(root);
     }
-    return FS_ERR_IO;
+    return (rrc != FS_OK) ? rrc : FS_ERR_IO;
   }
 
   xv6_fill_node(root, root_out);
@@ -636,9 +679,10 @@ xv6_op_lookup(void *ctx, uint64 dir_inum, const char *raw_name, uint nlen,
               struct fs_node_info *out)
 {
   (void)ctx;
-  struct xv6_inode *dp = xi_find_pinned(dir_inum);
-  if(dp == 0)
-    return FS_ERR_BADF;
+  struct xv6_inode *dp = 0;
+  int prc = xi_find_pinned(dir_inum, &dp);
+  if(prc != FS_OK)
+    return prc;
   if(dp->type != T_DIR)
     return FS_ERR_NOTDIR;
 
@@ -646,13 +690,15 @@ xv6_op_lookup(void *ctx, uint64 dir_inum, const char *raw_name, uint nlen,
   if(xv6_encode_name(raw_name, nlen, name) < 0)
     return FS_ERR_INVAL;
 
-  uint inum = xv6_dirlookup_inum(dp, name, 0);
-  if(inum == 0)
-    return FS_ERR_NOENT;
+  uint inum = 0;
+  int lrc = xv6_dirlookup(dp, name, &inum, 0);
+  if(lrc != FS_OK)
+    return lrc;
 
-  struct xv6_inode *xi = xi_load(inum, 1);
-  if(xi == 0)
-    return FS_ERR_NOMEM;
+  struct xv6_inode *xi = 0;
+  int xrc = xi_load(inum, 1, &xi);
+  if(xrc != FS_OK)
+    return xrc;
   xv6_fill_node(xi, out);
   return FS_OK;
 }
@@ -662,9 +708,10 @@ xv6_create_common(uint64 dir_inum, const char *raw_name, uint nlen,
                   short type, short major, short minor, int open_existing,
                   struct fs_node_info *out)
 {
-  struct xv6_inode *dp = xi_find_pinned(dir_inum);
-  if(dp == 0)
-    return FS_ERR_BADF;
+  struct xv6_inode *dp = 0;
+  int prc = xi_find_pinned(dir_inum, &dp);
+  if(prc != FS_OK)
+    return prc;
   if(dp->type != T_DIR)
     return FS_ERR_NOTDIR;
   if(dp->nlink < 1)
@@ -676,11 +723,13 @@ xv6_create_common(uint64 dir_inum, const char *raw_name, uint nlen,
   if(xv6_namecmp(name, ".") == 0 || xv6_namecmp(name, "..") == 0)
     return FS_ERR_INVAL;
 
-  uint existing_inum = xv6_dirlookup_inum(dp, name, 0);
-  if(existing_inum != 0){
-    struct xv6_inode *ex = xi_load(existing_inum, 0);
-    if(ex == 0)
-      return FS_ERR_NOMEM;
+  uint existing_inum = 0;
+  int lrc = xv6_dirlookup(dp, name, &existing_inum, 0);
+  if(lrc == FS_OK){
+    struct xv6_inode *ex = 0;
+    int xrc = xi_load(existing_inum, 0, &ex);
+    if(xrc != FS_OK)
+      return xrc;
     if(open_existing && type == T_FILE &&
        (ex->type == T_FILE || ex->type == T_DEVICE)){
       ex->vfs_refs++;
@@ -690,6 +739,8 @@ xv6_create_common(uint64 dir_inum, const char *raw_name, uint nlen,
     xi_release_temp(ex);
     return FS_ERR_EXIST;
   }
+  if(lrc != FS_ERR_NOENT)
+    return lrc;
 
   // Reserve in-memory tracking slot BEFORE mutating on-disk state.
   struct xv6_inode *xi = xi_alloc_slot();
@@ -747,6 +798,7 @@ xv6_create_common(uint64 dir_inum, const char *raw_name, uint nlen,
   xi->nlink = 1;
   xi->size = 0;
 
+  int fail_rc = FS_ERR_IO;
   if(type == T_DIR){
     char dot[DIRSIZ];
     char dotdot[DIRSIZ];
@@ -755,13 +807,20 @@ xv6_create_common(uint64 dir_inum, const char *raw_name, uint nlen,
     dot[0] = '.';
     dotdot[0] = '.';
     dotdot[1] = '.';
-    if(xv6_dirlink_tx(xi, dot, xi->inum) < 0 ||
-       xv6_dirlink_tx(xi, dotdot, dp->inum) < 0)
+    int drc = xv6_dirlink_tx(xi, dot, xi->inum);
+    if(drc == FS_OK)
+      drc = xv6_dirlink_tx(xi, dotdot, dp->inum);
+    if(drc != FS_OK){
+      fail_rc = drc;
       goto fail;
+    }
   }
 
-  if(xv6_dirlink_tx(dp, name, xi->inum) < 0)
+  int drc = xv6_dirlink_tx(dp, name, xi->inum);
+  if(drc != FS_OK){
+    fail_rc = drc;
     goto fail;
+  }
 
   if(type == T_DIR){
     dp->nlink++;
@@ -781,7 +840,7 @@ fail:
   xlog.err = 1;
   xv6_tx_end();
   xi_free_slot(xi);
-  return FS_ERR_IO;
+  return fail_rc;
 }
 
 static int
@@ -804,9 +863,10 @@ static int
 xv6_op_unlink(void *ctx, uint64 dir_inum, const char *raw_name, uint nlen)
 {
   (void)ctx;
-  struct xv6_inode *dp = xi_find_pinned(dir_inum);
-  if(dp == 0)
-    return FS_ERR_BADF;
+  struct xv6_inode *dp = 0;
+  int prc = xi_find_pinned(dir_inum, &dp);
+  if(prc != FS_OK)
+    return prc;
   if(dp->type != T_DIR)
     return FS_ERR_NOTDIR;
   if(dp->nlink < 1)
@@ -819,22 +879,27 @@ xv6_op_unlink(void *ctx, uint64 dir_inum, const char *raw_name, uint nlen)
     return FS_ERR_INVAL;
 
   uint off = 0;
-  uint inum = xv6_dirlookup_inum(dp, name, &off);
-  if(inum == 0)
-    return FS_ERR_NOENT;
+  uint inum = 0;
+  int lrc = xv6_dirlookup(dp, name, &inum, &off);
+  if(lrc != FS_OK)
+    return lrc;
   if(inum == dp->inum)
     return FS_ERR_INVAL;
 
-  struct xv6_inode *target = xi_load(inum, 0);
-  if(target == 0)
-    return FS_ERR_NOMEM;
+  struct xv6_inode *target = 0;
+  int xrc = xi_load(inum, 0, &target);
+  if(xrc != FS_OK)
+    return xrc;
   if(target->nlink < 1){
     xi_release_temp(target);
     return FS_ERR_IO;
   }
-  if(target->type == T_DIR && !xv6_isdirempty(target)){
-    xi_release_temp(target);
-    return FS_ERR_NOTEMPTY;
+  if(target->type == T_DIR){
+    int erc = xv6_check_dir_empty(target);
+    if(erc != FS_OK){
+      xi_release_temp(target);
+      return erc;
+    }
   }
 
   if(xv6_log_begin(&xlog) < 0){
@@ -890,10 +955,14 @@ xv6_op_link(void *ctx, uint64 target_inum, uint64 dir_inum,
             const char *raw_name, uint nlen)
 {
   (void)ctx;
-  struct xv6_inode *target = xi_find_pinned(target_inum);
-  struct xv6_inode *dp = xi_find_pinned(dir_inum);
-  if(target == 0 || dp == 0)
-    return FS_ERR_BADF;
+  struct xv6_inode *target = 0;
+  struct xv6_inode *dp = 0;
+  int trc = xi_find_pinned(target_inum, &target);
+  if(trc != FS_OK)
+    return trc;
+  int dprc = xi_find_pinned(dir_inum, &dp);
+  if(dprc != FS_OK)
+    return dprc;
   if(target->type == T_DIR)
     return FS_ERR_ISDIR;
   if(dp->type != T_DIR)
@@ -905,6 +974,12 @@ xv6_op_link(void *ctx, uint64 target_inum, uint64 dir_inum,
   if(xv6_encode_name(raw_name, nlen, name) < 0)
     return FS_ERR_INVAL;
 
+  int lrc = xv6_dirlookup(dp, name, 0, 0);
+  if(lrc == FS_OK)
+    return FS_ERR_EXIST;
+  if(lrc != FS_ERR_NOENT)
+    return lrc;
+
   if(xv6_log_begin(&xlog) < 0)
     return FS_ERR_IO;
 
@@ -915,10 +990,11 @@ xv6_op_link(void *ctx, uint64 target_inum, uint64 dir_inum,
     return FS_ERR_IO;
   }
 
-  if(xv6_dirlink_tx(dp, name, target->inum) < 0){
+  int drc = xv6_dirlink_tx(dp, name, target->inum);
+  if(drc != FS_OK){
     xlog.err = 1;
     xv6_tx_end();
-    return FS_ERR_EXIST;
+    return drc;
   }
 
   if(xv6_tx_end() < 0)
@@ -931,9 +1007,10 @@ static int
 xv6_op_read(void *ctx, uint64 rcvid, uint64 inum, uint *off_io, uint n)
 {
   (void)ctx;
-  struct xv6_inode *xi = xi_find_pinned(inum);
-  if(xi == 0)
-    return FS_ERR_BADF;
+  struct xv6_inode *xi = 0;
+  int prc = xi_find_pinned(inum, &xi);
+  if(prc != FS_OK)
+    return prc;
   if(xi->type == T_DIR)
     return FS_ERR_ISDIR;
 
@@ -946,7 +1023,10 @@ xv6_op_read(void *ctx, uint64 rcvid, uint64 inum, uint *off_io, uint n)
   uint tot = 0;
   uint cur_off = off;
   while(tot < n){
-    uint addr = xv6_bmap(xi, cur_off / BSIZE, 0);
+    uint addr = 0;
+    int brc = xv6_bmap(xi, cur_off / BSIZE, 0, &addr);
+    if(brc != FS_OK)
+      return brc;
     if(addr == 0)
       break;
     struct bbuf *bp = bcache_read(&bc, addr);
@@ -982,9 +1062,10 @@ static int
 xv6_op_readdir(void *ctx, uint64 rcvid, uint64 inum, uint *off_io, uint n)
 {
   (void)ctx;
-  struct xv6_inode *xi = xi_find_pinned(inum);
-  if(xi == 0)
-    return FS_ERR_BADF;
+  struct xv6_inode *xi = 0;
+  int prc = xi_find_pinned(inum, &xi);
+  if(prc != FS_OK)
+    return prc;
   if(xi->type != T_DIR)
     return FS_ERR_NOTDIR;
 
@@ -1061,9 +1142,10 @@ static int
 xv6_op_write(void *ctx, uint64 rcvid, uint64 inum, uint off, uint n)
 {
   (void)ctx;
-  struct xv6_inode *xi = xi_find_pinned(inum);
-  if(xi == 0)
-    return FS_ERR_BADF;
+  struct xv6_inode *xi = 0;
+  int prc = xi_find_pinned(inum, &xi);
+  if(prc != FS_OK)
+    return prc;
 
   if(n == 0)
     return 0;
@@ -1097,19 +1179,23 @@ xv6_op_write(void *ctx, uint64 rcvid, uint64 inum, uint off, uint n)
         last_err = FS_ERR_INVAL;
         break;
       }
+      int full_blk = ((cur_off % BSIZE) == 0 && m == BSIZE);
 
-      uint addr = xv6_bmap(xi, cur_off / BSIZE, 1);
-      if(addr == 0){
-        last_err = FS_ERR_NOSPC;
+      uint addr = 0;
+      int brc = xv6_bmap(xi, cur_off / BSIZE, 1, &addr);
+      if(brc != FS_OK){
+        last_err = brc;
         break;
       }
 
-      struct bbuf *bp = bcache_read(&bc, addr);
+      struct bbuf *bp = full_blk ? bcache_get(&bc, addr) : bcache_read(&bc, addr);
       if(bp == 0){
         last_err = FS_ERR_IO;
         break;
       }
       memmove(bp->data + (cur_off % BSIZE), io_buf, m);
+      if(full_blk)
+        bp->valid = 1;
       if(xv6_log_write(&xlog, bp) < 0){
         bcache_relse(&bc, bp);
         last_err = FS_ERR_IO;
@@ -1120,15 +1206,19 @@ xv6_op_write(void *ctx, uint64 rcvid, uint64 inum, uint off, uint n)
       cur_off += m;
     }
 
+    if(tot == 0){
+      xlog.err = 1;
+      xv6_tx_end();
+      break;
+    }
+
     if(cur_off > xi->size)
       xi->size = cur_off;
-    if(tot > 0 || xlog.lh.n > 0){
-      if(xv6_iupdate(xi) < 0){
-        xlog.err = 1;
-        xv6_tx_end();
-        last_err = FS_ERR_IO;
-        break;
-      }
+    if(xv6_iupdate(xi) < 0){
+      xlog.err = 1;
+      xv6_tx_end();
+      last_err = FS_ERR_IO;
+      break;
     }
 
     if(xv6_tx_end() < 0){
@@ -1148,9 +1238,10 @@ static int
 xv6_op_stat(void *ctx, uint64 inum, struct fs_stat_info *out)
 {
   (void)ctx;
-  struct xv6_inode *xi = xi_find_pinned(inum);
-  if(xi == 0)
-    return FS_ERR_BADF;
+  struct xv6_inode *xi = 0;
+  int prc = xi_find_pinned(inum, &xi);
+  if(prc != FS_OK)
+    return prc;
 
   out->type = xi->type;
   out->nlink = xi->nlink;
@@ -1162,9 +1253,10 @@ static int
 xv6_op_trunc(void *ctx, uint64 inum)
 {
   (void)ctx;
-  struct xv6_inode *xi = xi_find_pinned(inum);
-  if(xi == 0)
-    return FS_ERR_BADF;
+  struct xv6_inode *xi = 0;
+  int prc = xi_find_pinned(inum, &xi);
+  if(prc != FS_OK)
+    return prc;
 
   if(xv6_log_begin(&xlog) < 0)
     return FS_ERR_IO;

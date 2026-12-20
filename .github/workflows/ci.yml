@@ -175,6 +175,7 @@ jobs:
             remount_io
             mount_storm
             microkernel
+            fsck
           )
 
           failed=0
