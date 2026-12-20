@@ -5,9 +5,11 @@
 #define NOFILE              16                  // open files per process
 #define NFILE              100                  // open files per system
 #define NPIPE               64                  // active pipes system-wide
-#define PIPESIZE           512                  // pipe ring buffer bytes
+#define PIPESIZE          4096                  // pipe ring buffer bytes
 #define NINODE              64                  // maximum active inodes/nodes per FS backend
 #define NVNODE             (NINODE * 3)         // maximum cached vnodes in vfsd
+#define NDENTRY             NVNODE              // maximum directory entry nodes in vfsd
+#define DENTRY_CACHE_PER_MNT 16                 // maximum cached leaf dentries per mount
 #define NMOUNT               8                  // maximum active mount table entries
 #define NEXEC_SLOT          16                  // maximum concurrent kernel exec stream handles
 #define NDEV                10                  // maximum major device number

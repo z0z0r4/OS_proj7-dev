@@ -24,7 +24,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      web: ${{ steps.filter.outputs.web }}
       qemu: ${{ steps.filter.outputs.qemu }}
     steps:
       - name: Checkout repository
@@ -45,8 +44,7 @@ jobs:
           set -euo pipefail
 
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            echo "Manual workflow_dispatch: enabling web and qemu jobs."
-            echo "web=true" >> "$GITHUB_OUTPUT"
+            echo "Manual workflow_dispatch: enabling qemu jobs."
             echo "qemu=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -64,22 +62,19 @@ jobs:
               elif git rev-parse --verify HEAD^1 >/dev/null 2>&1 && git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
                 CHANGED_FILES="$(git -c core.quotepath=false diff --name-only --no-renames HEAD^1 HEAD)"
               else
-                echo "Unable to determine PR diff base; defaulting to web=true, qemu=true."
-                echo "web=true" >> "$GITHUB_OUTPUT"
+                echo "Unable to determine PR diff base; defaulting to qemu=true."
                 echo "qemu=true" >> "$GITHUB_OUTPUT"
                 exit 0
               fi
             else
-              echo "Missing PR SHA metadata; defaulting to web=true, qemu=true."
-              echo "web=true" >> "$GITHUB_OUTPUT"
+              echo "Missing PR SHA metadata; defaulting to qemu=true."
               echo "qemu=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
           elif [ "$EVENT_NAME" = "push" ]; then
             ZERO_SHA="0000000000000000000000000000000000000000"
             if [ -z "$PUSH_BEFORE_SHA" ] || [ "$PUSH_BEFORE_SHA" = "$ZERO_SHA" ]; then
-              echo "Initial or new-branch push; defaulting to web=true, qemu=true."
-              echo "web=true" >> "$GITHUB_OUTPUT"
+              echo "Initial or new-branch push; defaulting to qemu=true."
               echo "qemu=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
@@ -90,14 +85,12 @@ jobs:
               && git cat-file -e "${CURRENT_SHA}^{commit}" 2>/dev/null; then
               CHANGED_FILES="$(git -c core.quotepath=false diff --name-only --no-renames "${PUSH_BEFORE_SHA}..${CURRENT_SHA}")"
             else
-              echo "Unable to locate push base commit ${PUSH_BEFORE_SHA}; defaulting to web=true, qemu=true."
-              echo "web=true" >> "$GITHUB_OUTPUT"
+              echo "Unable to locate push base commit ${PUSH_BEFORE_SHA}; defaulting to qemu=true."
               echo "qemu=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
           else
-            echo "Unhandled event '${EVENT_NAME}'; defaulting to web=true, qemu=true."
-            echo "web=true" >> "$GITHUB_OUTPUT"
+            echo "Unhandled event '${EVENT_NAME}'; defaulting to qemu=true."
             echo "qemu=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -109,19 +102,13 @@ jobs:
             printf '%s\n' "$CHANGED_FILES" | sed 's/^/  /'
           fi
 
-          run_web=false
           run_qemu=false
-
-          if grep -Eq '^web/' <<< "$CHANGED_FILES"; then
-            run_web=true
-          fi
 
           if grep -Eq '^(src/|tests/|Makefile$|Dockerfile$|\.github/workflows/ci\.yml$)' <<< "$CHANGED_FILES"; then
             run_qemu=true
           fi
 
-          echo "Detected flags: web=${run_web}, qemu=${run_qemu}"
-          echo "web=${run_web}" >> "$GITHUB_OUTPUT"
+          echo "Detected flags: qemu=${run_qemu}"
           echo "qemu=${run_qemu}" >> "$GITHUB_OUTPUT"
 
   repo-checks:
@@ -139,33 +126,6 @@ jobs:
           set -euo pipefail
           bash -n tests/check_env.sh tests/run_all.sh tests/full_usertests.sh tests/*/run.sh
           python3 -m py_compile tests/runner/run_qemu_case.py src/test-xv6.py .github/scripts/check_repo.py
-
-  web:
-    name: Web Console Tests & Build
-    needs: changes
-    if: ${{ needs.changes.outputs.web == 'true' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: web
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Run server unit tests
-        run: npm test
-
-      - name: Build production frontend
-        run: npm run build
 
   qemu-suites:
     name: QEMU VFS/SMP Suites (${{ matrix.arch }})
@@ -215,6 +175,7 @@ jobs:
             remount_io
             mount_storm
             microkernel
+            fsck
           )
 
           failed=0

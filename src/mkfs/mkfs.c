@@ -6,10 +6,10 @@
 #include <assert.h>
 
 #define stat xv6_stat  // avoid clash with host struct stat
-#include "kernel/types.h"
+#include "kernel/include/types.h"
 #include "include/fs.h"
 #include "include/stat.h"
-#include "kernel/param.h"
+#include "kernel/include/param.h"
 #include "include/fs_param.h"
 
 #ifndef static_assert
