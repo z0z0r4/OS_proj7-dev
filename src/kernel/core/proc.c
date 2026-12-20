@@ -554,7 +554,7 @@ do_fork(int svc_flags)
   acquire(&np->lock);
   np->state = RUNNABLE;
   release(&np->lock);
-  wakeup_idle_cpus();
+  wakeup_one_idle_cpu();
 
   return pid;
 }
@@ -835,7 +835,15 @@ scheduler(void)
       // nothing to run; stop running on this core until an interrupt.
       __atomic_store_n(&c->idle, 1, __ATOMIC_RELEASE);
       __sync_synchronize();
-      cpu_idle();
+      int any_runnable = 0;
+      for(int i = 0; i < NPROC; i++){
+        if(READ_ONCE(proc[i].state) == RUNNABLE){
+          any_runnable = 1;
+          break;
+        }
+      }
+      if(!any_runnable)
+        cpu_idle();
       __atomic_store_n(&c->idle, 0, __ATOMIC_RELEASE);
     }
   }
@@ -948,17 +956,37 @@ sleep(void *chan, struct spinlock *lk)
 }
 
 void
-wakeup_idle_cpus(void)
+wakeup_n_idle_cpus(int n)
 {
-  int me, i;
+  if(n <= 0)
+    return;
 
   push_off();
-  me = cpuid();
-  for(i = 0; i < NCPU; i++){
-    if(i != me && __atomic_load_n(&cpus[i].idle, __ATOMIC_ACQUIRE))
+  int me = cpuid();
+  __sync_synchronize();
+  for(int off = 1; off < NCPU && n > 0; off++){
+    int i = me + off;
+    if(i >= NCPU)
+      i -= NCPU;
+    if(__atomic_load_n(&cpus[i].idle, __ATOMIC_RELAXED) != 0 &&
+       __atomic_exchange_n(&cpus[i].idle, 0, __ATOMIC_ACQ_REL) != 0){
       hal_send_ipi(i);
+      n--;
+    }
   }
   pop_off();
+}
+
+void
+wakeup_one_idle_cpu(void)
+{
+  wakeup_n_idle_cpus(1);
+}
+
+void
+wakeup_idle_cpus(void)
+{
+  wakeup_n_idle_cpus(NCPU);
 }
 
 // Wake up all processes sleeping on channel chan.
@@ -978,12 +1006,12 @@ wakeup(void *chan)
     acquire(&p->lock);
     if(p->state == SLEEPING && p->chan == chan) {
       p->state = RUNNABLE;
-      woke = 1;
+      woke++;
     }
     release(&p->lock);
   }
-  if(woke)
-    wakeup_idle_cpus();
+  if(woke > 0)
+    wakeup_n_idle_cpus(woke);
 }
 
 // Kill the process with the given pid.
@@ -1010,11 +1038,15 @@ kkill(int pid)
       int ipc_blocked = (p->state == BLOCKED_SEND ||
                          p->state == BLOCKED_RECV ||
                          p->state == BLOCKED_REPLY);
+      int woke_sleep = 0;
       if(p->state == SLEEPING){
         // Wake process from sleep().
         p->state = RUNNABLE;
+        woke_sleep = 1;
       }
       release(&p->lock);
+      if(woke_sleep)
+        wakeup_one_idle_cpu();
       if(ipc_blocked)
         ipc_proc_kill(p, pid);
       return 0;

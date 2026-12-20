@@ -5,6 +5,8 @@
 #include "proc.h"
 #include "defs.h"
 
+#define READ_ONCE(x) (*(const volatile __typeof__(x) *)&(x))
+
 //
 // Microkernel-oriented pure IPC subsystem for xv6-riscv.
 //
@@ -322,7 +324,7 @@ cancel_reply_rcvid(struct proc *srv, uint64 rcvid, int err)
   }
   unlock_two_procs(srv, caller);
   if(woke)
-    wakeup_idle_cpus();
+    wakeup_one_idle_cpu();
 }
 
 // Cancel all unanswered callers attached to server srv with error code err.
@@ -334,18 +336,20 @@ cancel_all_pending_callers(struct proc *srv, int err)
     struct proc *caller = &proc[i];
     if(caller == srv)
       continue;
+    if(READ_ONCE(caller->state) != BLOCKED_REPLY)
+      continue;
     lock_two_procs(srv, caller);
     if(caller->state == BLOCKED_REPLY && caller->ipc_replier == srv){
       caller->ipc_replier = 0;
       caller->ipc_caller_gen = 0;
       caller->ipc_ret = err;
       caller->state = RUNNABLE;
-      woke = 1;
+      woke++;
     }
     unlock_two_procs(srv, caller);
   }
-  if(woke)
-    wakeup_idle_cpus();
+  if(woke > 0)
+    wakeup_n_idle_cpus(woke);
 }
 
 // Wake queued senders or waiting receiver when an endpoint loses its receiver
@@ -364,7 +368,7 @@ ep_wake_dead_queues(struct ipc_endpoint *ep)
       s->ipc_ret = EIPC_DEAD;
       s->state = RUNNABLE;
       release(&s->lock);
-      woke = 1;
+      woke++;
     }
   }
   if(!ep_has_potential_producers_locked(ep) && ep->notify_pending == 0){
@@ -376,11 +380,11 @@ ep_wake_dead_queues(struct ipc_endpoint *ep)
       r->ipc_ret = EIPC_DEAD;
       r->state = RUNNABLE;
       release(&r->lock);
-      woke = 1;
+      woke++;
     }
   }
-  if(woke)
-    wakeup_idle_cpus();
+  if(woke > 0)
+    wakeup_n_idle_cpus(woke);
 }
 
 // Cancel queued kernel RPCs targeted at a pre-exec receiver incarnation while
@@ -408,14 +412,14 @@ ep_cancel_targeted_senders_locked(struct ipc_endpoint *ep)
       cur->ipc_ret = EIPC_DEAD;
       cur->state = RUNNABLE;
       release(&cur->lock);
-      woke = 1;
+      woke++;
     } else {
       prev = cur;
     }
     cur = next;
   }
-  if(woke)
-    wakeup_idle_cpus();
+  if(woke > 0)
+    wakeup_n_idle_cpus(woke);
 }
 
 // Deliver an asynchronous notification bitmask to ep (non-blocking, ISR-safe).
@@ -442,7 +446,7 @@ ep_notify_locked(struct ipc_endpoint *ep, uint64 bits)
     r->ipc_ret = EIPC_OK;
     r->state = RUNNABLE;
     release(&r->lock);
-    wakeup_idle_cpus();
+    wakeup_one_idle_cpu();
   } else {
     ep->notify_pending |= bits;
   }
@@ -631,7 +635,7 @@ ipc_kcall_grant_common(struct ipc_endpoint *ep, uint64 ep_gen, uint64 badge,
 
     release(&srv_proc->lock);
     release(&ep->lock);
-    wakeup_idle_cpus();
+    wakeup_one_idle_cpu();
 
     sched();
     drain_and_clear_grants_locked(self_proc);
@@ -886,7 +890,7 @@ ipc_proc_kill(struct proc *p, int pid)
         p->state = RUNNABLE;
         release(&p->lock);
         release(&ep->lock);
-        wakeup_idle_cpus();
+        wakeup_one_idle_cpu();
         return;
       }
       // State changed in the window; drop ep->lock and re-evaluate under p->lock.
@@ -904,7 +908,7 @@ ipc_proc_kill(struct proc *p, int pid)
         p->ipc_ret = EIPC_INTR;
         p->state = RUNNABLE;
         unlock_two_procs(p, srv);
-        wakeup_idle_cpus();
+        wakeup_one_idle_cpu();
         return;
       }
       unlock_two_procs(p, srv);
@@ -1011,7 +1015,7 @@ do_ipc_send(struct proc *self, struct ipc_endpoint *ep, uint64 badge,
       srv->state = RUNNABLE;
       release(&srv->lock);
       release(&ep->lock);
-      wakeup_idle_cpus();
+      wakeup_one_idle_cpu();
       return EIPC_OK;
     }
   } else if(ep->recv_waiter != 0){
@@ -1045,7 +1049,7 @@ do_ipc_send(struct proc *self, struct ipc_endpoint *ep, uint64 badge,
 
     release(&srv->lock);
     release(&ep->lock);
-    wakeup_idle_cpus();
+    wakeup_one_idle_cpu();
     // Only self->lock is held here (noff == 1), satisfying sched().
     sched();
     drain_and_clear_grants_locked(self);
@@ -1139,7 +1143,7 @@ do_ipc_recv(struct proc *self, struct ipc_endpoint *ep, uint64 umsg_addr)
       cli->ipc_ret = EIPC_DEAD;
       cli->state = RUNNABLE;
       release(&cli->lock);
-      wakeup_idle_cpus();
+      wakeup_one_idle_cpu();
       continue;
     }
 
@@ -1154,7 +1158,7 @@ do_ipc_recv(struct proc *self, struct ipc_endpoint *ep, uint64 umsg_addr)
       cli->state = RUNNABLE;
       release(&cli->lock);
       release(&ep->lock);
-      wakeup_idle_cpus();
+      wakeup_one_idle_cpu();
 
       if(copyout(self->pagetable, umsg_addr, (char *)&kmsg, sizeof(kmsg)) < 0)
         return EIPC_INVAL;
@@ -1250,7 +1254,7 @@ do_ipc_reply(struct proc *self, uint64 rcvid, uint64 ureply_addr)
   }
   unlock_two_procs(self, caller);
   if(delivered)
-    wakeup_idle_cpus();
+    wakeup_one_idle_cpu();
 
   return delivered ? EIPC_OK : EIPC_DEAD;
 }
@@ -1565,10 +1569,12 @@ do_ipc_grant_copy(struct proc *self, uint64 rcvid, int gslot, int dir,
   int need_wake = (caller->ipc_grant_in_use == 0 &&
                    caller->state == SLEEPING &&
                    caller->chan == &caller->ipc_grant_in_use);
+  if(need_wake)
+    caller->state = RUNNABLE;
   release(&caller->lock);
 
   if(need_wake)
-    wakeup(&caller->ipc_grant_in_use);
+    wakeup_one_idle_cpu();
 
   if(copy_rc == 0)
     return EIPC_OK;
