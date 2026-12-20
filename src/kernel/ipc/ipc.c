@@ -635,7 +635,7 @@ ipc_kcall_grant_common(struct ipc_endpoint *ep, uint64 ep_gen, uint64 badge,
 
     release(&srv_proc->lock);
     release(&ep->lock);
-    wakeup_one_idle_cpu();
+    sched_set_next(srv_proc);
 
     sched();
     drain_and_clear_grants_locked(self_proc);
@@ -1045,7 +1045,7 @@ do_ipc_send(struct proc *self, struct ipc_endpoint *ep, uint64 badge,
 
     release(&srv->lock);
     release(&ep->lock);
-    wakeup_one_idle_cpu();
+    sched_set_next(srv);
     // Only self->lock is held here (noff == 1), satisfying sched().
     sched();
     drain_and_clear_grants_locked(self);
@@ -1099,15 +1099,30 @@ do_ipc_send(struct proc *self, struct ipc_endpoint *ep, uint64 badge,
 }
 
 // Core receive implementation.
+// When handoff_peer != 0, caller enters with push_off() held (noff == 1) from
+// do_ipc_reply_inner(); if self immediately blocks in BLOCKED_RECV, handoff_peer
+// is handed directly to the local hart via sched_set_next() without sending an
+// IPI, and otherwise wakeup_one_idle_cpu() wakes an idle hart for handoff_peer.
 static int
-do_ipc_recv(struct proc *self, struct ipc_endpoint *ep, uint64 umsg_addr)
+do_ipc_recv_inner(struct proc *self, struct ipc_endpoint *ep,
+                  uint64 umsg_addr, struct proc *handoff_peer)
 {
-  if(umsg_addr == 0)
+  if(umsg_addr == 0){
+    if(handoff_peer != 0){
+      pop_off();
+      wakeup_one_idle_cpu();
+    }
     return EIPC_INVAL;
+  }
 
   acquire(&ep->lock);
+  if(handoff_peer != 0)
+    pop_off();
+
   if(ep->receiver != self){
     release(&ep->lock);
+    if(handoff_peer != 0)
+      wakeup_one_idle_cpu();
     return EIPC_DEAD;
   }
 
@@ -1118,6 +1133,8 @@ do_ipc_recv(struct proc *self, struct ipc_endpoint *ep, uint64 umsg_addr)
     self->ipc_buf.notify = ep->notify_pending;
     ep->notify_pending = 0;
     release(&ep->lock);
+    if(handoff_peer != 0)
+      wakeup_one_idle_cpu();
 
     if(copyout(self->pagetable, umsg_addr,
                (char *)&self->ipc_buf, sizeof(self->ipc_buf)) < 0)
@@ -1150,7 +1167,7 @@ do_ipc_recv(struct proc *self, struct ipc_endpoint *ep, uint64 umsg_addr)
       cli->state = RUNNABLE;
       release(&cli->lock);
       release(&ep->lock);
-      wakeup_one_idle_cpu();
+      wakeup_n_idle_cpus(handoff_peer != 0 ? 2 : 1);
 
       if(copyout(self->pagetable, umsg_addr,
                  (char *)&self->ipc_buf, sizeof(self->ipc_buf)) < 0)
@@ -1168,6 +1185,8 @@ do_ipc_recv(struct proc *self, struct ipc_endpoint *ep, uint64 umsg_addr)
     cli->state = BLOCKED_REPLY;
     unlock_two_procs(self, cli);
     release(&ep->lock);
+    if(handoff_peer != 0)
+      wakeup_one_idle_cpu();
 
     if(copyout(self->pagetable, umsg_addr,
                (char *)&self->ipc_buf, sizeof(self->ipc_buf)) < 0){
@@ -1181,6 +1200,8 @@ do_ipc_recv(struct proc *self, struct ipc_endpoint *ep, uint64 umsg_addr)
   // authorities, or kernel sources exist at all, return EOF/DEAD immediately.
   if(!ep_has_potential_producers_locked(ep)){
     release(&ep->lock);
+    if(handoff_peer != 0)
+      wakeup_one_idle_cpu();
     return EIPC_DEAD;
   }
 
@@ -1189,6 +1210,8 @@ do_ipc_recv(struct proc *self, struct ipc_endpoint *ep, uint64 umsg_addr)
   if(self->killed){
     release(&self->lock);
     release(&ep->lock);
+    if(handoff_peer != 0)
+      wakeup_one_idle_cpu();
     return EIPC_INTR;
   }
 
@@ -1199,6 +1222,8 @@ do_ipc_recv(struct proc *self, struct ipc_endpoint *ep, uint64 umsg_addr)
   ep->recv_waiter = self;
 
   release(&ep->lock);
+  if(handoff_peer != 0)
+    sched_set_next(handoff_peer);
   sched();
   int ret = self->ipc_ret;
   release(&self->lock);
@@ -1215,10 +1240,22 @@ do_ipc_recv(struct proc *self, struct ipc_endpoint *ep, uint64 umsg_addr)
   return ret;
 }
 
-// Core reply implementation.
 static int
-do_ipc_reply(struct proc *self, uint64 rcvid, uint64 ureply_addr)
+do_ipc_recv(struct proc *self, struct ipc_endpoint *ep, uint64 umsg_addr)
 {
+  return do_ipc_recv_inner(self, ep, umsg_addr, 0);
+}
+
+// Core reply implementation.
+// When handoff_out != 0 and a waiting caller is transitioned to RUNNABLE,
+// returns with push_off() held (noff == 1) and *handoff_out = caller so the
+// caller can be handed off directly on the local hart without an IPI window.
+static int
+do_ipc_reply_inner(struct proc *self, uint64 rcvid, uint64 ureply_addr,
+                   struct proc **handoff_out)
+{
+  if(handoff_out)
+    *handoff_out = 0;
   if(ureply_addr == 0)
     return EIPC_INVAL;
 
@@ -1235,6 +1272,9 @@ do_ipc_reply(struct proc *self, uint64 rcvid, uint64 ureply_addr)
   if(caller == self)
     return EIPC_DEAD;
 
+  if(handoff_out)
+    push_off();
+
   int delivered = 0;
   lock_two_procs(self, caller);
   if(caller->state == BLOCKED_REPLY &&
@@ -1248,10 +1288,23 @@ do_ipc_reply(struct proc *self, uint64 rcvid, uint64 ureply_addr)
     delivered = 1;
   }
   unlock_two_procs(self, caller);
-  if(delivered)
+
+  if(handoff_out){
+    if(delivered)
+      *handoff_out = caller;
+    else
+      pop_off();
+  } else if(delivered){
     wakeup_one_idle_cpu();
+  }
 
   return delivered ? EIPC_OK : EIPC_DEAD;
+}
+
+static int
+do_ipc_reply(struct proc *self, uint64 rcvid, uint64 ureply_addr)
+{
+  return do_ipc_reply_inner(self, rcvid, ureply_addr, 0);
 }
 
 //
@@ -1706,10 +1759,11 @@ sys_ipc_reply_recv(void)
   if(rc < 0)
     return rc;
 
+  struct proc *handoff_peer = 0;
   // Step 1: Reply to caller identified by rcvid if ureply != 0.
   // If that caller already exited/was killed (EIPC_DEAD), keep serving.
   if(ureply != 0){
-    rc = do_ipc_reply(self, rcvid, ureply);
+    rc = do_ipc_reply_inner(self, rcvid, ureply, &handoff_peer);
     if(rc < 0 && rc != EIPC_DEAD)
       return rc;
   } else if(rcvid != 0){
@@ -1717,7 +1771,7 @@ sys_ipc_reply_recv(void)
   }
 
   // Step 2: Immediately block/receive next incoming message on recv_cap.
-  return do_ipc_recv(self, ep, unext_req);
+  return do_ipc_recv_inner(self, ep, unext_req, handoff_peer);
 }
 
 uint64

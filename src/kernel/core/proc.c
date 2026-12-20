@@ -780,10 +780,26 @@ kwait(uint64 addr)
   }
 }
 
+#define SCHED_HANDOFF_MAX 8
+
+// Stash a direct local-hart RPC handoff target immediately before sched().
+// Caller must hold its own p->lock (interrupts disabled).
+void
+sched_set_next(struct proc *target)
+{
+  if(intr_get())
+    panic("sched_set_next interruptible");
+  struct cpu *c = mycpu();
+  if(c->next_proc != 0 && c->next_proc != target)
+    wakeup_one_idle_cpu();
+  c->next_proc = target;
+}
+
 // Per-CPU process scheduler.
 // Each CPU calls scheduler() after setting itself up.
 // Scheduler never returns.  It loops, doing:
-//  - choose a process to run.
+//  - check direct local-hart RPC handoff target (c->next_proc) first.
+//  - otherwise scan proc[] from c->last_idx using lockless state pre-filter.
 //  - swtch to start running that process.
 //  - eventually that process transfers control
 //    via swtch back to the scheduler.
@@ -791,8 +807,10 @@ void
 scheduler(void)
 {
   struct cpu *c = mycpu();
+  int streak = 0;
 
   c->proc = 0;
+  c->next_proc = 0;
   c->last_idx = 0;
   for(;;){
     // The most recent process to run may have had interrupts
@@ -803,8 +821,36 @@ scheduler(void)
     intr_on();
     intr_off();
 
+    struct proc *hp = c->next_proc;
+    c->next_proc = 0;
+    int sup_ready = (initproc != 0 && hp != initproc &&
+                     READ_ONCE(initproc->state) == RUNNABLE);
+    if(!sup_ready && hp != 0 && streak < SCHED_HANDOFF_MAX){
+      if(READ_ONCE(hp->state) == RUNNABLE){
+        acquire(&hp->lock);
+        if(hp->state == RUNNABLE){
+          hp->state = RUNNING;
+          c->proc = hp;
+          streak++;
+          swtch(&c->context, &hp->context);
+          c->proc = 0;
+          release(&hp->lock);
+          continue;
+        }
+        release(&hp->lock);
+      }
+      hp = 0;
+    }
+
+    streak = 0;
     int found = 0;
     int start = c->last_idx;
+    if(sup_ready){
+      start = 0;
+    } else if(hp != 0){
+      int hidx = (int)(hp - proc);
+      start = (hidx + 1 < NPROC) ? (hidx + 1) : 0;
+    }
     for(int off = 0; off < NPROC; off++){
       int idx = start + off;
       if(idx >= NPROC)
@@ -818,6 +864,9 @@ scheduler(void)
         // to release its lock and then reacquire it
         // before jumping back to us.
         c->last_idx = (idx + 1 < NPROC) ? (idx + 1) : 0;
+        if(hp != 0 && p != hp && READ_ONCE(hp->state) == RUNNABLE)
+          wakeup_one_idle_cpu();
+        hp = 0;
         p->state = RUNNING;
         c->proc = p;
         swtch(&c->context, &p->context);
@@ -831,6 +880,9 @@ scheduler(void)
       }
       release(&p->lock);
     }
+    if(hp != 0 && READ_ONCE(hp->state) == RUNNABLE)
+      wakeup_one_idle_cpu();
+
     if(found == 0) {
       // nothing to run; stop running on this core until an interrupt.
       __atomic_store_n(&c->idle, 1, __ATOMIC_RELEASE);
