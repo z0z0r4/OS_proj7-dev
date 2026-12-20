@@ -17,30 +17,25 @@ Each component retains its original copyright and license notice.
    - Upstream: https://gitlab.eduxiji.net/educg-group-48534-3136859/T2026100069911110-2748
    - License: BSD-2-Clause License (code) and CC-BY-SA-4.0 (documentation)
    - Copyright: Copyright (c) 2026, the xv6-vfs-hal project team
-   - Scope: VFS, ext2, fat32, block layer, HAL, mkfat32, dual-arch QEMU test
-     runner/suites, and web teaching console.
+   - Scope: VFS, ext2, fat32, block layer, HAL, mkfat32, and dual-arch QEMU
+     test runner/suites.
 
 3. xv6-loongarch-exp
    - Upstream: https://github.com/SKT-CPUOS/xv6-loongarch-exp
    - License: MIT / xv6-derived (Copyright 2006-2020 Frans Kaashoek, Robert
      Morris, and Russ Cox; LoongArch port referencing Prof. Zhang Fuxin's
      initial version)
-   - Scope: Base LoongArch64 boot, trap, TLB, APIC/EXTIOI, and VM files under
-     src/kernel/arch/loongarch/, extensively modified by xv6-vfs-hal and
-     OS_proj7-dev.
+   - Scope: Base LoongArch64 boot, trap, TLB, APIC/EXTIOI, VM, and linker files
+     under src/kernel/arch/loongarch/ and src/user/lib/user_loongarch.ld,
+     extensively modified by xv6-vfs-hal and OS_proj7-dev.
 
 4. xv6-extend-vfs Official VFS Test Cases
    - Upstream: https://github.com/yanjun-wen/xv6-extend-vfs
    - Pinned Commit: 21a6ac6805e3f7309da5576423eb4feb0efc8566 (2026-02-10)
    - License: GNU General Public License v3.0 (GPL-3.0-only; see
      LICENSES/GPL-3.0-only.txt)
-   - Scope: Standalone user-space test cases src/user/test1.c, src/user/test2.c,
-     src/tests/hello.c, and src/tests/cmds.sh (see tests/VFS_TESTS_PIN.txt).
-
-5. Web Teaching Console Dependencies (web/package.json)
-   - Runtime & build-time npm packages installed via npm (not vendored in git):
-     react, react-dom, @xterm/xterm, @xterm/addon-fit, @xyflow/react, express,
-     ws, vite, @vitejs/plugin-react, concurrently (MIT); lucide-react (ISC);
-     playwright-core (Apache-2.0).
+   - Scope: Standalone user-space test cases src/user/tests/test1.c,
+     src/user/tests/test2.c, src/tests/hello.c, and src/tests/cmds.sh (see
+     tests/VFS_TESTS_PIN.txt).
 
 For a complete file-by-file provenance and license table, see docs/compliance.md.

@@ -14,7 +14,7 @@ kernelmemfs
 mkfs/mkfs
 mkfs/mkfat32
 kernel/kernel
-user/usys.S
+user/lib/usys.S
 tests/test1
 tests/test2
 tests/hello

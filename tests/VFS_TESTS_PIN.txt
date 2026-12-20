@@ -2,7 +2,7 @@
 #
 # The upstream repository states that its test cases are expanded
 # dynamically, so this file anchors the exact version that the local
-# copies in src/tests/ and src/user/test1.c, src/user/test2.c were
+# copies in src/tests/ and src/user/tests/test1.c, src/user/tests/test2.c were
 # taken from.
 #
 # repository:    https://github.com/yanjun-wen/xv6-extend-vfs
@@ -15,5 +15,5 @@
 # files:
 #   cmds.sh   73 bytes -> src/tests/cmds.sh   (byte-identical)
 #   hello.c   96 bytes -> src/tests/hello.c   (byte-identical)
-#   test1.c 1632 bytes -> src/user/test1.c    (1613 bytes locally: adapted by baseline/OS_proj7-dev)
-#   test2.c 2077 bytes -> src/user/test2.c    (2463 bytes locally: adapted by baseline/OS_proj7-dev)
+#   test1.c 1632 bytes -> src/user/tests/test1.c (1601 bytes locally: adapted by baseline/OS_proj7-dev)
+#   test2.c 2077 bytes -> src/user/tests/test2.c (2477 bytes locally: adapted by baseline/OS_proj7-dev)
