@@ -25,8 +25,8 @@ Preserve baseline return values, partial side effects, and final file offsets ac
 
 - **Object-identity mounts**: Track mount points by inode/object identity rather than lexical path strings.
 - **Single-executor deadlock freedom**: Never sleep inside a single-threaded filesystem/VFS service on an internal lock or blocking pipe whose only releaser is queued behind it on the same IPC endpoint.
-- **Conservative on-disk recovery**: Validate on-disk superblock and redo-log headers/bounds before WAL replay; never fabricate consistency for non-journaled backends (ext2/FAT32) after an interrupted write—mark affected volumes dirty/error while keeping unaffected volumes serving.
+- **Conservative on-disk recovery**: Validate on-disk superblock and redo-log headers/bounds before WAL replay; never fabricate consistency for non-journaled backends (ext2/FAT32) after an interrupted write—mark affected volumes dirty/error (`s_state` `EXT2_ERROR_FS` / `FAT[1]` `ClnShutBit`/`HrdErrBit`, never stamping clean on `umount` when `faulted`) while keeping unaffected volumes serving, so subsequent dirty `mount` or offline `VFS_OP_FSCK -> FS_OP_FSCK` (strictly rejected on mounted volumes) runs `ext2_fsck_volume()` / `fat32_fsck_volume()` repair.
 
 ## Verification
 
-Run the focused VFS/filesystem suite matching the edited backend on **both** architectures concurrently via `make test-parallel SUITES="<suite>"` (or single-suite `make <suite> && make run` / `make loongarch_<suite> && make run`), plus `make test-parallel SUITES="crash"` (or `python3 test-xv6.py crash` inside `src/`) when modifying WAL or on-disk recovery logic.
+Run the focused VFS/filesystem suite matching the edited backend on **both** architectures concurrently via `make test-parallel SUITES="<suite>"` (or single-suite `make <suite> && make run` / `make loongarch_<suite> && make run`), plus `make test-parallel SUITES="fsck"` for ext2/FAT32 dirty-bit or `fsck` changes and `make test-parallel SUITES="crash"` (or `python3 test-xv6.py crash` inside `src/`) when modifying WAL or xv6fs on-disk recovery logic.

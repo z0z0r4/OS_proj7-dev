@@ -286,6 +286,7 @@ UPROGS=\
 	$(BUILD)/$U/_mkdir\
 	$(BUILD)/$U/_mount\
 	$(BUILD)/$U/_umount\
+	$(BUILD)/$U/_fsck\
 	$(BUILD)/$U/_umountstress\
 	$(BUILD)/$U/_rm\
 	$(BUILD)/$U/_sh\
@@ -314,7 +315,9 @@ UPROGS=\
 	$(BUILD)/$U/_svcrecovertest\
 	$(BUILD)/$U/_vfsrecovertest\
 	$(BUILD)/$U/_vfsinflighttest\
-	$(BUILD)/$U/_vfsfullwritetest
+	$(BUILD)/$U/_vfsfullwritetest\
+	$(BUILD)/$U/_fsioerrtest\
+	$(BUILD)/$U/_fscktest
 
 EXT2_BLOCKS := $(shell awk '/^#define[[:space:]]+EXT2SIZE/{print $$3}' include/fs_param.h)
 

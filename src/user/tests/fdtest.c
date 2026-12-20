@@ -322,7 +322,7 @@ test_pipe_eof_crash_and_streaming(void)
   // readers must drain all parked readers without parking writer on an empty pipe.
   if(pipe(p) < 0)
     fail("pipe D1");
-  static uchar bigw[2305];
+  static uchar bigw[4 * PIPESIZE + 257];
   for(int i = 0; i < (int)sizeof(bigw); i++)
     bigw[i] = (uchar)(i * 73 + 19);
 
@@ -332,13 +332,13 @@ test_pipe_eof_crash_and_streaming(void)
       fail("fork pipe D1 reader");
     if(rpid == 0){
       close(p[1]);
-      uchar sub[PIPESIZE];
+      static uchar sub[PIPESIZE];
       int got = read(p[0], sub, PIPESIZE);
       close(p[0]);
       exit(got == PIPESIZE ? 0 : 1);
     }
   }
-  // Let both readers park in WAIT_PIPE_READ inside vfsd before writing 1025B.
+  // Let both readers park in WAIT_PIPE_READ inside vfsd before writing 2*PIPESIZE+1 B.
   pause(2);
   if(write(p[1], bigw, 2 * PIPESIZE + 1) != 2 * PIPESIZE + 1)
     fail("single write(2*PIPESIZE+1) with 2 parked readers failed");
@@ -356,7 +356,7 @@ test_pipe_eof_crash_and_streaming(void)
     fail("expected EOF after D1 close");
   close(p[0]);
 
-  // 3 pre-parked readers + delayed reader draining tail of a single 2305B write.
+  // 3 pre-parked readers + delayed reader draining tail of a single (4*PIPESIZE+257)B write.
   if(pipe(p) < 0)
     fail("pipe D2");
   for(int r = 0; r < 3; r++){
@@ -365,7 +365,7 @@ test_pipe_eof_crash_and_streaming(void)
       fail("fork pipe D2 pre-reader");
     if(rpid == 0){
       close(p[1]);
-      uchar sub[PIPESIZE];
+      static uchar sub[PIPESIZE];
       int got = read(p[0], sub, PIPESIZE);
       close(p[0]);
       exit(got == PIPESIZE ? 0 : 1);
@@ -377,7 +377,7 @@ test_pipe_eof_crash_and_streaming(void)
   if(drainer == 0){
     close(p[1]);
     pause(4);
-    uchar sub[PIPESIZE];
+    static uchar sub[PIPESIZE];
     int tot = 0;
     while(tot < (int)sizeof(bigw) - 3 * PIPESIZE){
       int got = read(p[0], sub, sizeof(sub));
@@ -394,7 +394,7 @@ test_pipe_eof_crash_and_streaming(void)
   }
   pause(2);
   if(write(p[1], bigw, sizeof(bigw)) != (int)sizeof(bigw))
-    fail("single write(2305) across 3 parked readers + drainer failed");
+    fail("single write(4*PIPESIZE+257) across 3 parked readers + drainer failed");
   close(p[1]);
   close(p[0]);
   for(int r = 0; r < 4; r++){

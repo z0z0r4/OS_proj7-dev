@@ -17,8 +17,8 @@ Each component retains its original copyright and license notice.
    - Upstream: https://gitlab.eduxiji.net/educg-group-48534-3136859/T2026100069911110-2748
    - License: BSD-2-Clause License (code) and CC-BY-SA-4.0 (documentation)
    - Copyright: Copyright (c) 2026, the xv6-vfs-hal project team
-   - Scope: VFS, ext2, fat32, block layer, HAL, mkfat32, dual-arch QEMU test
-     runner/suites, and web teaching console.
+   - Scope: VFS, ext2, fat32, block layer, HAL, mkfat32, and dual-arch QEMU
+     test runner/suites.
 
 3. xv6-loongarch-exp
    - Upstream: https://github.com/SKT-CPUOS/xv6-loongarch-exp
@@ -37,11 +37,5 @@ Each component retains its original copyright and license notice.
    - Scope: Standalone user-space test cases src/user/tests/test1.c,
      src/user/tests/test2.c, src/tests/hello.c, and src/tests/cmds.sh (see
      tests/VFS_TESTS_PIN.txt).
-
-5. Web Teaching Console Dependencies (web/package.json)
-   - Runtime & build-time npm packages installed via npm (not vendored in git):
-     react, react-dom, @xterm/xterm, @xterm/addon-fit, @xyflow/react, express,
-     ws, vite, @vitejs/plugin-react, concurrently (MIT); lucide-react (ISC);
-     playwright-core (Apache-2.0).
 
 For a complete file-by-file provenance and license table, see docs/compliance.md.

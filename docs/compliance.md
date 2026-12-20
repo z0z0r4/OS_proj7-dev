@@ -28,10 +28,9 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **MIT xv6-riscv rev5** | https://github.com/mit-pdos/xv6-riscv/releases/tag/xv6-riscv-rev5 | Tag `xv6-riscv-rev5` (`7d7adbb1b0acbd67c9766a20d0f9900fef2789fa`) | MIT | 核心操作系统基础源码与 `src/LICENSE`；部分文件经基线与本队重构修改 |
 | **MIT xv6-riscv labs (`cow`)** | https://github.com/mit-pdos/xv6-riscv | `cowtest.c` | MIT | 借鉴 `cowtest.c` 测试逻辑并由本队适配 RISC-V / LoongArch64 双架构（`src/user/tests/cowtest.c`） |
-| **2026 北航扩展版（"颜值爆表"团队 `xv6-vfs-hal`）** | https://gitlab.eduxiji.net/educg-group-48534-3136859/T2026100069911110-2748 | 赛题指定基线版本 | BSD-2-Clause（代码）/ CC-BY-SA 4.0（文档） | 本项目起点基线：VFS、ext2、FAT32、块设备抽象、双架构 HAL、测试运行器及 Web 教学控制台 |
+| **2026 北航扩展版（"颜值爆表"团队 `xv6-vfs-hal`）** | https://gitlab.eduxiji.net/educg-group-48534-3136859/T2026100069911110-2748 | 赛题指定基线版本 | BSD-2-Clause（代码）/ CC-BY-SA 4.0（文档） | 本项目起点基线：VFS、ext2、FAT32、块设备抽象、双架构 HAL 及测试运行器 |
 | **xv6-loongarch-exp** | https://github.com/SKT-CPUOS/xv6-loongarch-exp | `main` | MIT / xv6 衍生 | LoongArch64 启动、异常/中断、TLB、APIC/EXTIOI 与页表移植基础，经 `xv6-vfs-hal` 与本队大量修改 |
 | **xv6-extend-vfs（赛题官方 VFS 测例）** | https://github.com/yanjun-wen/xv6-extend-vfs | Commit `21a6ac6805e3f7309da5576423eb4feb0efc8566` | GPL-3.0-only | 引入独立用户态测试源码与命令脚本（`src/user/tests/test1.c`、`src/user/tests/test2.c`、`src/tests/hello.c`、`src/tests/cmds.sh`） |
-| **Web 控制台 npm 依赖** | [web/package.json](../web/package.json) / [web/package-lock.json](../web/package-lock.json) | 见 `package-lock.json` | MIT / ISC / Apache-2.0 | 仅通过 npm 声明安装，未将第三方构建产物直接入库 |
 | **架构与指令集参考手册** | xv6-riscv-book、RISC-V ISA Manual、LoongArch Reference Manual | — | — | 仅作规范查阅参考，未复制源码 |
 
 ---
@@ -42,7 +41,7 @@
 
 | 文件 / 目录 | 来源归属 | 许可证 | 声明方式 |
 | :--- | :--- | :--- | :--- |
-| `src/kernel/core/initramfs.c`、`src/kernel/mm/pmem.c`、`src/kernel/mm/uvm.c`、`src/kernel/dev/devmap.c`、`src/kernel/dev/early_uart.c`、`src/user/lib/ipc_loop.h`、`src/user/lib/bcache.c`、`src/user/lib/bcache.h`、`src/user/srv/uartd.c`、`src/user/srv/consoled.c`、`src/user/srv/virtio_diskd.c`、`src/user/srv/vfsd.c`、`src/user/srv/vfs_dcache.c`、`src/user/srv/vfs_fd.c`、`src/user/srv/vfs_fs.c`、`src/user/srv/vfs_mount.c`、`src/user/srv/vfs_internal.h`、`src/user/srv/fs_server.c`、`src/user/srv/fs_server.h`、`src/user/srv/xv6fsd.c`、`src/user/srv/xv6fs_log.c`、`src/user/srv/xv6fs_log.h`、`src/user/srv/ext2d.c`、`src/user/srv/fat32d.c`、`src/user/tests/constest.c`、`src/user/tests/fdtest.c`、`src/user/tests/bcachetest.c`、`src/user/tests/dvmmaptest.c`、`src/user/tests/pmemtest.c`、`src/user/tests/svcrecovertest.c`、`src/user/tests/vfsrecovertest.c`、`src/user/tests/vfsinflighttest.c`、`src/user/tests/vfsfullwritetest.c` | 本队（`OS_proj7-dev`）原创 | `BSD-2-Clause` | 文件首行 `SPDX-License-Identifier: BSD-2-Clause` + 根 [LICENSE](../LICENSE) |
+| `src/kernel/core/initramfs.c`、`src/kernel/mm/pmem.c`、`src/kernel/mm/uvm.c`、`src/kernel/dev/devmap.c`、`src/kernel/dev/early_uart.c`、`src/user/lib/ipc_loop.h`、`src/user/lib/bcache.c`、`src/user/lib/bcache.h`、`src/user/srv/uartd.c`、`src/user/srv/consoled.c`、`src/user/srv/virtio_diskd.c`、`src/user/srv/vfsd.c`、`src/user/srv/vfs_dcache.c`、`src/user/srv/vfs_fd.c`、`src/user/srv/vfs_fs.c`、`src/user/srv/vfs_mount.c`、`src/user/srv/vfs_internal.h`、`src/user/srv/fs_server.c`、`src/user/srv/fs_server.h`、`src/user/srv/xv6fsd.c`、`src/user/srv/xv6fs_log.c`、`src/user/srv/xv6fs_log.h`、`src/user/srv/ext2d.c`、`src/user/srv/fat32d.c`、`src/user/bin/fsck.c`、`src/user/tests/constest.c`、`src/user/tests/fdtest.c`、`src/user/tests/bcachetest.c`、`src/user/tests/dvmmaptest.c`、`src/user/tests/pmemtest.c`、`src/user/tests/svcrecovertest.c`、`src/user/tests/vfsrecovertest.c`、`src/user/tests/vfsinflighttest.c`、`src/user/tests/vfsfullwritetest.c`、`src/user/tests/fsioerrtest.c`、`src/user/tests/fscktest.c` | 本队（`OS_proj7-dev`）原创 | `BSD-2-Clause` | 文件首行 `SPDX-License-Identifier: BSD-2-Clause` + 根 [LICENSE](../LICENSE) |
 | `src/abi/blk_abi.h`、`src/abi/console_abi.h`、`src/abi/exec_abi.h`、`src/abi/fs_abi.h`、`src/abi/proc_hook_abi.h`、`src/abi/uart_abi.h`、`src/abi/vfs_abi.h`、`src/include/fs_param.h`、`src/kernel/include/ipc.h`、`src/kernel/include/irq.h`、`src/kernel/include/devdrv.h`、`src/kernel/include/initramfs.h`、`src/kernel/ipc/ipc.c`、`src/kernel/dev/irq.c`、`src/mkfs/mkcpio.py`、`src/user/lib/env.c`、`src/user/tests/ipctest.c`、`src/user/tests/envtest.c` | 本队（`OS_proj7-dev`）原创 | `BSD-2-Clause` | 根 [LICENSE](../LICENSE) 与本文档统一覆盖 |
 | `src/user/tests/cowtest.c` | 衍生自 MIT xv6-riscv labs (`cowtest.c`)，本队双架构适配 | `MIT` | [src/LICENSE](../src/LICENSE)、[NOTICE](../NOTICE) 与本文档统一覆盖 |
 | `src/kernel/arch/riscv/hal.c`、`src/mkfs/mkfat32.c`、`src/user/bin/mount.c`、`src/user/bin/umount.c`、`src/user/tests/hello.c`、`src/user/tests/bigfile.c`、`src/user/tests/umountstress.c`、`src/user/tests/unlinkopen.c` | 2026 北航扩展版（`xv6-vfs-hal`），部分经本队重构 | `BSD-2-Clause` | 文件首行保留 `SPDX-License-Identifier: BSD-2-Clause` + 根 [LICENSE](../LICENSE) |
@@ -57,34 +56,10 @@
 | 文件 / 目录 | 来源归属 | 许可证 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `tests/VFS_TESTS_PIN.txt` | 源自 `xv6-vfs-hal` 测例版本锚定文件，本队补充恢复 | `BSD-2-Clause` | 锚定 `yanjun-wen/xv6-extend-vfs` commit `21a6ac68` |
-| `tests/runner/run_parallel.py`、`tests/microkernel/run.sh`、`tests/microkernel/cmds.sh` | 本队（`OS_proj7-dev`）原创 | `BSD-2-Clause` | 双架构并发 QEMU 回归调度器（首行含 `SPDX-License-Identifier: BSD-2-Clause`）及微内核核心机制与服务崩溃自愈回归套件，由根 [LICENSE](../LICENSE) 与本文档统一覆盖 |
+| `tests/runner/run_parallel.py`、`tests/microkernel/run.sh`、`tests/microkernel/cmds.sh`、`tests/fsck/run.sh`、`tests/fsck/cmds.sh`、`tests/error/fsioerr_cmds.sh` | 本队（`OS_proj7-dev`）原创 | `BSD-2-Clause` | 双架构并发 QEMU 回归调度器（首行含 `SPDX-License-Identifier: BSD-2-Clause`）及微内核核心机制与服务崩溃自愈回归套件，由根 [LICENSE](../LICENSE) 与本文档统一覆盖 |
 | `tests/check_env.sh`、`full_usertests.sh`、`run_all.sh`、`tests/runner/run_qemu_case.py`、其余 `tests/*/run.sh` 与 `tests/*/cmds.sh` | 源自 `xv6-vfs-hal`，经本队双架构改造 | `BSD-2-Clause` | 由根 [LICENSE](../LICENSE) 与本文档统一覆盖 |
 | `Makefile`、`Dockerfile` | 源自 `xv6-vfs-hal`，经本队重构双架构隔离构建 | `BSD-2-Clause` | 由根 [LICENSE](../LICENSE) 与本文档统一覆盖 |
 | `.github/scripts/check_repo.py`、`.github/workflows/*`、`.github/actions/*`、`AGENTS.md`、`.agents/*` | 本队（`OS_proj7-dev`）原创 | `BSD-2-Clause` / `CC-BY-SA-4.0` | 由根 [LICENSE](../LICENSE) 与本文档统一覆盖 |
-
-### 3.3 Web 教学控制台（`web/`）
-
-| 文件 / 目录 | 来源归属 | 许可证 | 说明 |
-| :--- | :--- | :--- | :--- |
-| `web/server/*`、`web/src/*`、`web/scripts/*`、`web/vite.config.js` | 源自 `xv6-vfs-hal`，经本队微调测试 | `BSD-2-Clause` | 由根 [LICENSE](../LICENSE) 与本文档统一覆盖 |
-| `web/README.md`、`web/README.en.md` | 源自 `xv6-vfs-hal` | `CC-BY-SA-4.0` | 由文档协议 [CC-BY-SA-4.0.txt](../LICENSES/CC-BY-SA-4.0.txt) 覆盖 |
-| `web/package.json` 直接依赖包 | 第三方 npm 开源包 | 见下表 | 运行与构建期通过 npm 拉取 |
-
-`web/package.json` 直接依赖的第三方 npm 包许可证核查清单（依据 [web/package-lock.json](../web/package-lock.json)）：
-
-| 包名 | 锁定版本 | 许可证 | 用途 |
-| :--- | :--- | :--- | :--- |
-| `@vitejs/plugin-react` | `4.7.0` | `MIT` | Vite React 编译插件（dev） |
-| `@xterm/addon-fit` | `0.10.0` | `MIT` | xterm.js 自适应插件 |
-| `@xterm/xterm` | `5.5.0` | `MIT` | 浏览器交互式串口终端组件 |
-| `@xyflow/react` | `12.11.3` | `MIT` | 调用链可视化拓扑组件 |
-| `concurrently` | `9.2.4` | `MIT` | 开发模式前后端并行启动（dev） |
-| `express` | `5.2.1` | `MIT` | Node.js HTTP 服务与静态托管 |
-| `lucide-react` | `0.468.0` | `ISC` | 前端矢量图标库 |
-| `playwright-core` | `1.62.1` | `Apache-2.0` | 自动化端到端 QA 检查（dev） |
-| `react` / `react-dom` | `19.2.8` | `MIT` | 前端 UI 运行时框架 |
-| `vite` | `7.3.6` | `MIT` | 前端构建与开发服务器（dev） |
-| `ws` | `8.21.3` | `MIT` | 终端实时流 WebSocket 服务端 |
 
 ---
 

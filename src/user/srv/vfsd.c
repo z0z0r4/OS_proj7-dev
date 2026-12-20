@@ -604,6 +604,15 @@ handle_umount(const struct ipc_request_msg *req)
   return vfs_do_umount(req->sender_pid, path);
 }
 
+static int
+handle_fsck(const struct ipc_request_msg *req)
+{
+  char fstype[VFS_MAX_FSTYPE];
+  if(extract_path_grant(req, 0, fstype, sizeof(fstype)) < 0)
+    return -1;
+  return vfs_do_fsck(fstype, (int)req->data[0]);
+}
+
 // ---- Kernel-only ELF loader handlers (sender_pid == 0 strictly enforced) ----
 
 static int
@@ -780,6 +789,9 @@ main(int argc, char *argv[])
       break;
     case VFS_OP_UMOUNT:
       status = handle_umount(&req);
+      break;
+    case VFS_OP_FSCK:
+      status = handle_fsck(&req);
       break;
     case VFS_OP_GETDENTS:
       status = handle_getdents(&req);

@@ -36,10 +36,10 @@ struct fs_stat_info {
 };
 
 // Backend-specific filesystem callbacks. Optional callbacks (teardown, unmount,
-// mknod, link) may be NULL; unsupported ops reply FS_ERR_NOSYS.
+// fsck, mknod, link) may be NULL; unsupported ops reply FS_ERR_NOSYS.
 struct fs_ops {
-  // Called before re-mounting when a newer vfsd session (req.badge >
-  // client_badge) replaces a crashed previous session.
+  // Called before re-mounting or offline fsck when a newer vfsd session
+  // (req.badge > client_badge) replaces a crashed previous session.
   void (*teardown)(void *ctx);
 
   // Mount the volume after fs_server has verified BLK_OP_INFO.
@@ -49,6 +49,11 @@ struct fs_ops {
 
   // Unmount the volume when unreferenced. Optional (NULL => FS_ERR_NOSYS).
   int  (*unmount)(void *ctx);
+
+  // Offline consistency check and repair on an unmounted volume after fs_server
+  // has verified session state and BLK_OP_INFO. Returns repaired inconsistency
+  // count (>= 0) on success, or negative FS_ERR_*. Optional (NULL => FS_ERR_NOSYS).
+  int  (*fsck)(void *ctx, uint dev, uint64 vol_blocks);
 
   int  (*lookup)(void *ctx, uint64 dir_inum, const char *name, uint nlen,
                  struct fs_node_info *out);

@@ -198,6 +198,42 @@ dispatch_mount(struct fs_server *srv, const struct ipc_request_msg *req)
 }
 
 static void
+dispatch_fsck(struct fs_server *srv, const struct ipc_request_msg *req)
+{
+  if(srv->ops->fsck == 0){
+    reply_status(srv, req->rcvid, FS_ERR_NOSYS);
+    return;
+  }
+  if(req->badge == 0 || req->badge < srv->client_badge){
+    reply_status(srv, req->rcvid, FS_ERR_INVAL);
+    return;
+  }
+
+  if(srv->mounted){
+    if(req->badge == srv->client_badge){
+      reply_status(srv, req->rcvid, FS_ERR_BUSY);
+      return;
+    }
+    // Replacement vfsd session (strictly newer monotonic badge minted by init):
+    // tear down stale session state before running offline fsck on the volume.
+    if(srv->ops->teardown != 0)
+      srv->ops->teardown(srv->ctx);
+    srv->mounted = 0;
+  }
+  srv->client_badge = req->badge;
+
+  uint64 vol_blocks = 0;
+  int brc = fs_server_query_blk(srv->blk_cap, req->data[0], &vol_blocks);
+  if(brc != FS_OK){
+    reply_status(srv, req->rcvid, brc);
+    return;
+  }
+
+  int rc = srv->ops->fsck(srv->ctx, (uint)req->data[0], vol_blocks);
+  reply_status(srv, req->rcvid, rc);
+}
+
+static void
 dispatch_read_common(struct fs_server *srv, const struct ipc_request_msg *req,
                      int is_readdir)
 {
@@ -266,6 +302,10 @@ fs_server_run(struct fs_server *srv)
       dispatch_mount(srv, &req);
       continue;
     }
+    if(req.tag == FS_OP_FSCK){
+      dispatch_fsck(srv, &req);
+      continue;
+    }
     if(req.tag < FS_OP_UNMOUNT || req.tag > FS_OP_FORGET){
       reply_status(srv, req.rcvid, EIPC_INVAL);
       continue;
@@ -284,7 +324,7 @@ fs_server_run(struct fs_server *srv)
         break;
       }
       int rc = srv->ops->unmount(srv->ctx);
-      if(rc == FS_OK)
+      if(rc != FS_ERR_BUSY && rc != FS_ERR_NOSYS)
         srv->mounted = 0;
       reply_status(srv, req.rcvid, rc);
       break;

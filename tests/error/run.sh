@@ -13,6 +13,7 @@ if [ "$TEST_ARCH" != "riscv" ]; then
   CASE_NAME="${TEST_ARCH}_error"
 fi
 RAW_LOG="$LOG_DIR/qemu-error$LOG_SUFFIX.log"
+FSIOERR_LOG="$LOG_DIR/qemu-fsioerr$LOG_SUFFIX.log"
 RESULT_LOG="$LOG_DIR/result$LOG_SUFFIX.log"
 
 mkdir -p "$LOG_DIR"
@@ -42,6 +43,23 @@ python3 "$ROOT_DIR/tests/runner/run_qemu_case.py" \
   --reject "panic:" \
   --reject "kerneltrap"
 test_status=$?
+
+if [ "$test_status" -eq 0 ]; then
+  echo "[error] running metadata block I/O error propagation regression"
+  python3 "$ROOT_DIR/tests/runner/run_qemu_case.py" \
+    --case "${CASE_NAME}_fsioerr" \
+    --xv6-dir "$XV6_DIR" \
+    --commands "$SCRIPT_DIR/fsioerr_cmds.sh" \
+    --log "$FSIOERR_LOG" \
+    --cpus 2 \
+    --prompt-wait \
+    --cmd-timeout 120 \
+    --expect-count "fsioerrtest: ALL_OK [TOKEN:FS_IO_ERR_4314]" 1 \
+    --reject "fsioerrtest: FAIL" \
+    --reject "panic:" \
+    --reject "kerneltrap"
+  test_status=$?
+fi
 
 if [ "$test_status" -eq 0 ]; then
   result="PASS"

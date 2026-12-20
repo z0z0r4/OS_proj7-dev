@@ -8,10 +8,10 @@ BUILD_JOBS ?= $(shell nproc 2>/dev/null || echo 4)
 PARALLEL_ARGS = $(if $(JOBS),--jobs $(JOBS),) $(if $(SUITES),--suites $(SUITES),)
 
 .PHONY: test_baseline public_vfs ext2 fat32 error semantics persist smp \
-	mount_lifecycle remount_io mount_storm microkernel \
+	mount_lifecycle remount_io mount_storm microkernel fsck \
 	loongarch_baseline loongarch_public_vfs loongarch_ext2 loongarch_fat32 loongarch_error \
 	loongarch_semantics loongarch_persist loongarch_smp loongarch_mount_lifecycle \
-	loongarch_remount_io loongarch_mount_storm loongarch_microkernel \
+	loongarch_remount_io loongarch_mount_storm loongarch_microkernel loongarch_fsck \
 	test_public_vfs test_ext2 test_fat32 test_error_path run test-parallel verify-all clean
 
 define prepare_case
@@ -164,6 +164,9 @@ mount_storm:
 microkernel:
 	$(call prepare_extended_case,microkernel)
 
+fsck:
+	$(call prepare_extended_case,fsck)
+
 loongarch_mount_lifecycle:
 	@$(MAKE) TEST_ARCH=loongarch mount_lifecycle
 
@@ -175,6 +178,9 @@ loongarch_mount_storm:
 
 loongarch_microkernel:
 	@$(MAKE) TEST_ARCH=loongarch microkernel
+
+loongarch_fsck:
+	@$(MAKE) TEST_ARCH=loongarch fsck
 
 test_public_vfs: public_vfs
 test_ext2: ext2
@@ -203,6 +209,7 @@ run:
 		remount_io) ARCH="$$TEST_ARCH" TEST_ARCH="$$TEST_ARCH" bash "tests/remount_io/run.sh" ;; \
 		mount_storm) ARCH="$$TEST_ARCH" TEST_ARCH="$$TEST_ARCH" bash "tests/mount_storm/run.sh" ;; \
 		microkernel) ARCH="$$TEST_ARCH" TEST_ARCH="$$TEST_ARCH" bash "tests/microkernel/run.sh" ;; \
+		fsck) ARCH="$$TEST_ARCH" TEST_ARCH="$$TEST_ARCH" bash "tests/fsck/run.sh" ;; \
 		*) echo "Unknown prepared test: $$TEST_NAME"; exit 1 ;; \
 	esac
 
