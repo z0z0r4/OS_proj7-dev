@@ -1152,7 +1152,12 @@ xv6_op_write(void *ctx, uint64 rcvid, uint64 inum, uint off, uint n)
   if(off > xi->size || off + n < off || off + n > MAXFILE * BSIZE)
     return FS_ERR_INVAL;
 
-  const uint max_tx = (uint)(((MAXOPBLOCKS - 1 - 1 - 2) / 2) * BSIZE);
+  // Single-threaded xv6fsd has no concurrent overlapping transactions, so a
+  // single write transaction can safely match 16 KiB bulk write chunks while
+  // staying well within LOGBLOCKS (worst-case 20 blocks <= 60).
+  uint max_tx = (LOGBLOCKS > 4) ? (uint)(((LOGBLOCKS - 4) / 2) * BSIZE) : (uint)BSIZE;
+  if(max_tx > 16384U)
+    max_tx = 16384U;
   uint done = 0;
   int last_err = FS_ERR_IO;
 
