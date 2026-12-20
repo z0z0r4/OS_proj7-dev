@@ -378,7 +378,7 @@ static void
 run_round(int round)
 {
   struct round_ctx rc;
-  char fill[PIPESIZE];
+  static char fill[PIPESIZE];
   int old_subject_rfd;
   int old_subject_wfd;
   int old_ready_rfd;
