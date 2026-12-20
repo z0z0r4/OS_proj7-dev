@@ -4,13 +4,15 @@ XV6_DIR := src
 STATE_FILE := .last-test
 ARCH_STATE_FILE := .last-test-arch
 TEST_ARCH ?= riscv
+BUILD_JOBS ?= $(shell nproc 2>/dev/null || echo 4)
+PARALLEL_ARGS = $(if $(JOBS),--jobs $(JOBS),) $(if $(SUITES),--suites $(SUITES),)
 
 .PHONY: test_baseline public_vfs ext2 fat32 error semantics persist smp \
-	mount_lifecycle remount_io mount_storm microkernel \
+	mount_lifecycle remount_io mount_storm microkernel fsck \
 	loongarch_baseline loongarch_public_vfs loongarch_ext2 loongarch_fat32 loongarch_error \
 	loongarch_semantics loongarch_persist loongarch_smp loongarch_mount_lifecycle \
-	loongarch_remount_io loongarch_mount_storm loongarch_microkernel \
-	test_public_vfs test_ext2 test_fat32 test_error_path run verify-all clean
+	loongarch_remount_io loongarch_mount_storm loongarch_microkernel loongarch_fsck \
+	test_public_vfs test_ext2 test_fat32 test_error_path run test-parallel verify-all clean
 
 define prepare_case
 	@set -eu; \
@@ -51,10 +53,9 @@ define prepare_case
 	echo "[$$TEST_NAME] build $(TEST_ARCH) kernel and fs image"; \
 	( \
 		cd "$(XV6_DIR)" && \
-		make ARCH="$(TEST_ARCH)" clean && \
-		make ARCH="$(TEST_ARCH)" kernel/kernel && \
+		MAKEFLAGS= make -j"$(BUILD_JOBS)" ARCH="$(TEST_ARCH)" kernel/kernel && \
 		rm -f "../build/$(TEST_ARCH)/fs.img" "../build/$(TEST_ARCH)/ext2.img" "../build/$(TEST_ARCH)/fat32.img" && \
-		make ARCH="$(TEST_ARCH)" fs.img \
+		MAKEFLAGS= make -j"$(BUILD_JOBS)" ARCH="$(TEST_ARCH)" fs.img \
 	) > "$$LOG_DIR/build.log" 2>&1; \
 	printf "%s\n" "$$TEST_NAME" > "$(STATE_FILE)"; \
 	printf "%s\n" "$(TEST_ARCH)" > "$(ARCH_STATE_FILE)"; \
@@ -113,10 +114,9 @@ smp:
 	echo "[smp] build $(TEST_ARCH) kernel and fs image"; \
 	( \
 		cd "$(XV6_DIR)" && \
-		make ARCH="$(TEST_ARCH)" clean && \
-		make ARCH="$(TEST_ARCH)" kernel/kernel && \
+		MAKEFLAGS= make -j"$(BUILD_JOBS)" ARCH="$(TEST_ARCH)" kernel/kernel && \
 		rm -f "../build/$(TEST_ARCH)/fs.img" "../build/$(TEST_ARCH)/ext2.img" "../build/$(TEST_ARCH)/fat32.img" && \
-		make ARCH="$(TEST_ARCH)" fs.img \
+		MAKEFLAGS= make -j"$(BUILD_JOBS)" ARCH="$(TEST_ARCH)" fs.img \
 	) > "$$LOG_DIR/build.log" 2>&1; \
 	printf "%s\n" "$$TEST_NAME" > "$(STATE_FILE)"; \
 	printf "%s\n" "$(TEST_ARCH)" > "$(ARCH_STATE_FILE)"; \
@@ -142,10 +142,9 @@ define prepare_extended_case
 	echo "[$$TEST_NAME] build $(TEST_ARCH) kernel and fs image"; \
 	( \
 		cd "$(XV6_DIR)" && \
-		make ARCH="$(TEST_ARCH)" clean && \
-		make ARCH="$(TEST_ARCH)" kernel/kernel && \
+		MAKEFLAGS= make -j"$(BUILD_JOBS)" ARCH="$(TEST_ARCH)" kernel/kernel && \
 		rm -f "../build/$(TEST_ARCH)/fs.img" "../build/$(TEST_ARCH)/ext2.img" "../build/$(TEST_ARCH)/fat32.img" && \
-		make ARCH="$(TEST_ARCH)" fs.img \
+		MAKEFLAGS= make -j"$(BUILD_JOBS)" ARCH="$(TEST_ARCH)" fs.img \
 	) > "$$LOG_DIR/build.log" 2>&1; \
 	printf "%s\n" "$$TEST_NAME" > "$(STATE_FILE)"; \
 	printf "%s\n" "$(TEST_ARCH)" > "$(ARCH_STATE_FILE)"; \
@@ -165,6 +164,9 @@ mount_storm:
 microkernel:
 	$(call prepare_extended_case,microkernel)
 
+fsck:
+	$(call prepare_extended_case,fsck)
+
 loongarch_mount_lifecycle:
 	@$(MAKE) TEST_ARCH=loongarch mount_lifecycle
 
@@ -176,6 +178,9 @@ loongarch_mount_storm:
 
 loongarch_microkernel:
 	@$(MAKE) TEST_ARCH=loongarch microkernel
+
+loongarch_fsck:
+	@$(MAKE) TEST_ARCH=loongarch fsck
 
 test_public_vfs: public_vfs
 test_ext2: ext2
@@ -204,14 +209,16 @@ run:
 		remount_io) ARCH="$$TEST_ARCH" TEST_ARCH="$$TEST_ARCH" bash "tests/remount_io/run.sh" ;; \
 		mount_storm) ARCH="$$TEST_ARCH" TEST_ARCH="$$TEST_ARCH" bash "tests/mount_storm/run.sh" ;; \
 		microkernel) ARCH="$$TEST_ARCH" TEST_ARCH="$$TEST_ARCH" bash "tests/microkernel/run.sh" ;; \
+		fsck) ARCH="$$TEST_ARCH" TEST_ARCH="$$TEST_ARCH" bash "tests/fsck/run.sh" ;; \
 		*) echo "Unknown prepared test: $$TEST_NAME"; exit 1 ;; \
 	esac
 
+test-parallel:
+	@python3 tests/runner/run_parallel.py $(PARALLEL_ARGS)
+
 verify-all:
 	@bash tests/check_env.sh
-	@bash tests/run_all.sh
-	@bash tests/full_usertests.sh riscv
-	@bash tests/full_usertests.sh loongarch
+	@python3 tests/runner/run_parallel.py $(PARALLEL_ARGS)
 	@echo "verify-all: ALL GREEN"
 
 clean:

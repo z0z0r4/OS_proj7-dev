@@ -31,13 +31,16 @@ python3 "$ROOT_DIR/tests/runner/run_qemu_case.py" \
   --log "$RAW_LOG" \
   --prompt-wait \
   --cmd-timeout 180 \
-  --expect "mount: fat32 on /fat dev 3" \
+  --expect-count "mount: fat32 on /fat dev 3" 1 \
   --expect-count "fat32-one" 2 \
   --expect-count "fat32-two" 2 \
+  --expect-count "0 0 0 /fat/e.txt" 1 \
   --expect-count "fat-nested" 2 \
   --expect-count "fat32-lfn-ok" 3 \
-  --expect "longfilename.t" \
-  --expect "ShortLong.txt" \
+  --expect "longfilename.txt 2 " \
+  --expect "ShortLong.txt  2 " \
+  --expect "fat32_created_long_filename_test.txt 2 " \
+  --expect-count "fat32-created-lfn-ok" 2 \
   --expect-count "FAT32_DONE" 2 \
   --reject "panic:" \
   --reject "kerneltrap" \

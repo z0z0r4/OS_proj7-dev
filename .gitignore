@@ -24,7 +24,7 @@ src/kernel/kernel
 src/mkfs/mkfs
 src/mkfs/mkfat32
 src/user/_*
-src/user/usys.S
+src/user/lib/usys.S
 
 # Temporary outputs
 *.tmp

@@ -7,10 +7,10 @@
 ```text
 .
 ├── src/                  # 操作系统核心源码、用户态服务与工具、镜像制作工具与崩溃恢复脚本
-│   ├── kernel/           # 纯机制微内核源码与双架构 HAL（含 arch/loongarch/）
+│   ├── kernel/           # 纯机制微内核模块化源码（include/、core/、ipc/、mm/、dev/、arch/{riscv,loongarch}/）
 │   ├── abi/              # 跨层平台无关协议头（blk/console/exec/fs/proc_hook/uart/vfs）
 │   ├── include/          # 共享文件系统/FD 类型与配额头文件
-│   ├── user/             # 核心常驻服务（init/vfsd/xv6fsd/ext2d/fat32d/virtio_diskd/consoled/uartd）、工具与测试程序
+│   ├── user/             # 用户态运行时库（lib/）、核心常驻服务（srv/）、命令行工具（bin/）与测试集（tests/）
 │   ├── mkfs/             # xv6fs (mkfs)、FAT32 (mkfat32) 与 initramfs (mkcpio.py) 镜像生成工具
 │   ├── Makefile          # 双架构内核、initramfs、用户程序与复合磁盘镜像构建脚本
 │   └── test-xv6.py       # 自动化 QEMU 驱动与 WAL 崩溃恢复测试脚本
@@ -24,7 +24,6 @@
 │   ├── baseline/         # 原始基线缺陷清单 (bugs.md) 与工程陷阱手册 (traps.md)
 │   ├── AI_prompts/       # 关键工程提示词归档
 │   └── official/         # 赛事章程与赛题技术文档
-├── web/                  # 双架构交互式终端与观测前端（Node.js + Vite）
 ├── .github/              # GitHub Actions 双架构 CI 工作流与静态仓库检查脚本
 ├── Dockerfile            # 预装双架构交叉工具链与 QEMU 8.2+ 的参考开发镜像
 ├── Makefile              # 顶层双架构测试准备、运行与全量验证入口
@@ -121,14 +120,6 @@ make verify-all
 (cd src && ARCH=loongarch python3 test-xv6.py crash)
 ```
 
-### 4. Web 控制台（可选）
-
-Web 观测台位于 [`web/`](web/README.md)，支持演示模式与真实 QEMU 终端接入：
-
-```bash
-cd web && npm ci && npm test && npm run build
-```
-
 ## 核心文档索引
 
 - **架构设计**：[`docs/architecture/README.md`](docs/architecture/README.md) — 双架构纯机制微内核服务拓扑、IPC/能力与 DMA 隔离、运行期服务监管自愈及演进方向
@@ -140,9 +131,9 @@ cd web && npm ci && npm test && npm run build
 
 - **项目代码许可证**：本队（`OS_proj7-dev` / `xv6-microkernel`）及 2026 北航扩展版基线（`xv6-vfs-hal`）新增代码采用 **BSD-2-Clause License**（见 [`LICENSE`](LICENSE) 与 [`LICENSES/BSD-2-Clause.txt`](LICENSES/BSD-2-Clause.txt)）。
 - **上游与第三方源码**：
-  - 核心操作系统基础源自 MIT **xv6-riscv rev5**（[MIT License](src/LICENSE)）；`src/user/cowtest.c` 衍生自 MIT xv6-riscv labs；
-  - 扩展 VFS / ext2 / FAT32 / 双架构 HAL / 测试框架与 Web 控制台基于 2026 北航扩展版 **"颜值爆表"团队 `xv6-vfs-hal`**（<https://gitlab.eduxiji.net/educg-group-48534-3136859/T2026100069911110-2748>，`BSD-2-Clause`）；
+  - 核心操作系统基础源自 MIT **xv6-riscv rev5**（[MIT License](src/LICENSE)）；`src/user/tests/cowtest.c` 衍生自 MIT xv6-riscv labs；
+  - 扩展 VFS / ext2 / FAT32 / 双架构 HAL 与测试框架基于 2026 北航扩展版 **"颜值爆表"团队 `xv6-vfs-hal`**（<https://gitlab.eduxiji.net/educg-group-48534-3136859/T2026100069911110-2748>，`BSD-2-Clause`）；
   - LoongArch64 移植底层参考 **`xv6-loongarch-exp`**（<https://github.com/SKT-CPUOS/xv6-loongarch-exp>，`MIT` / xv6 衍生）；
-  - 赛题官方 VFS 测试用例（`src/user/test1.c`、`src/user/test2.c`、`src/tests/hello.c`、`src/tests/cmds.sh`）源自 **`yanjun-wen/xv6-extend-vfs`**（<https://github.com/yanjun-wen/xv6-extend-vfs>，`GPL-3.0-only`，见 [`LICENSES/GPL-3.0-only.txt`](LICENSES/GPL-3.0-only.txt) 与 [`tests/VFS_TESTS_PIN.txt`](tests/VFS_TESTS_PIN.txt)）。
+  - 赛题官方 VFS 测试用例（`src/user/tests/test1.c`、`src/user/tests/test2.c`、`src/tests/hello.c`、`src/tests/cmds.sh`）源自 **`yanjun-wen/xv6-extend-vfs`**（<https://github.com/yanjun-wen/xv6-extend-vfs>，`GPL-3.0-only`，见 [`LICENSES/GPL-3.0-only.txt`](LICENSES/GPL-3.0-only.txt) 与 [`tests/VFS_TESTS_PIN.txt`](tests/VFS_TESTS_PIN.txt)）。
 - **文档许可证**：本仓库自撰技术与设计文档遵循 **CC-BY-SA 4.0**（见 [`LICENSES/CC-BY-SA-4.0.txt`](LICENSES/CC-BY-SA-4.0.txt)）；`docs/official/` 下赛事官方文件版权归大赛组委会所有。
 - 详细声明与逐文件清单见 [`NOTICE`](NOTICE) 与 [`docs/compliance.md`](docs/compliance.md)。

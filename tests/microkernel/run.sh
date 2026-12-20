@@ -38,16 +38,17 @@ python3 "$ROOT_DIR/tests/runner/run_qemu_case.py" \
   --expect "bcachetest: ALL_OK" \
   --expect "envtest: ALL_OK [TOKEN:ENV_PATH_7391]" \
   --expect "vfsrecovertest: ALL_OK" \
+  --expect "[7/7] verifying post-recovery clean state... OK" \
   --expect "vfsinflighttest: ALL_OK" \
   --expect "vfsfullwritetest: ALL_OK" \
-  --expect-count "init: restarted vfsd" 10 \
-  --expect-count "init: restarted ext2d" 2 \
-  --expect-count "init: restarted fat32d" 2 \
-  --expect-count "init: restarted consoled" 2 \
-  --expect-count "init: restarted uartd" 2 \
-  --expect-count "init: restarted virtio_diskd" 2 \
-  --expect-count "init: restarted xv6fsd" 2 \
-  --expect-count "svcrecovertest: ALL_OK" 2 \
+  --expect-count "init: restarted vfsd" 6 \
+  --expect-count "init: restarted ext2d" 1 \
+  --expect-count "init: restarted fat32d" 1 \
+  --expect-count "init: restarted consoled" 1 \
+  --expect-count "init: restarted uartd" 1 \
+  --expect-count "init: restarted virtio_diskd" 1 \
+  --expect-count "init: restarted xv6fsd" 1 \
+  --expect-count "svcrecovertest: ALL_OK" 1 \
   --expect-count "MICROKERNEL_DONE" 2 \
   --reject "panic:" \
   --reject "kerneltrap" \

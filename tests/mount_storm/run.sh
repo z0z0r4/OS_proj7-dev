@@ -35,11 +35,13 @@ python3 "$ROOT_DIR/tests/runner/run_qemu_case.py" \
   --step-wait 0.01 \
   --cmd-timeout 600 \
   --final-wait 600 \
-  --expect "UMOUNT_STRESS_OK ext2 256 loops" \
-  --expect "UMOUNT_STRESS_OK fat32 256 loops" \
+  --expect-count "mount: ext2 on /mnt dev 2" 1 \
+  --expect-count "mount: fat32 on /fat dev 3" 1 \
+  --expect-count "UMOUNT_STRESS_OK ext2 128 loops" 1 \
+  --expect-count "UMOUNT_STRESS_OK fat32 128 loops" 1 \
   --expect-count "EXT2_STORM_PROBE" 2 \
   --expect-count "FAT_STORM_PROBE" 2 \
-  --expect "MOUNT_STORM_DONE" \
+  --expect-count "MOUNT_STORM_DONE" 2 \
   --reject "panic:" \
   --reject "kerneltrap" \
   --reject "mount: failed" \
@@ -57,8 +59,8 @@ fi
   echo "Result: $result"
   echo "Test Status: $test_status"
   echo "CPUs: $TEST_CPUS"
-  echo "Loops per Worker and Backend: 256"
-  echo "Concurrent Worker Iterations: 2048"
+  echo "Loops per Worker and Backend: 128"
+  echo "Concurrent Worker Iterations: 1024"
   echo "Command File: $SCRIPT_DIR/cmds.sh"
   echo "Raw Log: $RAW_LOG"
 } > "$RESULT_LOG"

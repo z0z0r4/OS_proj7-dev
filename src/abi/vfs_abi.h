@@ -4,7 +4,7 @@
 // Well-known capability slot inherited by user processes for central vfsd
 #define CAP_VFSD              15
 
-// Max filesystem type name buffer size (including NUL) for VFS_OP_MOUNT
+// Max filesystem type name buffer size (including NUL) for VFS_OP_MOUNT / VFS_OP_FSCK
 #define VFS_MAX_FSTYPE        16U
 
 // POSIX FD & namespace opcodes (client -> vfsd via CAP_VFSD)
@@ -23,12 +23,15 @@
 #define VFS_OP_LINK           13
 #define VFS_OP_MOUNT          14
 #define VFS_OP_UMOUNT         15
+#define VFS_OP_GETDENTS       16
+#define VFS_OP_STAT           17
+#define VFS_OP_FSCK           18
 
-// Transient open backoff status when a mount is draining active readers for umount
-// (distinct from EIPC_* [-1..-6] so transport errors never masquerade as retryable)
-#define VFS_EAGAIN            (-200)
-
-// Async notification bit sent by consoled -> vfsd when console input arrives
-#define VFS_NOTIFY_CONSOLE_RX (1ULL << 0)
+// Async notification bits delivered to vfsd via CAP_N
+#define VFS_NOTIFY_CONSOLE_RX   (1ULL << 0)
+#define VFS_NOTIFY_ROOT_RESTART (1ULL << 1)
+#define VFS_NOTIFY_ROOT_DOWN    (1ULL << 2)
+#define VFS_NOTIFY_EXT2_DOWN    (1ULL << 3)
+#define VFS_NOTIFY_FAT32_DOWN   (1ULL << 4)
 
 #endif // _ABI_VFS_ABI_H_

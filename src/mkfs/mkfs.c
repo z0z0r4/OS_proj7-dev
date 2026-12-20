@@ -6,10 +6,10 @@
 #include <assert.h>
 
 #define stat xv6_stat  // avoid clash with host struct stat
-#include "kernel/types.h"
+#include "kernel/include/types.h"
 #include "include/fs.h"
 #include "include/stat.h"
-#include "kernel/param.h"
+#include "kernel/include/param.h"
 #include "include/fs_param.h"
 
 #ifndef static_assert
@@ -156,8 +156,11 @@ main(int argc, char *argv[])
 
     if(slash != 0){
       int len = slash - shortname;
-      assert(len > 0 && len <= DIRSIZ);
-      assert(index(slash + 1, '/') == 0);
+      if(len <= 0 || len > DIRSIZ || index(slash + 1, '/') != 0){
+        fprintf(stderr, "mkfs: invalid directory path '%s' (DIRSIZ=%d)\n",
+                shortname, DIRSIZ);
+        exit(1);
+      }
       memmove(dirname, shortname, len);
       dirname[len] = 0;
       parent = getdir(rootino, dirname);
@@ -174,13 +177,18 @@ main(int argc, char *argv[])
     if(name[0] == '_')
       name += 1;
 
-    assert(strlen(name) <= DIRSIZ);
-    
+    size_t nlen = strlen(name);
+    if(nlen == 0 || nlen > DIRSIZ){
+      fprintf(stderr, "mkfs: filename '%s' exceeds DIRSIZ (%d)\n",
+              name, DIRSIZ);
+      exit(1);
+    }
+
     inum = ialloc(T_FILE);
 
     bzero(&de, sizeof(de));
     de.inum = xshort(inum);
-    strncpy(de.name, name, DIRSIZ);
+    memcpy(de.name, name, nlen);
     iappend(parent, &de, sizeof(de));
 
     while((cc = read(fd, buf, sizeof(buf))) > 0)
@@ -283,6 +291,13 @@ getdir(uint rootino, char *name)
   uint inum;
   int i;
 
+  size_t nlen = strlen(name);
+  if(nlen == 0 || nlen > DIRSIZ){
+    fprintf(stderr, "mkfs: directory '%s' exceeds DIRSIZ (%d)\n",
+            name, DIRSIZ);
+    exit(1);
+  }
+
   for(i = 0; i < ndirs; i++){
     if(strncmp(dirs[i].name, name, DIRSIZ) == 0)
       return dirs[i].inum;
@@ -303,10 +318,11 @@ getdir(uint rootino, char *name)
 
   bzero(&de, sizeof(de));
   de.inum = xshort(inum);
-  strncpy(de.name, name, DIRSIZ);
+  memcpy(de.name, name, nlen);
   iappend(rootino, &de, sizeof(de));
 
-  strncpy(dirs[ndirs].name, name, DIRSIZ);
+  memset(dirs[ndirs].name, 0, DIRSIZ);
+  memcpy(dirs[ndirs].name, name, nlen);
   dirs[ndirs].inum = inum;
   ndirs++;
   return inum;

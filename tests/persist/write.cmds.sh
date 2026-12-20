@@ -9,4 +9,6 @@ cat /mnt/persist.txt
 echo persist-fat > /fat/p.txt
 cat /fat/p.txt
 bigfile /mnt/bigfile keep
+umount /mnt
+umount /fat
 echo PERSIST_WRITE_DONE

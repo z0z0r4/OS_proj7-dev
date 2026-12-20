@@ -13,6 +13,7 @@ if [ "$TEST_ARCH" != "riscv" ]; then
   CASE_NAME="${TEST_ARCH}_error"
 fi
 RAW_LOG="$LOG_DIR/qemu-error$LOG_SUFFIX.log"
+FSIOERR_LOG="$LOG_DIR/qemu-fsioerr$LOG_SUFFIX.log"
 RESULT_LOG="$LOG_DIR/result$LOG_SUFFIX.log"
 
 mkdir -p "$LOG_DIR"
@@ -35,13 +36,30 @@ python3 "$ROOT_DIR/tests/runner/run_qemu_case.py" \
   --expect-count "mount: failed" 7 \
   --expect-count "mount: ext2 on /mnt dev 2" 1 \
   --expect-count "mount: fat32 on /fat dev 3" 1 \
-  --expect "link /mnt/hello.c /fat/cross.txt: failed" \
-  --expect "rm: /mnt/no_such_file failed to delete" \
-  --expect "rm: /fat/no_such.txt failed to delete" \
-  --expect "ERROR_PATH_DONE" \
+  --expect-count "link /mnt/hello.c /fat/cross.txt: failed" 1 \
+  --expect-count "rm: /mnt/no_such_file failed to delete" 1 \
+  --expect-count "rm: /fat/no_such.txt failed to delete" 1 \
+  --expect-count "ERROR_PATH_DONE" 2 \
   --reject "panic:" \
   --reject "kerneltrap"
 test_status=$?
+
+if [ "$test_status" -eq 0 ]; then
+  echo "[error] running metadata block I/O error propagation regression"
+  python3 "$ROOT_DIR/tests/runner/run_qemu_case.py" \
+    --case "${CASE_NAME}_fsioerr" \
+    --xv6-dir "$XV6_DIR" \
+    --commands "$SCRIPT_DIR/fsioerr_cmds.sh" \
+    --log "$FSIOERR_LOG" \
+    --cpus 2 \
+    --prompt-wait \
+    --cmd-timeout 120 \
+    --expect-count "fsioerrtest: ALL_OK [TOKEN:FS_IO_ERR_4314]" 1 \
+    --reject "fsioerrtest: FAIL" \
+    --reject "panic:" \
+    --reject "kerneltrap"
+  test_status=$?
+fi
 
 if [ "$test_status" -eq 0 ]; then
   result="PASS"

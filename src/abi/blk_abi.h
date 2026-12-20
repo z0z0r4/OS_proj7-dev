@@ -26,10 +26,11 @@
 #define BLK_OP_READ         3
 #define BLK_OP_WRITE        4
 
-// Volume badges stamped on CAP_W capabilities for partition isolation
-#define BLK_VOL_RAW         0UL
+// Volume badges stamped on CAP_W capabilities for partition isolation.
+// Badge 0 (unbadged control/supervisor handle) is never valid for disk I/O.
 #define BLK_VOL_XV6         1UL
 #define BLK_VOL_EXT2        2UL
 #define BLK_VOL_FAT32       3UL
+#define BLK_VOL_RAW         0x524157UL
 
 #endif // _ABI_BLK_ABI_H_
