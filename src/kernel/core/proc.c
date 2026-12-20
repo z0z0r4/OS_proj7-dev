@@ -8,6 +8,8 @@
 #include "abi/proc_hook_abi.h"
 #include "defs.h"
 
+#define READ_ONCE(x) (*(const volatile __typeof__(x) *)&(x))
+
 struct cpu cpus[NCPU];
 
 struct proc proc[NPROC];
@@ -150,6 +152,8 @@ allocproc(int flags)
   struct proc *end = (flags & PFLAG_SERVICE) ? &proc[NPROC_SVC] : &proc[NPROC];
 
   for(p = begin; p < end; p++) {
+    if(READ_ONCE(p->state) != UNUSED)
+      continue;
     acquire(&p->lock);
     if(p->state == UNUSED) {
       goto found;
@@ -163,7 +167,7 @@ found:
   allocpid(p);
   p->state = USED;
   p->flags = flags;
-  p->killed = 0;
+  __atomic_store_n(&p->killed, 0, __ATOMIC_RELEASE);
   p->xstate = 0;
   p->chan = 0;
 
@@ -224,7 +228,7 @@ freeproc(struct proc *p)
   p->parent = 0;
   p->name[0] = 0;
   p->chan = 0;
-  p->killed = 0;
+  __atomic_store_n(&p->killed, 0, __ATOMIC_RELEASE);
   p->xstate = 0;
   // Drop any delegated IRQ or device authority before the slot can be reused.
   // No-op for processes that never held one.
@@ -786,10 +790,10 @@ kwait(uint64 addr)
 void
 scheduler(void)
 {
-  struct proc *p;
   struct cpu *c = mycpu();
 
   c->proc = 0;
+  c->last_idx = 0;
   for(;;){
     // The most recent process to run may have had interrupts
     // turned off; enable them to avoid a deadlock if all
@@ -800,12 +804,20 @@ scheduler(void)
     intr_off();
 
     int found = 0;
-    for(p = proc; p < &proc[NPROC]; p++) {
+    int start = c->last_idx;
+    for(int off = 0; off < NPROC; off++){
+      int idx = start + off;
+      if(idx >= NPROC)
+        idx -= NPROC;
+      struct proc *p = &proc[idx];
+      if(READ_ONCE(p->state) != RUNNABLE)
+        continue;
       acquire(&p->lock);
       if(p->state == RUNNABLE) {
         // Switch to chosen process.  It is the process's job
         // to release its lock and then reacquire it
         // before jumping back to us.
+        c->last_idx = (idx + 1 < NPROC) ? (idx + 1) : 0;
         p->state = RUNNING;
         c->proc = p;
         swtch(&c->context, &p->context);
@@ -814,6 +826,8 @@ scheduler(void)
         // It should have changed its p->state before coming back.
         c->proc = 0;
         found = 1;
+        release(&p->lock);
+        break;
       }
       release(&p->lock);
     }
@@ -919,11 +933,9 @@ sleep(void *chan, struct spinlock *lk)
   // so it's okay to release lk.
 
   acquire(&p->lock);  //DOC: sleeplock1
-  release(lk);
-
-  // Go to sleep.
   p->chan = chan;
   p->state = SLEEPING;
+  release(lk);
 
   sched();
 
@@ -955,17 +967,20 @@ void
 wakeup(void *chan)
 {
   struct proc *p;
+  struct proc *me = myproc();
   int woke = 0;
 
   for(p = proc; p < &proc[NPROC]; p++) {
-    if(p != myproc()){
-      acquire(&p->lock);
-      if(p->state == SLEEPING && p->chan == chan) {
-        p->state = RUNNABLE;
-        woke = 1;
-      }
-      release(&p->lock);
+    if(p == me)
+      continue;
+    if(READ_ONCE(p->state) != SLEEPING || READ_ONCE(p->chan) != chan)
+      continue;
+    acquire(&p->lock);
+    if(p->state == SLEEPING && p->chan == chan) {
+      p->state = RUNNABLE;
+      woke = 1;
     }
+    release(&p->lock);
   }
   if(woke)
     wakeup_idle_cpus();
@@ -991,7 +1006,7 @@ kkill(int pid)
         release(&p->lock);
         return -1;
       }
-      p->killed = 1;
+      __atomic_store_n(&p->killed, 1, __ATOMIC_RELEASE);
       int ipc_blocked = (p->state == BLOCKED_SEND ||
                          p->state == BLOCKED_RECV ||
                          p->state == BLOCKED_REPLY);
@@ -1032,19 +1047,14 @@ void
 setkilled(struct proc *p)
 {
   acquire(&p->lock);
-  p->killed = 1;
+  __atomic_store_n(&p->killed, 1, __ATOMIC_RELEASE);
   release(&p->lock);
 }
 
 int
 killed(struct proc *p)
 {
-  int k;
-  
-  acquire(&p->lock);
-  k = p->killed;
-  release(&p->lock);
-  return k;
+  return __atomic_load_n(&p->killed, __ATOMIC_ACQUIRE);
 }
 
 // Copy to either a user address, or kernel address,
