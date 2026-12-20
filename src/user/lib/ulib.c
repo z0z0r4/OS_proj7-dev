@@ -388,14 +388,29 @@ strlen(const char *s)
   return n;
 }
 
+typedef uint64 __attribute__((__may_alias__)) u64_alias;
+
 void*
 memset(void *dst, int c, uint n)
 {
-  char *cdst = (char *) dst;
-  int i;
-  for(i = 0; i < n; i++){
-    cdst[i] = c;
+  uchar *cdst = (uchar *)dst;
+  uchar byte = (uchar)c;
+
+  while(n > 0 && ((uint64)cdst & 7) != 0){
+    *cdst++ = byte;
+    n--;
   }
+  if(n >= 8){
+    uint64 word = (uint64)byte * 0x0101010101010101ULL;
+    u64_alias *wdst = (u64_alias *)cdst;
+    while(n >= 8){
+      *wdst++ = word;
+      n -= 8;
+    }
+    cdst = (uchar *)wdst;
+  }
+  while(n-- > 0)
+    *cdst++ = byte;
   return dst;
 }
 
@@ -487,19 +502,49 @@ atoi(const char *s)
 void*
 memmove(void *vdst, const void *vsrc, int n)
 {
-  char *dst;
-  const char *src;
+  uchar *d;
+  const uchar *s;
+  uint rem;
 
-  dst = vdst;
-  src = vsrc;
-  if (src > dst) {
-    while(n-- > 0)
-      *dst++ = *src++;
+  if(n <= 0 || vdst == vsrc)
+    return vdst;
+
+  d = (uchar *)vdst;
+  s = (const uchar *)vsrc;
+  rem = (uint)n;
+
+  if((uint64)s < (uint64)d && (uint64)s + rem > (uint64)d){
+    s += rem;
+    d += rem;
+    if((((uint64)d ^ (uint64)s) & 7) == 0){
+      while(rem > 0 && ((uint64)d & 7) != 0){
+        *--d = *--s;
+        rem--;
+      }
+      while(rem >= 8){
+        d -= 8;
+        s -= 8;
+        *(u64_alias *)d = *(const u64_alias *)s;
+        rem -= 8;
+      }
+    }
+    while(rem-- > 0)
+      *--d = *--s;
   } else {
-    dst += n;
-    src += n;
-    while(n-- > 0)
-      *--dst = *--src;
+    if((((uint64)d ^ (uint64)s) & 7) == 0){
+      while(rem > 0 && ((uint64)d & 7) != 0){
+        *d++ = *s++;
+        rem--;
+      }
+      while(rem >= 8){
+        *(u64_alias *)d = *(const u64_alias *)s;
+        d += 8;
+        s += 8;
+        rem -= 8;
+      }
+    }
+    while(rem-- > 0)
+      *d++ = *s++;
   }
   return vdst;
 }
@@ -507,11 +552,28 @@ memmove(void *vdst, const void *vsrc, int n)
 int
 memcmp(const void *s1, const void *s2, uint n)
 {
-  const char *p1 = s1, *p2 = s2;
-  while (n-- > 0) {
-    if (*p1 != *p2) {
-      return *p1 - *p2;
+  const uchar *p1 = (const uchar *)s1;
+  const uchar *p2 = (const uchar *)s2;
+
+  if((((uint64)p1 ^ (uint64)p2) & 7) == 0){
+    while(n > 0 && ((uint64)p1 & 7) != 0){
+      if(*p1 != *p2)
+        return (int)*p1 - (int)*p2;
+      p1++;
+      p2++;
+      n--;
     }
+    while(n >= 8){
+      if(*(const u64_alias *)p1 != *(const u64_alias *)p2)
+        break;
+      p1 += 8;
+      p2 += 8;
+      n -= 8;
+    }
+  }
+  while(n-- > 0){
+    if(*p1 != *p2)
+      return (int)*p1 - (int)*p2;
     p1++;
     p2++;
   }
