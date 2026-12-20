@@ -522,3 +522,22 @@ fs_unmount_volume(struct mount *mnt)
     return -1;
   return (rep.status == 0 || rep.status == FS_ERR_UNMOUNTED) ? 0 : -1;
 }
+
+int
+fs_fsck_volume(enum fs_type fstype, uint dev)
+{
+  int cap = fs_cap_for(fstype);
+  if(cap < 0)
+    return -1;
+
+  struct ipc_request_msg req;
+  struct ipc_reply_msg rep;
+  memset(&req, 0, sizeof(req));
+  memset(&rep, 0, sizeof(rep));
+  req.tag = FS_OP_FSCK;
+  req.data[0] = (uint64)dev;
+  int rc = ipc_call(cap, &req, &rep);
+  if(rc != EIPC_OK || rep.status < 0)
+    return -1;
+  return rep.status;
+}

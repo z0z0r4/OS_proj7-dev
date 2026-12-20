@@ -5,6 +5,8 @@
 #include "proc.h"
 #include "defs.h"
 
+#define READ_ONCE(x) (*(const volatile __typeof__(x) *)&(x))
+
 //
 // Microkernel-oriented pure IPC subsystem for xv6-riscv.
 //
@@ -19,13 +21,29 @@
 //                         lock_two_procs() always locks lower address first)
 //
 
+enum {
+  CAP_BIT_R       = 0,
+  CAP_BIT_W       = 1,
+  CAP_BIT_GRANT_R = 2,
+  CAP_BIT_GRANT_W = 3,
+  CAP_BIT_N       = 4,
+  NCAP_RIGHTS     = 5,
+};
+
+_Static_assert((1U << CAP_BIT_R) == CAP_R, "CAP_BIT_R mismatch");
+_Static_assert((1U << CAP_BIT_W) == CAP_W, "CAP_BIT_W mismatch");
+_Static_assert((1U << CAP_BIT_GRANT_R) == CAP_GRANT_R, "CAP_BIT_GRANT_R mismatch");
+_Static_assert((1U << CAP_BIT_GRANT_W) == CAP_GRANT_W, "CAP_BIT_GRANT_W mismatch");
+_Static_assert((1U << CAP_BIT_N) == CAP_N, "CAP_BIT_N mismatch");
+_Static_assert(CAP_ALL == ((1U << NCAP_RIGHTS) - 1U), "CAP_ALL mismatch");
+
 struct ipc_endpoint {
   struct spinlock lock;
   uint64 receiver_epoch;            // Monotonic receiver incarnation ID (0 when no CAP_R exists)
   struct proc *receiver;            // Sole process holding CAP_R (0 when none)
   struct proc *recv_waiter;         // Single BLOCKED_RECV waiter (0 if not blocked in recv)
-  int refcnt;                       // Total capability references (CAP_R/W/N/GRANT_*)
-  int send_refs;                    // Capabilities holding CAP_W or CAP_N
+  int refcnt;                       // Total capability slots referencing this endpoint
+  int cap_refs[NCAP_RIGHTS];        // Per-right capability slot counts indexed by CAP_BIT_*
   int ksources_refs;                // Kernel input sources attached to current receiver_epoch
   struct proc *sendq_head;          // FIFO queue of BLOCKED_SEND procs
   struct proc *sendq_tail;
@@ -133,11 +151,89 @@ ipcinit(void)
     endpoints[i].receiver = 0;
     endpoints[i].recv_waiter = 0;
     endpoints[i].refcnt = 0;
-    endpoints[i].send_refs = 0;
+    memset(endpoints[i].cap_refs, 0, sizeof(endpoints[i].cap_refs));
     endpoints[i].ksources_refs = 0;
     endpoints[i].sendq_head = 0;
     endpoints[i].sendq_tail = 0;
     endpoints[i].notify_pending = 0;
+  }
+}
+
+// Return non-zero if any current data-plane sender/notifier (CAP_W / CAP_N),
+// control-plane producer-minting authority (CAP_GRANT_W), or epoch-attached
+// kernel source exists on ep. Caller must hold ep->lock.
+static int
+ep_has_potential_producers_locked(const struct ipc_endpoint *ep)
+{
+  return ep->cap_refs[CAP_BIT_W] > 0 ||
+         ep->cap_refs[CAP_BIT_N] > 0 ||
+         ep->cap_refs[CAP_BIT_GRANT_W] > 0 ||
+         ep->ksources_refs > 0;
+}
+
+// Account for one newly installed capability slot holding `rights` on `ep`.
+// Caller must hold ep->lock and, when `rights & CAP_R`, must have already
+// verified `ep->receiver == 0` and bound `ep->receiver`.
+static void
+ep_hold_caps_locked(struct ipc_endpoint *ep, uint32 rights)
+{
+  if(rights == 0 || (rights & ~CAP_ALL) != 0)
+    panic("ep_hold_caps_locked: invalid rights");
+  if(ep->refcnt < 0)
+    panic("ep_hold_caps_locked: refcnt underflow");
+  if(ep->refcnt == 0){
+    for(int b = 0; b < NCAP_RIGHTS; b++){
+      if(ep->cap_refs[b] != 0)
+        panic("ep_hold_caps_locked: stale cap_refs");
+    }
+  }
+
+  ep->refcnt++;
+  for(int b = 0; b < NCAP_RIGHTS; b++){
+    if(rights & (1U << b)){
+      if(ep->cap_refs[b] < 0)
+        panic("ep_hold_caps_locked: cap_refs underflow");
+      ep->cap_refs[b]++;
+    }
+  }
+
+  if(ep->cap_refs[CAP_BIT_R] < 0 || ep->cap_refs[CAP_BIT_R] > 1 ||
+     (ep->cap_refs[CAP_BIT_R] == 1) != (ep->receiver != 0))
+    panic("ep_hold_caps_locked: CAP_R invariant");
+}
+
+// Account for closing one capability slot holding `rights` on `ep`.
+// Caller must hold ep->lock and, when `rights & CAP_R`, must have already
+// cleared `ep->receiver` and detached epoch-bound `ep->ksources_refs`.
+static void
+ep_drop_caps_locked(struct ipc_endpoint *ep, uint32 rights)
+{
+  if(rights == 0 || (rights & ~CAP_ALL) != 0)
+    panic("ep_drop_caps_locked: invalid rights");
+
+  for(int b = 0; b < NCAP_RIGHTS; b++){
+    if(rights & (1U << b)){
+      if(ep->cap_refs[b] <= 0)
+        panic("ep_drop_caps_locked: cap_refs underflow");
+      ep->cap_refs[b]--;
+    }
+  }
+
+  if(ep->refcnt <= 0)
+    panic("ep_drop_caps_locked: refcnt underflow");
+  ep->refcnt--;
+
+  if(ep->cap_refs[CAP_BIT_R] < 0 || ep->cap_refs[CAP_BIT_R] > 1 ||
+     (ep->cap_refs[CAP_BIT_R] == 1) != (ep->receiver != 0))
+    panic("ep_drop_caps_locked: CAP_R invariant");
+
+  if(ep->refcnt == 0){
+    for(int b = 0; b < NCAP_RIGHTS; b++){
+      if(ep->cap_refs[b] != 0)
+        panic("ep_drop_caps_locked: refcnt invariant");
+    }
+    if(ep->receiver != 0 || ep->ksources_refs != 0)
+      panic("ep_drop_caps_locked: refcnt invariant");
   }
 }
 
@@ -228,7 +324,7 @@ cancel_reply_rcvid(struct proc *srv, uint64 rcvid, int err)
   }
   unlock_two_procs(srv, caller);
   if(woke)
-    wakeup_idle_cpus();
+    wakeup_one_idle_cpu();
 }
 
 // Cancel all unanswered callers attached to server srv with error code err.
@@ -240,21 +336,24 @@ cancel_all_pending_callers(struct proc *srv, int err)
     struct proc *caller = &proc[i];
     if(caller == srv)
       continue;
+    if(READ_ONCE(caller->state) != BLOCKED_REPLY)
+      continue;
     lock_two_procs(srv, caller);
     if(caller->state == BLOCKED_REPLY && caller->ipc_replier == srv){
       caller->ipc_replier = 0;
       caller->ipc_caller_gen = 0;
       caller->ipc_ret = err;
       caller->state = RUNNABLE;
-      woke = 1;
+      woke++;
     }
     unlock_two_procs(srv, caller);
   }
-  if(woke)
-    wakeup_idle_cpus();
+  if(woke > 0)
+    wakeup_n_idle_cpus(woke);
 }
 
-// Wake queued senders or waiting receiver when an endpoint loses its receiver or all senders.
+// Wake queued senders or waiting receiver when an endpoint loses its receiver
+// or all current and potential producers (CAP_W, CAP_N, CAP_GRANT_W, ksources_refs).
 // Caller must hold ep->lock.
 static void
 ep_wake_dead_queues(struct ipc_endpoint *ep)
@@ -269,10 +368,10 @@ ep_wake_dead_queues(struct ipc_endpoint *ep)
       s->ipc_ret = EIPC_DEAD;
       s->state = RUNNABLE;
       release(&s->lock);
-      woke = 1;
+      woke++;
     }
   }
-  if(ep->send_refs == 0 && ep->ksources_refs == 0 && ep->notify_pending == 0){
+  if(!ep_has_potential_producers_locked(ep) && ep->notify_pending == 0){
     struct proc *r = take_recv_waiter_locked(ep);
     if(r != 0){
       acquire(&r->lock);
@@ -281,11 +380,11 @@ ep_wake_dead_queues(struct ipc_endpoint *ep)
       r->ipc_ret = EIPC_DEAD;
       r->state = RUNNABLE;
       release(&r->lock);
-      woke = 1;
+      woke++;
     }
   }
-  if(woke)
-    wakeup_idle_cpus();
+  if(woke > 0)
+    wakeup_n_idle_cpus(woke);
 }
 
 // Cancel queued kernel RPCs targeted at a pre-exec receiver incarnation while
@@ -313,14 +412,14 @@ ep_cancel_targeted_senders_locked(struct ipc_endpoint *ep)
       cur->ipc_ret = EIPC_DEAD;
       cur->state = RUNNABLE;
       release(&cur->lock);
-      woke = 1;
+      woke++;
     } else {
       prev = cur;
     }
     cur = next;
   }
-  if(woke)
-    wakeup_idle_cpus();
+  if(woke > 0)
+    wakeup_n_idle_cpus(woke);
 }
 
 // Deliver an asynchronous notification bitmask to ep (non-blocking, ISR-safe).
@@ -347,7 +446,7 @@ ep_notify_locked(struct ipc_endpoint *ep, uint64 bits)
     r->ipc_ret = EIPC_OK;
     r->state = RUNNABLE;
     release(&r->lock);
-    wakeup_idle_cpus();
+    wakeup_one_idle_cpu();
   } else {
     ep->notify_pending |= bits;
   }
@@ -477,17 +576,17 @@ ipc_kcall_grant_common(struct ipc_endpoint *ep, uint64 ep_gen, uint64 badge,
     }
   }
 
-  struct proc *self_proc = myproc();
-  struct ipc_request_msg kmsg;
-  memset(&kmsg, 0, sizeof(kmsg));
-  kmsg.tag = req->tag;
-  memmove(kmsg.data, req->data, sizeof(kmsg.data));
-  if(kmsg.tag == IPC_TAG_NOTIFY)
+  if(req->tag == IPC_TAG_NOTIFY)
     return EIPC_INVAL;
-  kmsg.badge = badge;
+
+  struct proc *self_proc = myproc();
+  memset(&self_proc->ipc_buf, 0, sizeof(self_proc->ipc_buf));
+  self_proc->ipc_buf.tag = req->tag;
+  self_proc->ipc_buf.badge = badge;
+  memmove(self_proc->ipc_buf.data, req->data, sizeof(self_proc->ipc_buf.data));
   if(len > 0){
-    kmsg.grant_len[0] = len;
-    kmsg.grant_flags[0] = flags;
+    self_proc->ipc_buf.grant_len[0] = len;
+    self_proc->ipc_buf.grant_flags[0] = flags;
   }
 
   acquire(&ep->lock);
@@ -522,8 +621,8 @@ ipc_kcall_grant_common(struct ipc_endpoint *ep, uint64 ep_gen, uint64 badge,
     self_proc->ipc_nonintr = 1;
     self_proc->ipc_cap_grant_rem = 0;
 
-    kmsg.rcvid = rcvid;
-    memmove(&srv_proc->ipc_buf, &kmsg, sizeof(kmsg));
+    srv_proc->ipc_buf = self_proc->ipc_buf;
+    srv_proc->ipc_buf.rcvid = rcvid;
     srv_proc->ipc_wait_ep = 0;
     srv_proc->ipc_wait_gen = 0;
     srv_proc->ipc_ret = EIPC_OK;
@@ -536,7 +635,7 @@ ipc_kcall_grant_common(struct ipc_endpoint *ep, uint64 ep_gen, uint64 badge,
 
     release(&srv_proc->lock);
     release(&ep->lock);
-    wakeup_idle_cpus();
+    wakeup_one_idle_cpu();
 
     sched();
     drain_and_clear_grants_locked(self_proc);
@@ -561,7 +660,6 @@ ipc_kcall_grant_common(struct ipc_endpoint *ep, uint64 ep_gen, uint64 badge,
   }
   self_proc->ipc_nonintr = 1;
   self_proc->ipc_cap_grant_rem = 0;
-  memmove(&self_proc->ipc_buf, &kmsg, sizeof(kmsg));
   self_proc->ipc_need_reply = 1;
   self_proc->ipc_wait_ep = ep;
   self_proc->ipc_wait_gen = ep_gen;
@@ -643,9 +741,7 @@ ipc_close_slot(struct proc *p, int cap)
       ep->ksources_refs = 0;
     }
   }
-  if(rights & (CAP_W | CAP_N))
-    ep->send_refs--;
-  ep->refcnt--;
+  ep_drop_caps_locked(ep, rights);
   ep_wake_dead_queues(ep);
   if(ep->refcnt == 0)
     ep->notify_pending = 0;
@@ -698,9 +794,7 @@ ipc_proc_fork(struct proc *parent, struct proc *child)
 
     struct ipc_endpoint *ep = parent->ipc_caps[i].ep;
     acquire(&ep->lock);
-    ep->refcnt++;
-    if(rights & (CAP_W | CAP_N))
-      ep->send_refs++;
+    ep_hold_caps_locked(ep, rights);
     release(&ep->lock);
     child->ipc_caps[i] = parent->ipc_caps[i];
   }
@@ -795,7 +889,7 @@ ipc_proc_kill(struct proc *p, int pid)
         p->state = RUNNABLE;
         release(&p->lock);
         release(&ep->lock);
-        wakeup_idle_cpus();
+        wakeup_one_idle_cpu();
         return;
       }
       // State changed in the window; drop ep->lock and re-evaluate under p->lock.
@@ -813,7 +907,7 @@ ipc_proc_kill(struct proc *p, int pid)
         p->ipc_ret = EIPC_INTR;
         p->state = RUNNABLE;
         unlock_two_procs(p, srv);
-        wakeup_idle_cpus();
+        wakeup_one_idle_cpu();
         return;
       }
       unlock_two_procs(p, srv);
@@ -856,47 +950,47 @@ do_ipc_send(struct proc *self, struct ipc_endpoint *ep, uint64 badge,
   if(ngrants > 0 && ugrants_addr == 0)
     return EIPC_INVAL;
 
-  struct ipc_grant kgrants[NIPC_GRANTS];
-  memset(kgrants, 0, sizeof(kgrants));
   if(ngrants > 0){
-    if(copyin(self->pagetable, (char *)kgrants, ugrants_addr,
+    if(copyin(self->pagetable, (char *)self->ipc_grants, ugrants_addr,
               (uint64)ngrants * sizeof(struct ipc_grant)) < 0)
       return EIPC_INVAL;
     for(int i = 0; i < ngrants; i++){
-      if((kgrants[i].flags & ~IPC_GRANT_ALL) != 0)
+      if((self->ipc_grants[i].flags & ~IPC_GRANT_ALL) != 0)
         return EIPC_INVAL;
-      if(kgrants[i].flags == IPC_GRANT_NONE){
-        if(kgrants[i].len != 0)
+      if(self->ipc_grants[i].flags == IPC_GRANT_NONE){
+        if(self->ipc_grants[i].len != 0)
           return EIPC_INVAL;
-        kgrants[i].va = 0;
-      } else if(kgrants[i].len > 0){
-        if(kgrants[i].va >= MAXVA || (uint64)kgrants[i].len > MAXVA - kgrants[i].va)
+        self->ipc_grants[i].va = 0;
+      } else if(self->ipc_grants[i].len > 0){
+        if(self->ipc_grants[i].va >= MAXVA ||
+           (uint64)self->ipc_grants[i].len > MAXVA - self->ipc_grants[i].va)
           return EIPC_INVAL;
       }
     }
   }
 
-  struct ipc_request_msg kmsg;
-  memset(&kmsg, 0, sizeof(kmsg));
-  if(copyin(self->pagetable, (char *)&kmsg, ureq_addr, sizeof(kmsg)) < 0)
+  if(copyin(self->pagetable, (char *)&self->ipc_buf, ureq_addr,
+            sizeof(self->ipc_buf)) < 0)
     return EIPC_INVAL;
-  if(kmsg.tag == IPC_TAG_NOTIFY)
+  if(self->ipc_buf.tag == IPC_TAG_NOTIFY)
     return EIPC_INVAL;
-  kmsg.badge = badge;
-  kmsg.notify = 0;
-  kmsg.rcvid = 0;
-  kmsg.sender_pid = self->pid;
+  self->ipc_buf.badge = badge;
+  self->ipc_buf.notify = 0;
+  self->ipc_buf.rcvid = 0;
+  self->ipc_buf.sender_pid = self->pid;
   for(int i = 0; i < NIPC_GRANTS; i++){
     if(i < ngrants){
-      kmsg.grant_len[i] = kgrants[i].len;
-      kmsg.grant_flags[i] = kgrants[i].flags;
+      self->ipc_buf.grant_len[i] = self->ipc_grants[i].len;
+      self->ipc_buf.grant_flags[i] = self->ipc_grants[i].flags;
     } else {
-      kmsg.grant_len[i] = 0;
-      kmsg.grant_flags[i] = 0;
+      self->ipc_buf.grant_len[i] = 0;
+      self->ipc_buf.grant_flags[i] = 0;
     }
   }
 
   acquire(&ep->lock);
+  // Fail fast whenever no active CAP_R receiver exists, even if CAP_GRANT_R
+  // remains held by a supervisor, preserving crash isolation for stateful services.
   if(ep->receiver == 0){
     release(&ep->lock);
     return EIPC_DEAD;
@@ -910,7 +1004,7 @@ do_ipc_send(struct proc *self, struct ipc_endpoint *ep, uint64 badge,
   if(!is_call){
     struct proc *srv = take_recv_waiter_locked(ep);
     if(srv != 0){
-      memmove(&srv->ipc_buf, &kmsg, sizeof(kmsg));
+      srv->ipc_buf = self->ipc_buf;
       acquire(&srv->lock);
       srv->ipc_wait_ep = 0;
       srv->ipc_wait_gen = 0;
@@ -918,7 +1012,7 @@ do_ipc_send(struct proc *self, struct ipc_endpoint *ep, uint64 badge,
       srv->state = RUNNABLE;
       release(&srv->lock);
       release(&ep->lock);
-      wakeup_idle_cpus();
+      wakeup_one_idle_cpu();
       return EIPC_OK;
     }
   } else if(ep->recv_waiter != 0){
@@ -933,13 +1027,12 @@ do_ipc_send(struct proc *self, struct ipc_endpoint *ep, uint64 badge,
     ep->recv_waiter = 0;
 
     uint64 rcvid = bind_reply_caller_locked(srv, self);
-    memmove(self->ipc_grants, kgrants, sizeof(kgrants));
     self->ipc_ngrants = ngrants;
     self->ipc_kgrant = 0;
     self->ipc_cap_grant_rem = max_caps;
 
-    kmsg.rcvid = rcvid;
-    memmove(&srv->ipc_buf, &kmsg, sizeof(kmsg));
+    srv->ipc_buf = self->ipc_buf;
+    srv->ipc_buf.rcvid = rcvid;
     srv->ipc_wait_ep = 0;
     srv->ipc_wait_gen = 0;
     srv->ipc_ret = EIPC_OK;
@@ -952,17 +1045,17 @@ do_ipc_send(struct proc *self, struct ipc_endpoint *ep, uint64 badge,
 
     release(&srv->lock);
     release(&ep->lock);
-    wakeup_idle_cpus();
+    wakeup_one_idle_cpu();
     // Only self->lock is held here (noff == 1), satisfying sched().
     sched();
     drain_and_clear_grants_locked(self);
     int ret = self->ipc_ret;
-    struct ipc_reply_msg resp;
-    memmove(&resp, &self->ipc_reply_buf, sizeof(resp));
     release(&self->lock);
 
     if(ret == EIPC_OK && uresp_addr != 0){
-      if(copyout(self->pagetable, uresp_addr, (char *)&resp, sizeof(resp)) < 0)
+      if(copyout(self->pagetable, uresp_addr,
+                 (char *)&self->ipc_reply_buf,
+                 sizeof(self->ipc_reply_buf)) < 0)
         return EIPC_INVAL;
     }
     return ret;
@@ -977,12 +1070,10 @@ do_ipc_send(struct proc *self, struct ipc_endpoint *ep, uint64 badge,
   }
 
   if(is_call){
-    memmove(self->ipc_grants, kgrants, sizeof(kgrants));
     self->ipc_ngrants = ngrants;
     self->ipc_kgrant = 0;
     self->ipc_cap_grant_rem = max_caps;
   }
-  memmove(&self->ipc_buf, &kmsg, sizeof(kmsg));
   self->ipc_need_reply = is_call;
   self->ipc_wait_ep = ep;
   self->ipc_wait_gen = 0;
@@ -996,12 +1087,12 @@ do_ipc_send(struct proc *self, struct ipc_endpoint *ep, uint64 badge,
   if(is_call)
     drain_and_clear_grants_locked(self);
   int ret = self->ipc_ret;
-  struct ipc_reply_msg resp;
-  memmove(&resp, &self->ipc_reply_buf, sizeof(resp));
   release(&self->lock);
 
   if(is_call && ret == EIPC_OK && uresp_addr != 0){
-    if(copyout(self->pagetable, uresp_addr, (char *)&resp, sizeof(resp)) < 0)
+    if(copyout(self->pagetable, uresp_addr,
+               (char *)&self->ipc_reply_buf,
+               sizeof(self->ipc_reply_buf)) < 0)
       return EIPC_INVAL;
   }
   return ret;
@@ -1014,7 +1105,6 @@ do_ipc_recv(struct proc *self, struct ipc_endpoint *ep, uint64 umsg_addr)
   if(umsg_addr == 0)
     return EIPC_INVAL;
 
-  struct ipc_request_msg kmsg;
   acquire(&ep->lock);
   if(ep->receiver != self){
     release(&ep->lock);
@@ -1023,15 +1113,14 @@ do_ipc_recv(struct proc *self, struct ipc_endpoint *ep, uint64 umsg_addr)
 
   // Priority 1: Consume pending asynchronous notifications without blocking.
   if(ep->notify_pending != 0){
-    memset(&kmsg, 0, sizeof(kmsg));
-    kmsg.tag = IPC_TAG_NOTIFY;
-    kmsg.badge = 0;
-    kmsg.notify = ep->notify_pending;
-    kmsg.rcvid = 0;
+    memset(&self->ipc_buf, 0, sizeof(self->ipc_buf));
+    self->ipc_buf.tag = IPC_TAG_NOTIFY;
+    self->ipc_buf.notify = ep->notify_pending;
     ep->notify_pending = 0;
     release(&ep->lock);
 
-    if(copyout(self->pagetable, umsg_addr, (char *)&kmsg, sizeof(kmsg)) < 0)
+    if(copyout(self->pagetable, umsg_addr,
+               (char *)&self->ipc_buf, sizeof(self->ipc_buf)) < 0)
       return EIPC_INVAL;
     return EIPC_OK;
   }
@@ -1046,13 +1135,13 @@ do_ipc_recv(struct proc *self, struct ipc_endpoint *ep, uint64 umsg_addr)
       cli->ipc_ret = EIPC_DEAD;
       cli->state = RUNNABLE;
       release(&cli->lock);
-      wakeup_idle_cpus();
+      wakeup_one_idle_cpu();
       continue;
     }
 
     if(!cli->ipc_need_reply){
-      memmove(&kmsg, &cli->ipc_buf, sizeof(kmsg));
-      kmsg.rcvid = 0;
+      self->ipc_buf = cli->ipc_buf;
+      self->ipc_buf.rcvid = 0;
 
       acquire(&cli->lock);
       cli->ipc_wait_ep = 0;
@@ -1061,9 +1150,10 @@ do_ipc_recv(struct proc *self, struct ipc_endpoint *ep, uint64 umsg_addr)
       cli->state = RUNNABLE;
       release(&cli->lock);
       release(&ep->lock);
-      wakeup_idle_cpus();
+      wakeup_one_idle_cpu();
 
-      if(copyout(self->pagetable, umsg_addr, (char *)&kmsg, sizeof(kmsg)) < 0)
+      if(copyout(self->pagetable, umsg_addr,
+                 (char *)&self->ipc_buf, sizeof(self->ipc_buf)) < 0)
         return EIPC_INVAL;
       return EIPC_OK;
     }
@@ -1071,23 +1161,25 @@ do_ipc_recv(struct proc *self, struct ipc_endpoint *ep, uint64 umsg_addr)
     // Sender used ipc_call(): bind pending reply and transition BLOCKED_SEND -> BLOCKED_REPLY.
     lock_two_procs(self, cli);
     uint64 rcvid = bind_reply_caller_locked(self, cli);
-    memmove(&kmsg, &cli->ipc_buf, sizeof(kmsg));
-    kmsg.rcvid = rcvid;
+    self->ipc_buf = cli->ipc_buf;
+    self->ipc_buf.rcvid = rcvid;
     cli->ipc_wait_ep = 0;
     cli->ipc_wait_gen = 0;
     cli->state = BLOCKED_REPLY;
     unlock_two_procs(self, cli);
     release(&ep->lock);
 
-    if(copyout(self->pagetable, umsg_addr, (char *)&kmsg, sizeof(kmsg)) < 0){
+    if(copyout(self->pagetable, umsg_addr,
+               (char *)&self->ipc_buf, sizeof(self->ipc_buf)) < 0){
       cancel_reply_rcvid(self, rcvid, EIPC_DEAD);
       return EIPC_INVAL;
     }
     return EIPC_OK;
   }
 
-  // Priority 3: If no user senders or kernel sources exist at all, return EOF/DEAD immediately.
-  if(ep->send_refs == 0 && ep->ksources_refs == 0){
+  // Priority 3: If no active senders/notifiers, CAP_GRANT_W producer
+  // authorities, or kernel sources exist at all, return EOF/DEAD immediately.
+  if(!ep_has_potential_producers_locked(ep)){
     release(&ep->lock);
     return EIPC_DEAD;
   }
@@ -1109,13 +1201,14 @@ do_ipc_recv(struct proc *self, struct ipc_endpoint *ep, uint64 umsg_addr)
   release(&ep->lock);
   sched();
   int ret = self->ipc_ret;
-  memmove(&kmsg, &self->ipc_buf, sizeof(kmsg));
   release(&self->lock);
 
   if(ret == EIPC_OK){
-    if(copyout(self->pagetable, umsg_addr, (char *)&kmsg, sizeof(kmsg)) < 0){
-      if(kmsg.rcvid != 0)
-        cancel_reply_rcvid(self, kmsg.rcvid, EIPC_DEAD);
+    uint64 rcvid = self->ipc_buf.rcvid;
+    if(copyout(self->pagetable, umsg_addr,
+               (char *)&self->ipc_buf, sizeof(self->ipc_buf)) < 0){
+      if(rcvid != 0)
+        cancel_reply_rcvid(self, rcvid, EIPC_DEAD);
       return EIPC_INVAL;
     }
   }
@@ -1147,7 +1240,7 @@ do_ipc_reply(struct proc *self, uint64 rcvid, uint64 ureply_addr)
   if(caller->state == BLOCKED_REPLY &&
      caller->ipc_replier == self &&
      caller->ipc_caller_gen == gen){
-    memmove(&caller->ipc_reply_buf, &kreply, sizeof(kreply));
+    caller->ipc_reply_buf = kreply;
     caller->ipc_ret = EIPC_OK;
     caller->ipc_replier = 0;
     caller->ipc_caller_gen = 0;
@@ -1156,7 +1249,7 @@ do_ipc_reply(struct proc *self, uint64 rcvid, uint64 ureply_addr)
   }
   unlock_two_procs(self, caller);
   if(delivered)
-    wakeup_idle_cpus();
+    wakeup_one_idle_cpu();
 
   return delivered ? EIPC_OK : EIPC_DEAD;
 }
@@ -1173,6 +1266,7 @@ sys_ipc_ep_create(void)
   if(slot < 0)
     return EIPC_NOSPACE;
 
+  const uint32 init_rights = CAP_GRANT_R | CAP_GRANT_W;
   struct ipc_endpoint *ep = 0;
   for(int i = 0; i < NIPC_EP; i++){
     acquire(&endpoints[i].lock);
@@ -1181,12 +1275,11 @@ sys_ipc_ep_create(void)
       ep->receiver_epoch = 0;
       ep->receiver = 0;
       ep->recv_waiter = 0;
-      ep->refcnt = 1;
-      ep->send_refs = 0;
       ep->ksources_refs = 0;
       ep->sendq_head = 0;
       ep->sendq_tail = 0;
       ep->notify_pending = 0;
+      ep_hold_caps_locked(ep, init_rights);
       release(&endpoints[i].lock);
       break;
     }
@@ -1197,9 +1290,10 @@ sys_ipc_ep_create(void)
     return EIPC_NOSPACE;
 
   // Return a pure control-plane factory capability (zero active receiver or
-  // sender refs); data-plane CAP_R / CAP_W / CAP_N are derived explicitly.
+  // data-plane CAP_W/CAP_N refs, cap_refs[CAP_BIT_GRANT_R/W] == 1); data-plane
+  // CAP_R / CAP_W / CAP_N are derived explicitly.
   p->ipc_caps[slot].used = 1;
-  p->ipc_caps[slot].rights = CAP_GRANT_R | CAP_GRANT_W;
+  p->ipc_caps[slot].rights = init_rights;
   p->ipc_caps[slot].badge = 0;
   p->ipc_caps[slot].ep = ep;
   return slot;
@@ -1266,9 +1360,7 @@ sys_ipc_cap_mint(void)
     ep->receiver = p;
     ep->receiver_epoch = alloc_receiver_epoch();
   }
-  ep->refcnt++;
-  if(new_rights & (CAP_W | CAP_N))
-    ep->send_refs++;
+  ep_hold_caps_locked(ep, new_rights);
   release(&ep->lock);
 
   p->ipc_caps[dst_slot].used = 1;
@@ -1472,10 +1564,12 @@ do_ipc_grant_copy(struct proc *self, uint64 rcvid, int gslot, int dir,
   int need_wake = (caller->ipc_grant_in_use == 0 &&
                    caller->state == SLEEPING &&
                    caller->chan == &caller->ipc_grant_in_use);
+  if(need_wake)
+    caller->state = RUNNABLE;
   release(&caller->lock);
 
   if(need_wake)
-    wakeup(&caller->ipc_grant_in_use);
+    wakeup_one_idle_cpu();
 
   if(copy_rc == 0)
     return EIPC_OK;
@@ -1563,9 +1657,7 @@ do_ipc_grant_cap(struct proc *self, uint64 rcvid, int src_cap,
   }
 
   caller->ipc_cap_grant_rem--;
-  ep->refcnt++;
-  if(new_rights & (CAP_W | CAP_N))
-    ep->send_refs++;
+  ep_hold_caps_locked(ep, new_rights);
 
   caller->ipc_caps[dst_slot].used = 1;
   caller->ipc_caps[dst_slot].rights = new_rights;
@@ -1646,6 +1738,8 @@ sys_ipc_notify(void)
     return rc;
 
   acquire(&ep->lock);
+  // Fail fast whenever no active CAP_R receiver exists, even if CAP_GRANT_R
+  // remains held by a supervisor, preserving crash isolation for stateful services.
   if(ep->receiver == 0){
     release(&ep->lock);
     return EIPC_DEAD;

@@ -1190,11 +1190,12 @@ test_ipc_grant_safety_cow_lazy_and_kill(void)
   printf("OK\n");
 }
 
-// 11. Test CAP_GRANT_R/W control-plane isolation, early crash EIPC_DEAD & notify reset
+// 11. Test CAP_GRANT_W port liveness across zero-client windows, pipe EOF when
+//     grant_w_refs == 0, early crash EIPC_DEAD & notify reset
 static void
 test_cap_grant_rw_supervisor_isolation(void)
 {
-  printf("[11/14] testing CAP_GRANT_R/W zero-R/W refs, early crash EIPC_DEAD & notify reset... ");
+  printf("[11/14] testing CAP_GRANT_W port liveness, zero-client survival & notify reset... ");
 
   int factory = ipc_ep_create();
   ASSERT_EQ(factory >= 0, 1, "create factory");
@@ -1240,22 +1241,21 @@ test_cap_grant_rw_supervisor_isolation(void)
   ASSERT_EQ(ipc_call(ncap, &req, &resp), EIPC_PERM, "CAP_N cannot call");
   ASSERT_EQ(ipc_close(ncap), EIPC_OK, "close ncap");
 
+  // Part A: Pipe-style EOF when grant_w_refs == 0 (even while CAP_GRANT_R stays open).
+  int gr_eof = ipc_cap_mint(factory, CAP_GRANT_R, 0);
   int srv_eof = ipc_cap_mint(factory, CAP_R, 0);
-  ASSERT_EQ(srv_eof >= 0, 1, "factory mints CAP_R");
-  ASSERT_EQ(ipc_recv(srv_eof, &msg), EIPC_DEAD, "recv EIPC_DEAD with zero senders");
-
   int wn_cap = ipc_cap_mint(factory, CAP_W | CAP_N, 0);
-  ASSERT_EQ(wn_cap >= 0, 1, "factory mints CAP_W|CAP_N");
-  ASSERT_EQ(ipc_close(wn_cap), EIPC_OK, "close CAP_W|CAP_N");
-  ASSERT_EQ(ipc_recv(srv_eof, &msg), EIPC_DEAD, "recv EIPC_DEAD after closing CAP_W|CAP_N");
-
   int n_only = ipc_cap_mint(factory, CAP_N, 0);
-  ASSERT_EQ(n_only >= 0, 1, "factory mints CAP_N producer");
+  ASSERT_EQ(gr_eof >= 0 && srv_eof >= 0 && wn_cap >= 0 && n_only >= 0, 1,
+            "mint pipe-EOF test caps");
+  ASSERT_EQ(ipc_close(factory), EIPC_OK, "close factory dropping grant_w_refs to 0");
+  ASSERT_EQ(ipc_close(wn_cap), EIPC_OK, "close CAP_W|CAP_N");
+
   int pid_n = fork();
   if(pid_n == 0){
-    pause(2);
+    pause(1);
     ASSERT_EQ(ipc_notify(n_only, 0x55ULL), EIPC_OK, "CAP_N-only child notify");
-    pause(2);
+    pause(1);
     ipc_close(n_only);
     exit(0);
   }
@@ -1263,17 +1263,106 @@ test_cap_grant_rw_supervisor_isolation(void)
   ASSERT_EQ(ipc_recv(srv_eof, &msg), EIPC_OK, "recv woken by CAP_N-only child");
   ASSERT_EQ(msg.tag, IPC_TAG_NOTIFY, "CAP_N-only notify tag");
   ASSERT_EQ(msg.notify, 0x55ULL, "CAP_N-only notify bits");
-  ASSERT_EQ(ipc_recv(srv_eof, &msg), EIPC_DEAD, "recv EIPC_DEAD when last CAP_N closes");
+  ASSERT_EQ(ipc_recv(srv_eof, &msg), EIPC_DEAD,
+            "recv wakes EIPC_DEAD when last CAP_N closes with grant_w_refs==0");
+  ASSERT_EQ(ipc_recv(srv_eof, &msg), EIPC_DEAD,
+            "recv returns immediate EIPC_DEAD while only CAP_GRANT_R remains");
   int st = 0;
   wait(&st);
   ASSERT_EQ(st, 0, "CAP_N-only child exit");
   ASSERT_EQ(ipc_close(srv_eof), EIPC_OK, "close srv_eof");
+  ASSERT_EQ(ipc_close(gr_eof), EIPC_OK, "close gr_eof");
 
-  int sup = ipc_cap_mint(factory, CAP_W | CAP_GRANT_R | CAP_GRANT_W, 0);
-  ASSERT_EQ(sup >= 0, 1, "factory mints CAP_W|CAP_GRANT_R|CAP_GRANT_W");
-  ASSERT_EQ(ipc_close(factory), EIPC_OK, "close factory");
-  ASSERT_EQ(ipc_recv(sup, &msg), EIPC_PERM, "supervisor cap cannot recv");
-  ASSERT_EQ(ipc_call(sup, &req, &resp), EIPC_DEAD, "supervisor call EIPC_DEAD with no server");
+  // Part B: Resident service port stays blocked in ipc_recv() across zero-client
+  // windows (send_refs == 0) while any CAP_GRANT_W authority remains open, and
+  // wakes with EIPC_DEAD immediately once the last CAP_GRANT_W also closes.
+  int port_sup = ipc_ep_create();
+  ASSERT_EQ(port_sup >= 0, 1, "create pure control-plane port_sup");
+  struct cap_grant_spec pspec = { port_sup, CAP_R, 0 };
+  int port_srv = -1;
+  if(fork_with_caps(&pspec, 1, &port_srv) == 0){
+    int seen = 0;
+    for(;;){
+      struct ipc_request_msg m;
+      struct ipc_reply_msg r;
+      memset(&m, 0, sizeof(m));
+      memset(&r, 0, sizeof(r));
+      int rc = ipc_recv(port_srv, &m);
+      if(rc == EIPC_DEAD)
+        break;
+      ASSERT_EQ(rc, EIPC_OK, "port_srv recv across zero-client window");
+      seen++;
+      if(m.tag == IPC_TAG_NOTIFY){
+        ASSERT_EQ(m.notify, 0x88ULL, "port_srv notify across zero-client window");
+        continue;
+      }
+      r.status = seen * 11;
+      r.data[0] = m.badge;
+      ASSERT_EQ(ipc_reply(m.rcvid, &r), EIPC_OK, "port_srv reply");
+    }
+    ASSERT_EQ(seen, 4, "port_srv served all 4 events before final CAP_GRANT_W close");
+    ASSERT_EQ(ipc_close(port_srv), EIPC_OK, "close port_srv");
+    exit(0);
+  }
+
+  // Window 1: zero CAP_W/CAP_N exist at boot; server must stay blocked in ipc_recv().
+  pause(2);
+  int cli1 = ipc_cap_mint(port_sup, CAP_W, 0x101ULL);
+  ASSERT_EQ(cli1 >= 0, 1, "mint cli1 after boot zero-client window");
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = 0xA1;
+  ASSERT_EQ(ipc_call(cli1, &req, &resp), EIPC_OK, "cli1 call after boot zero-client window");
+  ASSERT_EQ(resp.status, 11, "cli1 reply status");
+  ASSERT_EQ(resp.data[0], 0x101ULL, "cli1 badge");
+  ASSERT_EQ(ipc_close(cli1), EIPC_OK, "close cli1 dropping send_refs to 0");
+
+  // Window 2: last CAP_W closed while grant_w_refs == 1; server must survive disconnect!
+  pause(2);
+  int cli2 = ipc_cap_mint(port_sup, CAP_W, 0x202ULL);
+  ASSERT_EQ(cli2 >= 0, 1, "mint cli2 after zero-client disconnect window");
+  req.tag = 0xA2;
+  ASSERT_EQ(ipc_call(cli2, &req, &resp), EIPC_OK, "cli2 call after disconnect window");
+  ASSERT_EQ(resp.status, 22, "cli2 reply status");
+  ASSERT_EQ(resp.data[0], 0x202ULL, "cli2 badge");
+  ASSERT_EQ(ipc_close(cli2), EIPC_OK, "close cli2 dropping send_refs to 0");
+
+  // Window 3: ephemeral CAP_N notification across zero-client window.
+  pause(1);
+  int ncap2 = ipc_cap_mint(port_sup, CAP_N, 0);
+  ASSERT_EQ(ncap2 >= 0, 1, "mint ephemeral ncap2");
+  ASSERT_EQ(ipc_notify(ncap2, 0x88ULL), EIPC_OK, "notify across zero-client window");
+  ASSERT_EQ(ipc_close(ncap2), EIPC_OK, "close ncap2 dropping send_refs to 0");
+
+  // Window 4: delegated scoped CAP_GRANT_W keeps port alive after port_sup closes,
+  // and closing the final CAP_GRANT_W wakes BLOCKED_RECV server with EIPC_DEAD.
+  int scoped_broker = ipc_cap_mint(port_sup, CAP_GRANT_W, 0x303ULL);
+  ASSERT_EQ(scoped_broker >= 0, 1, "mint delegated scoped CAP_GRANT_W");
+  ASSERT_EQ(ipc_close(port_sup), EIPC_OK, "close port_sup leaving scoped_broker");
+  pause(1);
+  int cli3 = ipc_cap_mint(scoped_broker, CAP_W, 0x303ULL);
+  ASSERT_EQ(cli3 >= 0, 1, "mint cli3 from surviving scoped_broker");
+  req.tag = 0xA3;
+  ASSERT_EQ(ipc_call(cli3, &req, &resp), EIPC_OK, "cli3 call via surviving scoped_broker");
+  ASSERT_EQ(resp.status, 44, "cli3 reply status");
+  ASSERT_EQ(resp.data[0], 0x303ULL, "cli3 badge");
+  ASSERT_EQ(ipc_close(cli3), EIPC_OK, "close cli3 dropping send_refs to 0");
+  pause(1);
+  ASSERT_EQ(ipc_close(scoped_broker), EIPC_OK,
+            "close last CAP_GRANT_W wakes blocked server with EIPC_DEAD");
+  wait(&st);
+  ASSERT_EQ(st, 0, "port_srv exited cleanly on EIPC_DEAD");
+
+  // Part C: Pure control-plane supervisor (CAP_GRANT_R | CAP_GRANT_W, zero permanent
+  // CAP_W) early-crash EIPC_DEAD & stale notify_pending reset across restart.
+  int sup = ipc_ep_create();
+  ASSERT_EQ(sup >= 0, 1, "create pure control-plane supervisor ep");
+  ASSERT_EQ(ipc_recv(sup, &msg), EIPC_PERM, "pure supervisor cap cannot recv");
+  ASSERT_EQ(ipc_call(sup, &req, &resp), EIPC_PERM, "pure supervisor cap cannot call directly");
+
+  int ping_cap = ipc_cap_mint(sup, CAP_W, 0);
+  ASSERT_EQ(ping_cap >= 0, 1, "mint ephemeral ping CAP_W");
+  ASSERT_EQ(ipc_call(ping_cap, &req, &resp), EIPC_DEAD, "ping call EIPC_DEAD with no server");
 
   // Early-crash test: child receives sole CAP_R via ipc_grant_cap and exits without ipc_recv().
   struct cap_grant_spec espec = { sup, CAP_R, 0 };
@@ -1282,7 +1371,9 @@ test_cap_grant_rw_supervisor_isolation(void)
     pause(2);
     exit(0);
   }
-  ASSERT_EQ(ipc_call(sup, &req, &resp), EIPC_DEAD, "sendq waiter wakes EIPC_DEAD on early server death");
+  ASSERT_EQ(ipc_call(ping_cap, &req, &resp), EIPC_DEAD,
+            "sendq waiter wakes EIPC_DEAD on early server death");
+  ASSERT_EQ(ipc_close(ping_cap), EIPC_OK, "close ephemeral ping_cap");
   wait(&st);
   ASSERT_EQ(st, 0, "early-death child exit");
 
@@ -1294,29 +1385,33 @@ test_cap_grant_rw_supervisor_isolation(void)
   ASSERT_EQ(ipc_close(n_stale), EIPC_OK, "close n_stale");
   ASSERT_EQ(ipc_close(srv_stale), EIPC_OK, "close sole CAP_R clears notify_pending");
 
-  // Respawn fresh server on the same endpoint via supervisor handle.
+  // Respawn fresh server on the same endpoint while send_refs == 0, then ping via minted CAP_W.
   int srv2 = -1;
   if(fork_with_caps(&espec, 1, &srv2) == 0){
     struct ipc_request_msg m;
     struct ipc_reply_msg r;
     memset(&m, 0, sizeof(m));
     memset(&r, 0, sizeof(r));
-    ASSERT_EQ(ipc_recv(srv2, &m), EIPC_OK, "restarted srv2 recv");
+    ASSERT_EQ(ipc_recv(srv2, &m), EIPC_OK, "restarted srv2 recv with zero permanent CAP_W");
     ASSERT_EQ(m.tag, 0x777ULL, "no stale notify leaked across restart");
     r.status = 42;
     ASSERT_EQ(ipc_reply(m.rcvid, &r), EIPC_OK, "restarted srv2 reply");
     ipc_close(srv2);
     exit(0);
   }
+  pause(1);
+  int ping2 = ipc_cap_mint(sup, CAP_W, 0);
+  ASSERT_EQ(ping2 >= 0, 1, "mint ephemeral ping2 CAP_W");
   memset(&req, 0, sizeof(req));
   memset(&resp, 0, sizeof(resp));
   req.tag = 0x777ULL;
-  ASSERT_EQ(ipc_call(sup, &req, &resp), EIPC_OK, "supervisor call to restarted server");
+  ASSERT_EQ(ipc_call(ping2, &req, &resp), EIPC_OK, "ephemeral ping to restarted server");
   ASSERT_EQ(resp.status, 42, "restarted server reply status");
   wait(&st);
   ASSERT_EQ(st, 0, "srv2 exit");
 
-  ASSERT_EQ(ipc_call(sup, &req, &resp), EIPC_DEAD, "EIPC_DEAD again after srv2 exits");
+  ASSERT_EQ(ipc_call(ping2, &req, &resp), EIPC_DEAD, "EIPC_DEAD again after srv2 exits");
+  ASSERT_EQ(ipc_close(ping2), EIPC_OK, "close ping2");
   ASSERT_EQ(ipc_close(sup), EIPC_OK, "close sup");
   printf("OK\n");
 }

@@ -1179,6 +1179,7 @@ xv6_op_write(void *ctx, uint64 rcvid, uint64 inum, uint off, uint n)
         last_err = FS_ERR_INVAL;
         break;
       }
+      int full_blk = ((cur_off % BSIZE) == 0 && m == BSIZE);
 
       uint addr = 0;
       int brc = xv6_bmap(xi, cur_off / BSIZE, 1, &addr);
@@ -1187,12 +1188,14 @@ xv6_op_write(void *ctx, uint64 rcvid, uint64 inum, uint off, uint n)
         break;
       }
 
-      struct bbuf *bp = bcache_read(&bc, addr);
+      struct bbuf *bp = full_blk ? bcache_get(&bc, addr) : bcache_read(&bc, addr);
       if(bp == 0){
         last_err = FS_ERR_IO;
         break;
       }
       memmove(bp->data + (cur_off % BSIZE), io_buf, m);
+      if(full_blk)
+        bp->valid = 1;
       if(xv6_log_write(&xlog, bp) < 0){
         bcache_relse(&bc, bp);
         last_err = FS_ERR_IO;
