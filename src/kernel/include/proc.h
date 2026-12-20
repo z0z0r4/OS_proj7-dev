@@ -30,6 +30,7 @@ struct cpu {
   struct context context;     // swtch() here to enter scheduler().
   int noff;                   // Depth of push_off() nesting.
   int intena;                 // Were interrupts enabled before push_off()?
+  int last_idx;               // Round-robin rotor cursor into proc[].
   volatile int idle;          // Nonzero while halted in cpu_idle().
 };
 

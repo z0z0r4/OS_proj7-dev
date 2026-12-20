@@ -19,9 +19,9 @@
 
 ```mermaid
 flowchart TB
-    subgraph Apps["用户态应用层 (ulib 将全部 15 类 FD / 管道 / 命名空间 / 挂载操作直连 vfsd)"]
+    subgraph Apps["用户态应用层 (ulib 将 FD / 管道 / 命名空间 / 挂载 / fsck 操作直连 vfsd)"]
         INIT["/boot/init (PID 1，防 kill 保护)\n端点保活监管 / ipc_grant_cap 最小权限注入\n常驻 wait 监测 7 服务崩溃重启与退避熔断 / 拉起 sh"]
-        USER["sh / mount / umount / usertests / svcrecovertest / vfsrecovertest 等"]
+        USER["sh / mount / umount / fsck / usertests / fscktest / svcrecovertest / vfsrecovertest 等"]
     end
 
     subgraph Services["用户态常驻服务层 (PFLAG_SERVICE 预留槽位，严格单向 DAG)"]
@@ -29,8 +29,8 @@ flowchart TB
         CONS["consoled (零硬件特权)\n终端行规程 (回显 / 退格 / ^U / ^D / ^P)"]
         UART["uartd (独占 UART0 硬件)\n16550A MMIO (dvmmap) + RX-only UART0_IRQ"]
         XV6FS["xv6fsd\n用户态 WAL 重做日志 + 私有 bcache + VFS 重启重挂载回收"]
-        EXT2["ext2d\n独立 ext2 服务 + 私有 bcache"]
-        FAT32["fat32d\n独立 FAT32 (含 LFN) 服务 + 私有 bcache"]
+        EXT2["ext2d\n独立 ext2 服务 + s_state 脏位自愈 / FS_OP_FSCK + 私有 bcache"]
+        FAT32["fat32d\n独立 FAT32 (含 VFAT LFN) 服务 + FAT[1] 脏位自愈 / FS_OP_FSCK + 私有 bcache"]
         BLK["virtio_diskd (无缓存纯块 I/O 驱动)\nVirtIO-MMIO / VirtIO-PCI (devinfo + dvmmap)\n固定 DMA 页 (pmem_alloc) + VIRTIO0_IRQ + Badge 分区隔离"]
     end
 
@@ -88,7 +88,8 @@ flowchart TB
 
 ### 4. 三大独立文件系统服务与私有 `bcache` 库
 - **三进程故障与地址空间隔离**：`xv6fs`、`ext2`、`FAT32` 分别运行在独立的非特权服务进程 `xv6fsd`、`ext2d`、`fat32d` 中，各自静态链接同一份用户态 LRU 块缓存库（`src/user/lib/bcache.c`），运行时地址空间与缓存实例完全隔离，不设全局共享 `bcache` 服务瓶颈；`xv6fsd` 在用户态完整保留物理重做日志（`xv6fs_log.c` WAL）与启动/重挂载崩溃恢复语义。
-- **统一后端协议与精确 `nlookup` 契约（`src/abi/fs_abi.h`）**：`vfsd` 与三套后端通过统一的 14 个 `FS_OP_*` 操作码通信；采用类 FUSE 的精确 `nlookup` 引用计数模型（`FS_OP_MOUNT` / `LOOKUP` / `CREATE` / `MKNOD` 递增后端 `vfs_refs`，`vfsd` 淘汰 `vnode` 时批量发送 `FS_OP_FORGET(inum, nlookup)`），既严格保留 POSIX “打开后 `unlink` 仍可读写、最后关闭后再回收磁盘块”与孤儿回收语义，又避免了每次路径查找引发分布式引用计数抖动。
+- **统一后端协议与精确 `nlookup` 契约（`src/abi/fs_abi.h` + `fs_server`）**：`vfsd` 与三套后端通过统一的 15 个 `FS_OP_*` 操作码通信（由共享框架 `src/user/srv/fs_server.c` 统一完成会话 `badge` 门控、`BLK_OP_INFO` 几何/分区校验与消息编解码）；采用类 FUSE 的精确 `nlookup` 引用计数模型（`FS_OP_MOUNT` / `LOOKUP` / `CREATE` / `MKNOD` 递增后端 `vfs_refs`，`vfsd` 淘汰 `vnode` 时批量发送 `FS_OP_FORGET(inum, nlookup)`），既严格保留 POSIX “打开后 `unlink` 仍可读写、最后关闭后再回收磁盘块”与孤儿回收语义，又避免了每次路径查找引发分布式引用计数抖动。
+- **非日志卷（`ext2` / `FAT32`）脏位挂载自愈与离线 `VFS_OP_FSCK -> FS_OP_FSCK` 修复**：`ext2d` 维护标准超级块 `s_state`（`EXT2_VALID_FS` / `EXT2_ERROR_FS`）与完整 32 字节块组描述符 `bg_used_dirs_count`，`fat32d` 维护 `FAT[1]` 洁净/硬件错误位（`ClnShutBit` / `HrdErrBit`）与 `FSInfo` 空闲簇提示。洁净卷挂载时仅以 O(1) 开销清除洁净位并落盘、正常 `umount` 时恢复洁净位；一旦运行期发生元数据写错误进入 `faulted` 只读熔断态，或守护进程崩溃导致“打开后 `unlink`”的孤儿 inode/数据块/FAT 簇链遗留磁盘，`umount` 绝不伪造洁净位（保持脏/错误标记），下次 `mount` 自动触发（或未挂载状态下通过用户态 `/fsck` 发起 `VFS_OP_FSCK -> FS_OP_FSCK`，已挂载卷在 `vfsd` `mtable` 与 `fs_server` 双重拦截）单块组 `ext2_fsck_volume()` 与簇链 `fat32_fsck_volume()` 完成目录连通性、VFAT LFN 链、零长度文件簇归零、位图/摘要计数及 `FAT0 -> FAT1` 镜像一致性自愈（由 `fsck` 套件与 `fscktest` 验证）。
 - **基于能力 `badge` 的跨 `vfsd` 重启会话重建与孤儿回收**：`init` 每次启动或重启 `vfsd` 时，为其访问 `xv6fsd`、`ext2d`、`fat32d` 的 `CAP_W` 能力盖上严格单调递增的非零 64 位会话代次 `badge`（`init` 按需临时签发的 `PING` 句柄保持 `badge == 0`），三套后端统一按 `client_badge` 执行请求门控与同代重复挂载拒绝；当 `vfsd` 异常退出并由 `init` 重启后，新 `vfsd` 以更大的 `req.badge` 发起 `FS_OP_MOUNT` 时，`xv6fsd` 重放 WAL 并执行 `xv6_ireclaim()`，`ext2d` 与 `fat32d` 则在重建缓存前主动遍历旧内存表回收原 `vfsd` 崩溃前持有的“已 `unlink` 但未关闭（`nlink == 0`）”孤儿 inode/数据块与 FAT 簇链（由 `vfsrecovertest` 验证）。
 
 ### 5. 用户态块驱动（`virtio_diskd`）、固定物理内存、确定性 DMA 静默与权限收紧
@@ -107,13 +108,13 @@ flowchart TB
 - **统一镜像/退出清理序与 Crash-Loop 退避熔断**：内核将“当前执行镜像级 IPC 状态清理”与“进程级能力表销毁”正交拆分为 `ipc_proc_clear_image(p)`（唤醒 `BLOCKED_REPLY` 调用方、推进保留 `CAP_R` 的 `receiver_epoch`、归零代次级 `ksources_refs` 并解绑旧代次 IRQ 路由，同时令 `proc_hook` 与 `exec_bind` 的旧代次弱引用自然失效）和 `ipc_proc_close_caps(p)`——`kexec()` 提交新镜像时仅调前者，`kexit()` 先后组合两者再按 `proc_notify_exit` → `irq_proc_exit` → `pmem_cleanup` → `devmap_cleanup` 回收进程级资源，彻底消除崩溃或 `exec` 替换服务与 `proc_hook` 订阅者之间的 AB-BA 死锁、悬空 `rcvid` 及硬件资源泄漏。`init` 内置快速崩溃窗口检测（`SVC_RAPID_WINDOW_TICKS = 50`、`SVC_MAX_RAPID_RESTARTS = 5`）与线性退避；若服务陷入崩溃循环或重启失败，`init` 关闭其监管端点句柄并输出诊断，防止无限自旋。
 - **诚实故障恢复边界（绝不静默重放半截写操作）**：
   - 无持久会话状态的底层服务（`uartd`、`consoled`、`virtio_diskd`）在既有端点上透明自愈，内核保证重启前完成 IRQ 回收与硬件 DMA 静默；
-  - 独立文件系统后端（`xv6fsd`、`ext2d`、`fat32d`）崩溃隔离互不影响（例如 `fat32d` 或 `xv6fsd` 崩溃期间其余已挂载卷保持正常服务）；当根卷后端 `xv6fsd` 自身崩溃并由 `init` 重启时，`vfsd` 通过挂载代次（`mnt->gen` / `vp->mnt_gen` / `vf->mnt_gen`）与后端 `FS_ERR_UNMOUNTED` 状态码按需原地重挂载 `/`（触发 WAL 重放与 `xv6_ireclaim()`，位于 `/` 的进程 `cwd` 与子挂载点父引用天然保持有效），同时将崩溃前的旧文件句柄、读到半截的旧目录句柄（`vf->off > 0`）与非根子目录 `cwd` 诚实置为失效并抑制跨代 `FS_OP_FORGET`；对已挂载期间崩溃的非根卷后端（`ext2d` / `fat32d`），旧挂载句柄诚实失败而不伪造一致性，执行 `umount` + 重新 `mount` 即可恢复；
+  - 独立文件系统后端（`xv6fsd`、`ext2d`、`fat32d`）崩溃隔离互不影响（例如 `fat32d` 或 `xv6fsd` 崩溃期间其余已挂载卷保持正常服务）；当根卷后端 `xv6fsd` 自身崩溃并由 `init` 重启时，`vfsd` 通过挂载代次（`mnt->gen` / `vp->mnt_gen` / `vf->mnt_gen`）与后端 `FS_ERR_UNMOUNTED` 状态码按需原地重挂载 `/`（触发 WAL 重放与 `xv6_ireclaim()`，位于 `/` 的进程 `cwd` 与子挂载点父引用天然保持有效），同时将崩溃前的旧文件句柄、读到半截的旧目录句柄（`vf->off > 0`）与非根子目录 `cwd` 诚实置为失效并抑制跨代 `FS_OP_FORGET`；对已挂载期间崩溃的非根卷后端（`ext2d` / `fat32d`），旧挂载句柄诚实失败而不伪造一致性，执行 `umount` 后通过显式 `/fsck` 或直接重新 `mount`（由磁盘脏位自动触发 `fsck` 回收崩溃遗留孤儿块/簇）即可自愈恢复；
   - `vfsd` 作为核心有状态 FD/命名空间服务，重启后由内核自动解绑旧 `exec_bind` 与 `proc_hook`、新 `vfsd` 凭 `init` 新派生的递增 `CAP_W` `badge` 接管并触发根卷（`xv6fsd`）及后续重新挂载卷（`ext2d` / `fat32d`）的会话重置与孤儿空间回收，`init` 重建自身 `stdio` 并继续服务后续 `sh`，而已运行进程的旧 FD 按设计诚实失效。
 - **双架构自动化故障注入回归**：已将 `microkernel` / `loongarch_microkernel` 套件纳入顶层 `Makefile`、`tests/run_all.sh` 与 CI，串行覆盖 `ipctest`、`fdtest`、`constest`、`bcachetest`、`vfsrecovertest` 及连续两轮幂等 `svcrecovertest`（基于 `SYS_findpid` 动态定位服务 PID 并反复注入崩溃，验证全部 7 个核心常驻服务 `ext2d` / `fat32d` / `consoled` / `uartd` / `virtio_diskd` / `xv6fsd` / `vfsd` 的全链路隔离与自愈）。
 
 ### 8. 双架构底层基线、头文件分层与静态洁净门禁
 - **清晰的源码与参数边界**：跨层协议头统一归位至 `src/abi/*_abi.h`（严禁架构条件编译与硬件物理地址字面量），用户态文件系统类型与配额统一归位至 `src/include/`（`fs_param.h`、`fs.h`、`file.h`、`stat.h`、`fcntl.h`），内核自身资源配额收敛于 `src/kernel/include/param.h`；`src/Makefile` 在打包 `fs.img` 与 `initramfs` 前自动对用户态 ELF 执行 `strip` 以控制磁盘与引导镜像体积。
-- **双架构一致机制、静态门禁与全量回归**：COW 物理页引用计数、多核 SMP 引导（含 LoongArch64 副核在线探测与 IPI 启动）、逻辑时钟（10 Hz）、MMIO 非缓存映射、双架构 TLB 刷新内存屏障、`volatile` PLIC 访问及 LS7A 边沿/电平中断防丢失已在双架构对齐；`.github/scripts/check_repo.py` 自动对内核 IPC 头文件纯洁性、共享 ABI 平台无关性以及 **全部 8/8 类内核 ELF 禁用符号**（`ext2`、`fat32`、`vfs`、`xv6fs`、`bio`、`log`、`virtio`、`uart/console`）执行强门禁检查；顶层 `make verify-all` 覆盖 **24 项双架构 QEMU 套件（12 套件 × 2 架构）+ 双架构全量 `usertests`**，配合双架构 `test-xv6.py crash` 持续回归。
+- **双架构一致机制、静态门禁与全量回归**：COW 物理页引用计数、多核 SMP 引导（含 LoongArch64 副核在线探测与 IPI 启动）、逻辑时钟（10 Hz）、MMIO 非缓存映射、双架构 TLB 刷新内存屏障、`volatile` PLIC 访问及 LS7A 边沿/电平中断防丢失已在双架构对齐；`.github/scripts/check_repo.py` 自动对内核 IPC 头文件纯洁性、共享 ABI 平台无关性以及 **全部 8/8 类内核 ELF 禁用符号**（`ext2`、`fat32`、`vfs`、`xv6fs`、`bio`、`log`、`virtio`、`uart/console`）执行强门禁检查；顶层 `make verify-all` 并发覆盖 **28 项双架构回归目标（13 套 QEMU 套件 + WAL/孤儿 `crash` × 2 架构）**，配合双架构全量 `usertests`（`tests/full_usertests.sh`）持续回归。
 - **洁净基线锚点**：原始仓库基线的 57 项缺陷与后续微内核首轮深度审计（`2e9222b`）的 20 项问题均已完成闭环修复，历史记录与双架构工程红线见 [基线缺陷清单](../baseline/bugs.md)、[工程陷阱手册](../baseline/traps.md) 与 [微内核审计归档](../audit/2e9222b_audit.md)。
 
 ---

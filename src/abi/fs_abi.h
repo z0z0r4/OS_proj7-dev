@@ -80,6 +80,8 @@ _Static_assert(sizeof(struct fs_dirent) == FS_DIRENT_HDR_SIZE,
 //                   resp.status = 0/<0; resp.data[0..2] = type, nlink, size
 //   FS_OP_TRUNC   : req.data[0] = inum; resp.status = 0/<0
 //   FS_OP_FORGET  : req.data[0] = inum, data[1] = nlookup; resp.status = 0
+//   FS_OP_FSCK    : req.data[0] = logical dev id (volume must be unmounted)
+//                   resp.status = repaired inconsistency count (>= 0) or <0 on error
 #define FS_OP_PING        1
 #define FS_OP_MOUNT       2
 #define FS_OP_UNMOUNT     3
@@ -94,6 +96,7 @@ _Static_assert(sizeof(struct fs_dirent) == FS_DIRENT_HDR_SIZE,
 #define FS_OP_STAT        12
 #define FS_OP_TRUNC       13
 #define FS_OP_FORGET      14
+#define FS_OP_FSCK        15
 
 // Structured filesystem backend error codes (distinct from EIPC_* [-7..-1]).
 // Positive / zero status carries success or byte counts; negative values
