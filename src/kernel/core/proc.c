@@ -225,7 +225,6 @@ freeproc(struct proc *p)
   p->sz = 0;
   __atomic_store_n(&p->pid, 0, __ATOMIC_RELEASE);
   p->flags = 0;
-  p->parent = 0;
   p->name[0] = 0;
   p->chan = 0;
   __atomic_store_n(&p->killed, 0, __ATOMIC_RELEASE);
@@ -756,6 +755,7 @@ kwait(uint64 addr)
               continue;
             }
           }
+          pp->parent = 0;
           freeproc(pp);
           release(&pp->lock);
           release(&wait_lock);
