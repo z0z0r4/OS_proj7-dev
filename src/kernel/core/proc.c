@@ -833,6 +833,8 @@ scheduler(void)
           c->proc = hp;
           streak++;
           swtch(&c->context, &hp->context);
+          // Don't re-enable interrupts on release.
+          c->intena = 0;
           c->proc = 0;
           release(&hp->lock);
           continue;
@@ -870,6 +872,9 @@ scheduler(void)
         p->state = RUNNING;
         c->proc = p;
         swtch(&c->context, &p->context);
+
+        // Don't re-enable interrupts on release.
+        c->intena = 0;
 
         // Process is done running for now.
         // It should have changed its p->state before coming back.
