@@ -83,7 +83,7 @@ hal_send_ipi(int cpu)
 {
   if(cpu < 0 || cpu >= la_ncpus)
     return;
-  __sync_synchronize();
+  io_fence();
   iocsr_writel((1U << 31) | ((uint32)cpu << 16) | 0U,
                LOONGARCH_IOCSR_IPI_SEND);
 }
@@ -108,14 +108,14 @@ la_detect_ncpus(void)
   // never send IOCSR mailbox/IPI writes to non-existent CPUs (which crashes
   // QEMU 8.2's loongarch_ipi controller with a NULL vCPU dereference).
   *FW_CFG_CTL = bswap16(FW_CFG_SIGNATURE);
-  __sync_synchronize();
+  io_fence();
   for(int i = 0; i < 4; i++)
     sig[i] = *FW_CFG_DATA;
   if(sig[0] != 'Q' || sig[1] != 'E' || sig[2] != 'M' || sig[3] != 'U')
     return 1;
 
   *FW_CFG_CTL = bswap16(FW_CFG_NB_CPUS);
-  __sync_synchronize();
+  io_fence();
   int lo = *FW_CFG_DATA;
   int hi = *FW_CFG_DATA;
   int ncpus = lo | (hi << 8);
@@ -229,7 +229,7 @@ hal_dev_quiesce_dma(void)
     if(vendor == 0x1af4U && device == 0x1042U){
       volatile uint16 *cmd = (volatile uint16 *)(cfg + 0x04);
       *cmd = (uint16)(*cmd & ~0x0004U);
-      __sync_synchronize();
+      io_fence();
       if((*cmd & 0x0004U) != 0)
         return -1;
     }

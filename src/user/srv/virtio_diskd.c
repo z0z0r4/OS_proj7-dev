@@ -278,7 +278,7 @@ write_reg64_split(volatile uint32 *lo, volatile uint32 *hi, uint64 val)
 {
   *lo = (uint32)val;
   *hi = (uint32)(val >> 32);
-  __sync_synchronize();
+  io_fence();
 }
 
 // ---- Transport-independent VirtIO ops ----
@@ -286,7 +286,7 @@ write_reg64_split(volatile uint32 *lo, volatile uint32 *hi, uint64 val)
 static uint8
 vt_get_status(void)
 {
-  __sync_synchronize();
+  io_fence();
   if(bus_type == DEV_BUS_PCI)
     return pci_common->device_status;
   return (uint8)mmio_r32(VMMIO_STATUS);
@@ -295,12 +295,12 @@ vt_get_status(void)
 static void
 vt_set_status(uint8 status)
 {
-  __sync_synchronize();
+  io_fence();
   if(bus_type == DEV_BUS_PCI)
     pci_common->device_status = status;
   else
     mmio_w32(VMMIO_STATUS, status);
-  __sync_synchronize();
+  io_fence();
 }
 
 static uint64
@@ -309,18 +309,18 @@ vt_get_features(void)
   uint64 f;
   if(bus_type == DEV_BUS_PCI){
     pci_common->device_feature_select = 0;
-    __sync_synchronize();
+    io_fence();
     f = pci_common->device_feature;
     pci_common->device_feature_select = 1;
-    __sync_synchronize();
+    io_fence();
     f |= ((uint64)pci_common->device_feature) << 32;
     return f;
   }
   mmio_w32(VMMIO_DEVICE_FEATURES_SEL, 0);
-  __sync_synchronize();
+  io_fence();
   f = mmio_r32(VMMIO_DEVICE_FEATURES);
   mmio_w32(VMMIO_DEVICE_FEATURES_SEL, 1);
-  __sync_synchronize();
+  io_fence();
   f |= ((uint64)mmio_r32(VMMIO_DEVICE_FEATURES)) << 32;
   return f;
 }
@@ -330,21 +330,21 @@ vt_set_features(uint64 f)
 {
   if(bus_type == DEV_BUS_PCI){
     pci_common->driver_feature_select = 0;
-    __sync_synchronize();
+    io_fence();
     pci_common->driver_feature = (uint32)f;
     pci_common->driver_feature_select = 1;
-    __sync_synchronize();
+    io_fence();
     pci_common->driver_feature = (uint32)(f >> 32);
-    __sync_synchronize();
+    io_fence();
     return;
   }
   mmio_w32(VMMIO_DRIVER_FEATURES_SEL, 0);
-  __sync_synchronize();
+  io_fence();
   mmio_w32(VMMIO_DRIVER_FEATURES, (uint32)f);
   mmio_w32(VMMIO_DRIVER_FEATURES_SEL, 1);
-  __sync_synchronize();
+  io_fence();
   mmio_w32(VMMIO_DRIVER_FEATURES, (uint32)(f >> 32));
-  __sync_synchronize();
+  io_fence();
 }
 
 static int
@@ -352,25 +352,25 @@ vt_setup_queue0(void)
 {
   if(bus_type == DEV_BUS_PCI){
     pci_common->queue_select = 0;
-    __sync_synchronize();
+    io_fence();
     if(pci_common->queue_enable)
       pci_common->queue_enable = 0;
     uint16 max = pci_common->queue_size;
     if(max < VQ_NUM)
       return -1;
     pci_common->queue_size = VQ_NUM;
-    __sync_synchronize();
+    io_fence();
     write_reg64_split(&pci_common->queue_desc_lo, &pci_common->queue_desc_hi, desc_pa);
     write_reg64_split(&pci_common->queue_driver_lo, &pci_common->queue_driver_hi, avail_pa);
     write_reg64_split(&pci_common->queue_device_lo, &pci_common->queue_device_hi, used_pa);
     pci_common->queue_msix_vector = 0xffff;
     pci_common->queue_enable = 1;
-    __sync_synchronize();
+    io_fence();
     return 0;
   }
 
   mmio_w32(VMMIO_QUEUE_SEL, 0);
-  __sync_synchronize();
+  io_fence();
   if(mmio_r32(VMMIO_QUEUE_READY) != 0)
     return -1;
   uint32 max = mmio_r32(VMMIO_QUEUE_NUM_MAX);
@@ -383,9 +383,9 @@ vt_setup_queue0(void)
   mmio_w32(VMMIO_DRIVER_DESC_HIGH, (uint32)(avail_pa >> 32));
   mmio_w32(VMMIO_DEVICE_DESC_LOW, (uint32)used_pa);
   mmio_w32(VMMIO_DEVICE_DESC_HIGH, (uint32)(used_pa >> 32));
-  __sync_synchronize();
+  io_fence();
   mmio_w32(VMMIO_QUEUE_READY, 1);
-  __sync_synchronize();
+  io_fence();
   return 0;
 }
 
@@ -393,7 +393,7 @@ static uint64
 vt_read_capacity_sectors(void)
 {
   uint64 lo, hi;
-  __sync_synchronize();
+  io_fence();
   if(bus_type == DEV_BUS_PCI){
     lo = pci_devcfg[0];
     hi = pci_devcfg[1];
@@ -407,16 +407,16 @@ vt_read_capacity_sectors(void)
 static void
 vt_notify_queue0(void)
 {
-  __sync_synchronize();
+  io_fence();
   if(bus_type == DEV_BUS_PCI){
     pci_common->queue_select = 0;
-    __sync_synchronize();
+    io_fence();
     uint16 off = pci_common->queue_notify_off;
     *(volatile uint16 *)((uint64)pci_notify + (uint64)off * pci_notify_mult) = 0;
   } else {
     mmio_w32(VMMIO_QUEUE_NOTIFY, 0);
   }
-  __sync_synchronize();
+  io_fence();
 }
 
 static void
@@ -428,7 +428,7 @@ vt_intr_ack(void)
     uint32 st = mmio_r32(VMMIO_INTERRUPT_STATUS);
     mmio_w32(VMMIO_INTERRUPT_ACK, st & 0x3U);
   }
-  __sync_synchronize();
+  io_fence();
 }
 
 // ---- PCI transport initialization ----
@@ -476,7 +476,7 @@ init_pci_transport(const struct dev_info *info)
 
   // Disable PCI decoding and Bus Master before probing BAR sizes (TRAP-07).
   pci_w16(pci_devno, PCI_COMMAND, 0);
-  __sync_synchronize();
+  io_fence();
 
   uint64 win_base = info->mmio_pa;
   uint64 win_limit = info->mmio_pa + info->mmio_size;
@@ -579,7 +579,7 @@ init_pci_transport(const struct dev_info *info)
   // Enable target BAR decoding only; keep PCI_CMD_MASTER disabled until VirtIO
   // reset completes and fresh DMA ring addresses are programmed.
   pci_w16(pci_devno, PCI_COMMAND, PCI_CMD_IO | PCI_CMD_MEMORY);
-  __sync_synchronize();
+  io_fence();
   return 0;
 }
 
@@ -748,9 +748,9 @@ submit_slot(int s, uint64 rcvid, int is_write, uint64 blockno, uint64 nblocks)
   desc_to_slot[idx[0]] = s;
 
   vq_avail->ring[vq_avail->idx % VQ_NUM] = (uint16)idx[0];
-  __sync_synchronize();
+  io_fence();
   vq_avail->idx += 1;
-  __sync_synchronize();
+  io_fence();
   vt_notify_queue0();
 }
 
@@ -769,9 +769,9 @@ pump_waiters(void)
 static void
 drain_used_ring(void)
 {
-  __sync_synchronize();
+  io_fence();
   while(used_idx != vq_used->idx){
-    __sync_synchronize();
+    io_fence();
     uint32 id = vq_used->ring[used_idx % VQ_NUM].id;
     used_idx += 1;
 
@@ -812,7 +812,7 @@ service_blk_irq(void)
 
   // User-space post-ACK recheck (mirrors uartd): catch any completion that
   // arrived between draining the used ring and completing the IRQ controller.
-  __sync_synchronize();
+  io_fence();
   if(used_idx != vq_used->idx){
     vt_intr_ack();
     drain_used_ring();
@@ -910,7 +910,7 @@ init_blk_hw(void)
 
   if(bus_type == DEV_BUS_PCI){
     pci_w16(pci_devno, PCI_COMMAND, PCI_CMD_IO | PCI_CMD_MEMORY | PCI_CMD_MASTER);
-    __sync_synchronize();
+    io_fence();
   }
 
   status |= VIRTIO_S_DRIVER_OK;

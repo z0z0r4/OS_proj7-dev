@@ -370,6 +370,16 @@ sfence_vma_va(uint64 va)
   asm volatile("sfence.vma %0, zero" : : "r" (va) : "memory");
 }
 
+// fence for memory-mapped IO
+#ifndef _IO_FENCE_DEFINED
+#define _IO_FENCE_DEFINED
+static inline void
+io_fence(void)
+{
+  asm volatile("fence iorw, iorw" ::: "memory");
+}
+#endif
+
 // fence for icache
 static inline void
 icache_fence()

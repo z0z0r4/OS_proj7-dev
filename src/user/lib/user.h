@@ -70,6 +70,22 @@ int irq_enable(int irq, int cap);
 int irq_disable(int irq, int cap);
 int irq_ack(int irq, int cap);
 
+// Full I/O + memory ordering fence for user-space MMIO/DMA drivers.
+// Unlike __sync_synchronize() (which emits `fence rw, rw` on RISC-V and does
+// not order device I/O against RAM), io_fence() orders both RAM and MMIO.
+#ifndef _IO_FENCE_DEFINED
+#define _IO_FENCE_DEFINED
+static inline void
+io_fence(void)
+{
+#ifdef ARCH_LOONGARCH
+  asm volatile("dbar 0" ::: "memory");
+#else
+  asm volatile("fence iorw, iorw" ::: "memory");
+#endif
+}
+#endif
+
 // user-space device MMIO mapping, pinned physical memory & service control
 uint64 dvmmap(uint64 pa, uint64 size);
 int dvmunmap(uint64 va, uint64 size);
