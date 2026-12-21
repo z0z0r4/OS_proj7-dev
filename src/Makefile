@@ -121,7 +121,10 @@ LD = $(TOOLPREFIX)ld
 OBJCOPY = $(TOOLPREFIX)objcopy
 OBJDUMP = $(TOOLPREFIX)objdump
 
+DETFLAGS = -ffile-prefix-map=$(CURDIR)=.
+
 CFLAGS = -Wall -Werror -O -fno-omit-frame-pointer -ggdb -gdwarf-2
+CFLAGS += $(DETFLAGS)
 CFLAGS += -MD
 CFLAGS += $(ARCH_CFLAGS)
 CFLAGS += -ffreestanding
@@ -163,7 +166,7 @@ $(BUILD)/%.o: %.c
 
 $(BUILD)/$K/%.o: $K/%.S
 	@mkdir -p $(dir $@)
-	$(CC) $(ARCH_ASFLAGS) -g -c -o $@ $<
+	$(CC) $(ARCH_ASFLAGS) $(DETFLAGS) -g -c -o $@ $<
 
 tags: $(OBJS)
 	etags kernel/*/*.S kernel/*/*.c kernel/arch/*/*.S kernel/arch/*/*.c
