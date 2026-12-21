@@ -1686,6 +1686,28 @@ test_ipc_topology_tier_truncation(void)
   // Ordinary user processes start untiered (PROC_TIER_FREE == 0) and are
   // restricted to write-once assignment within [1, PROC_TIER_USER_MAX] (1..99).
   ASSERT_EQ(proc_get_tier(), PROC_TIER_FREE, "user process default tier == 0");
+
+  // Untiered self-call on an endpoint owned by the caller must fail with
+  // EIPC_BUSY instead of blocking forever on its own receive queue.
+  int self_ep = ipc_ep_create();
+  ASSERT_EQ(self_ep >= 0, 1, "self-call endpoint create");
+  int self_r = ipc_cap_mint(self_ep, CAP_R, 0);
+  ASSERT_EQ(self_r >= 0, 1, "self-call mint CAP_R");
+  int self_w = ipc_cap_mint(self_ep, CAP_W, 0);
+  ASSERT_EQ(self_w >= 0, 1, "self-call mint CAP_W");
+  struct ipc_request_msg self_req;
+  struct ipc_reply_msg self_rep;
+  memset(&self_req, 0, sizeof(self_req));
+  memset(&self_rep, 0, sizeof(self_rep));
+  ASSERT_EQ(ipc_send(self_w, &self_req), EIPC_BUSY, "untiered self-send rejected EIPC_BUSY");
+  ASSERT_EQ(ipc_call(self_w, &self_req, &self_rep), EIPC_BUSY, "untiered self-call rejected EIPC_BUSY");
+  ASSERT_EQ(ipc_close(self_w), EIPC_OK, "self-call close CAP_W");
+  ASSERT_EQ(ipc_close(self_r), EIPC_OK, "self-call close CAP_R");
+  ASSERT_EQ(ipc_close(self_ep), EIPC_OK, "self-call close factory");
+  ASSERT_EQ(ipc_close(self_w), EIPC_INVAL, "self-call CAP_W slot released");
+  ASSERT_EQ(ipc_close(self_r), EIPC_INVAL, "self-call CAP_R slot released");
+  ASSERT_EQ(ipc_close(self_ep), EIPC_INVAL, "self-call factory slot released");
+
   ASSERT_EQ(proc_set_tier(0, PROC_TIER_FREE), -1, "tier == 0 rejected");
   ASSERT_EQ(proc_set_tier(0, -1), -1, "negative proc tier rejected");
   ASSERT_EQ(proc_set_tier(0, PROC_TIER_MAX + 1), -1, "overflow proc tier rejected");
