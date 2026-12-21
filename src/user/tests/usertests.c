@@ -2726,6 +2726,40 @@ lazy_sbrk(char *s)
   exit(0);
 }
 
+void
+unlinkcwd(char *s)
+{
+  if(mkdir("/a") < 0){
+    printf("%s: mkdir /a failed\n", s);
+    exit(1);
+  }
+  if(mkdir("/a/b") < 0){
+    printf("%s: mkdir /a/b failed\n", s);
+    exit(1);
+  }
+  if(chdir("/a/b") < 0){
+    printf("%s: chdir failed\n", s);
+    exit(1);
+  }
+  if(unlink("/a/b") < 0){
+    printf("%s: unlink /a/b failed\n", s);
+    exit(1);
+  }
+  if(unlink("/a") < 0){
+    printf("%s: unlink /a failed\n", s);
+    exit(1);
+  }
+  if(open("../", O_RDONLY) >= 0){
+    printf("%s: open ../ non-existing directory\n", s);
+    exit(1);
+  }
+  if(open("../c", O_CREATE) >= 0){
+    printf("%s: create ../c non-existing file\n", s);
+    exit(1);
+  }
+  exit(0);
+}
+
 struct test {
   void (*f)(char *);
   char *s;
@@ -2793,6 +2827,7 @@ struct test {
   {lazy_unmap, "lazy_unmap"},
   {lazy_copy, "lazy_copy"},
   {lazy_sbrk, "lazy_sbrk"},
+  {unlinkcwd, "unlinkcwd"},
   { 0, 0},
 };
 

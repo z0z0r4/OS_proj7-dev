@@ -685,6 +685,8 @@ xv6_op_lookup(void *ctx, uint64 dir_inum, const char *raw_name, uint nlen,
     return prc;
   if(dp->type != T_DIR)
     return FS_ERR_NOTDIR;
+  if(dp->nlink < 1)
+    return FS_ERR_NOENT;
 
   char name[DIRSIZ];
   if(xv6_encode_name(raw_name, nlen, name) < 0)

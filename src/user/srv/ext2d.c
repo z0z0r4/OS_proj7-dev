@@ -1992,6 +1992,8 @@ ext2_op_lookup(void *ctx, uint64 dir_inum, const char *name, uint nlen,
     return FS_ERR_BADF;
   if(dp->type != T_DIR)
     return FS_ERR_NOTDIR;
+  if(dp->nlink < 1)
+    return FS_ERR_NOENT;
 
   struct ext2_dirent de;
   int frc = ext2_find_dirent(dp, name, nlen, &de, 0);

@@ -1991,6 +1991,8 @@ fat32_op_lookup(void *ctx, uint64 dir_inum, const char *name, uint nlen,
     return FS_ERR_BADF;
   if(dp->type != T_DIR)
     return FS_ERR_NOTDIR;
+  if(dp->nlink < 1)
+    return FS_ERR_NOENT;
 
   if(nlen == 1 && name[0] == '.'){
     dp->vfs_refs++;
