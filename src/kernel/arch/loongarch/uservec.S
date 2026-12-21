@@ -57,6 +57,7 @@ uservec:
 userret:
         csrwr  $a1, LOONGARCH_CSR_PGDL
         invtlb 0x0,$zero,$zero
+        ibar   0
 
         ld.d   $t0, $a0, 24
         csrwr  $t0, LOONGARCH_CSR_SAVE0

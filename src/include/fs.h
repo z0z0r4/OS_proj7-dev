@@ -28,6 +28,7 @@ struct superblock {
 #define NDIRECT 12
 #define NINDIRECT (BSIZE / sizeof(uint))
 #define MAXFILE (NDIRECT + NINDIRECT)
+#define NLINK_MAX 32767
 
 // On-disk inode structure
 struct dinode {

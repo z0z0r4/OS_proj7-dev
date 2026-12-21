@@ -80,6 +80,8 @@ TOOLPREFIX := $(shell if riscv64-unknown-elf-objdump -i 2>&1 | grep 'elf64-big' 
 	then echo 'riscv64-unknown-elf-'; \
 	elif riscv64-elf-objdump -i 2>&1 | grep 'elf64-big' >/dev/null 2>&1; \
 	then echo 'riscv64-elf-'; \
+	elif riscv64-none-elf-objdump -i 2>&1 | grep 'elf64-big' >/dev/null 2>&1; \
+	then echo 'riscv64-none-elf-'; \
 	elif riscv64-linux-gnu-objdump -i 2>&1 | grep 'elf64-big' >/dev/null 2>&1; \
 	then echo 'riscv64-linux-gnu-'; \
 	elif riscv64-unknown-linux-gnu-objdump -i 2>&1 | grep 'elf64-big' >/dev/null 2>&1; \
@@ -119,11 +121,15 @@ LD = $(TOOLPREFIX)ld
 OBJCOPY = $(TOOLPREFIX)objcopy
 OBJDUMP = $(TOOLPREFIX)objdump
 
+DETFLAGS = -ffile-prefix-map=$(CURDIR)=.
+
 CFLAGS = -Wall -Werror -O -fno-omit-frame-pointer -ggdb -gdwarf-2
+CFLAGS += $(DETFLAGS)
 CFLAGS += -MD
 CFLAGS += $(ARCH_CFLAGS)
 CFLAGS += -ffreestanding
 CFLAGS += -fno-common -nostdlib
+CFLAGS += -fno-delete-null-pointer-checks
 CFLAGS += -fno-builtin-strncpy -fno-builtin-strncmp -fno-builtin-strlen -fno-builtin-memset
 CFLAGS += -fno-builtin-memmove -fno-builtin-memcmp -fno-builtin-log -fno-builtin-bzero
 CFLAGS += -fno-builtin-strchr -fno-builtin-exit -fno-builtin-malloc -fno-builtin-putc
@@ -161,7 +167,7 @@ $(BUILD)/%.o: %.c
 
 $(BUILD)/$K/%.o: $K/%.S
 	@mkdir -p $(dir $@)
-	$(CC) $(ARCH_ASFLAGS) -g -c -o $@ $<
+	$(CC) $(ARCH_ASFLAGS) $(DETFLAGS) -g -c -o $@ $<
 
 tags: $(OBJS)
 	etags kernel/*/*.S kernel/*/*.c kernel/arch/*/*.S kernel/arch/*/*.c

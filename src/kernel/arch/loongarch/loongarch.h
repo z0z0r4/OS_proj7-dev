@@ -311,6 +311,21 @@ invtlb_va(uint64 va)
   asm volatile("invtlb 0x5, $zero, %0" : : "r" (va) : "memory");
 }
 
+#ifndef _IO_FENCE_DEFINED
+#define _IO_FENCE_DEFINED
+static inline void
+io_fence(void)
+{
+  asm volatile("dbar 0" ::: "memory");
+}
+#endif
+
+static inline void
+icache_fence(void)
+{
+  asm volatile("ibar 0" ::: "memory");
+}
+
 #define PGSIZE 4096 // bytes per page
 #define PGSHIFT 12  // bits of offset within a page
 
@@ -336,6 +351,7 @@ invtlb_va(uint64 va)
 #define PA2PTE(pa) (((uint64)pa) & PAMASK)
 #define PTE_FLAGS(pte) ((pte) & 0xE0000000000003FFUL)
 
+#define VM_PT_TOP_LEVEL 3
 #define PXMASK          0x1FF // 9 bits
 #define PXSHIFT(level)  (PGSHIFT+(9*(level)))
 #define PX(level, va) ((((uint64) (va)) >> PXSHIFT(level)) & PXMASK)

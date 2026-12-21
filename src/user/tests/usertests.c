@@ -699,6 +699,69 @@ exectest(char *s)
 
 }
 
+// A zero-length pipe read must not wait for data or consume any.
+static void
+pipezeroread(char *s)
+{
+  int fds[2];
+  char c = 'z';
+
+  if(pipe(fds) < 0){
+    printf("%s: pipe failed\n", s);
+    exit(1);
+  }
+  // Keep the write end open so an empty pipe is not at EOF.
+  if(read(fds[0], &c, 0) != 0 || c != 'z'){
+    printf("%s: zero-length read on empty pipe failed\n", s);
+    exit(1);
+  }
+  if(write(fds[1], "x", 1) != 1 || read(fds[0], &c, 0) != 0 || c != 'z' ||
+     read(fds[0], &c, 1) != 1 || c != 'x'){
+    printf("%s: zero-length read consumed data\n", s);
+    exit(1);
+  }
+  close(fds[0]);
+  close(fds[1]);
+}
+
+void
+pipezero(char *s)
+{
+  int reader, timer, pid, status;
+
+  if((reader = fork()) < 0){
+    printf("%s: fork failed\n", s);
+    exit(1);
+  }
+  if(reader == 0){
+    pipezeroread(s);
+    exit(0);
+  }
+  if((timer = fork()) < 0){
+    kill(reader);
+    wait(0);
+    printf("%s: fork failed\n", s);
+    exit(1);
+  }
+  if(timer == 0){
+    pause(50);
+    exit(0);
+  }
+
+  // Reap both children, even if the reader blocks indefinitely.
+  pid = wait(&status);
+  if(pid == timer){
+    kill(reader);
+    wait(0);
+    printf("%s: zero-length read timed out\n", s);
+    exit(1);
+  }
+  kill(timer);
+  wait(0);
+  if(pid != reader || status != 0)
+    exit(1);
+}
+
 // simple fork and pipe read/write
 
 void
@@ -780,6 +843,33 @@ killstatus(char *s)
        printf("%s: status should be -1\n", s);
        exit(1);
     }
+  }
+  exit(0);
+}
+
+// test that kill on unused process 0 doesn't set the killed flag
+void
+killzero(char *s)
+{
+  int pid, xst;
+
+  kill(0);
+
+  pid = fork();
+  if(pid < 0){
+    printf("%s: fork failed\n", s);
+    exit(1);
+  }
+  if(pid == 0){
+    exit(7);
+  }
+  if(wait(&xst) != pid){
+    printf("%s: wait wrong pid\n", s);
+    exit(1);
+  }
+  if(xst != 7){
+    printf("%s: child exited with status %d, expected 7\n", s, xst);
+    exit(1);
   }
   exit(0);
 }
@@ -2651,6 +2741,155 @@ lazy_copy(char *s)
   exit(0);
 }
 
+void
+lazy_copyinstr(char *s)
+{
+  char *p = sbrk(0);
+  if(((uint64)p % PGSIZE) != 0)
+    sbrk(PGSIZE - ((uint64)p % PGSIZE));
+
+  p = sbrk(0);
+  if((uint64)p % PGSIZE != 0){
+    printf("%s: sbrk did not align\n", s);
+    exit(1);
+  }
+
+  if(sbrklazy(2 * PGSIZE) == SBRK_ERROR){
+    printf("%s: sbrklazy failed\n", s);
+    exit(1);
+  }
+  p[4095] = '/';
+  int fd = open(&p[4095], O_RDONLY);
+  if(fd < 0){
+    printf("%s: could not open /\n", s);
+    exit(1);
+  }
+
+  struct stat st;
+  int r = fstat(fd, &st);
+  if(r < 0){
+    printf("%s: could not stat /\n", s);
+    exit(1);
+  }
+
+  if(st.type != T_DIR){
+    printf("%s: / is not T_DIR\n", s);
+    exit(1);
+  }
+
+  close(fd);
+  exit(0);
+}
+
+void
+lazy_sbrk(char *s)
+{
+  uint64 limit = (uint64)DEV_DMA_BASE;
+  char *p = sbrk(0);
+
+  if(limit <= (1ULL << 39)){
+    // On 39-bit VA (RISC-V Sv39), step all the way up to DEV_DMA_BASE and
+    // verify the last valid page is usable while growing past it fails.
+    while((uint64)p < limit - (1UL << 30)){
+      p = sbrklazy(1 << 30);
+      if(p == SBRK_ERROR){
+        printf("%s: sbrklazy(%d) failed\n", s, 1 << 30);
+        exit(1);
+      }
+      p = sbrklazy(0);
+    }
+
+    int n = (int)(limit - PGSIZE - (uint64)p);
+    char *p1 = sbrklazy(n);
+    if(p1 == SBRK_ERROR || p1 != p){
+      printf("%s: sbrklazy(%d) returned %p, expected %p\n", s, n, p1, p);
+      exit(1);
+    }
+
+    p = sbrk(PGSIZE);
+    if(p == SBRK_ERROR || (uint64)p != limit - PGSIZE){
+      printf("%s: sbrk(%d) returned %p, expected %p\n",
+             s, PGSIZE, p, (void *)(limit - PGSIZE));
+      exit(1);
+    }
+
+    p[0] = 1;
+    if(p[1] != 0){
+      printf("%s: sbrk() returned non-zero-filled memory\n", s);
+      exit(1);
+    }
+
+    p = sbrk(1);
+    if(p != SBRK_ERROR){
+      printf("%s: sbrk(1) returned %p, expected error\n", s, p);
+      exit(1);
+    }
+
+    p = sbrklazy(1);
+    if(p != SBRK_ERROR){
+      printf("%s: sbrklazy(1) returned %p, expected error\n", s, p);
+      exit(1);
+    }
+  } else {
+    // On wide VA spaces (e.g. LoongArch 48-bit), stepping by 1 GiB to MAXVA
+    // would require 131K syscalls; exercise multi-GiB sparse lazy allocation,
+    // top-page allocation, and sparse-unmap teardown on exit instead.
+    for(int i = 0; i < 16; i++){
+      char *r = sbrklazy(1 << 30);
+      if(r == SBRK_ERROR){
+        printf("%s: sbrklazy(%d) failed at step %d\n", s, 1 << 30, i);
+        exit(1);
+      }
+    }
+    p = sbrk(PGSIZE);
+    if(p == SBRK_ERROR){
+      printf("%s: sbrk(%d) failed\n", s, PGSIZE);
+      exit(1);
+    }
+    p[0] = 1;
+    if(p[1] != 0){
+      printf("%s: sbrk() returned non-zero-filled memory\n", s);
+      exit(1);
+    }
+  }
+
+  exit(0);
+}
+
+void
+unlinkcwd(char *s)
+{
+  if(mkdir("/a") < 0){
+    printf("%s: mkdir /a failed\n", s);
+    exit(1);
+  }
+  if(mkdir("/a/b") < 0){
+    printf("%s: mkdir /a/b failed\n", s);
+    exit(1);
+  }
+  if(chdir("/a/b") < 0){
+    printf("%s: chdir failed\n", s);
+    exit(1);
+  }
+  if(unlink("/a/b") < 0){
+    printf("%s: unlink /a/b failed\n", s);
+    exit(1);
+  }
+  if(unlink("/a") < 0){
+    printf("%s: unlink /a failed\n", s);
+    exit(1);
+  }
+  if(open("../", O_RDONLY) >= 0){
+    printf("%s: open ../ non-existing directory\n", s);
+    exit(1);
+  }
+  if(open("../c", O_CREATE) >= 0){
+    printf("%s: create ../c non-existing file\n", s);
+    exit(1);
+  }
+  exit(0);
+}
+
 struct test {
   void (*f)(char *);
   char *s;
@@ -2672,8 +2911,10 @@ struct test {
   {createtest, "createtest"},
   {dirtest, "dirtest"},
   {exectest, "exectest"},
+  {pipezero, "pipezero"},
   {pipe1, "pipe1"},
   {killstatus, "killstatus"},
+  {killzero, "killzero"},
   {preempt, "preempt"},
   {exitwait, "exitwait"},
   {reparent, "reparent" },
@@ -2717,6 +2958,9 @@ struct test {
   {lazy_alloc, "lazy_alloc"},
   {lazy_unmap, "lazy_unmap"},
   {lazy_copy, "lazy_copy"},
+  {lazy_copyinstr, "lazy_copyinstr"},
+  {lazy_sbrk, "lazy_sbrk"},
+  {unlinkcwd, "unlinkcwd"},
   { 0, 0},
 };
 

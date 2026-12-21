@@ -30,6 +30,7 @@
 #define EXT2_NDIRECT      12
 #define EXT2_N_BLOCKS     15
 #define EXT2_NAME_MAX     255U
+#define EXT2_LINK_MAX     32000
 
 #define EXT2_S_IFMT       0xF000U
 #define EXT2_S_IFREG      0x8000U
@@ -1991,6 +1992,8 @@ ext2_op_lookup(void *ctx, uint64 dir_inum, const char *name, uint nlen,
     return FS_ERR_BADF;
   if(dp->type != T_DIR)
     return FS_ERR_NOTDIR;
+  if(dp->nlink < 1)
+    return FS_ERR_NOENT;
 
   struct ext2_dirent de;
   int frc = ext2_find_dirent(dp, name, nlen, &de, 0);
@@ -2039,6 +2042,8 @@ ext2_op_create(void *ctx, uint64 dir_inum, const char *name, uint nlen,
     return frc;
 
   if(type != T_FILE && type != T_DIR)
+    return FS_ERR_INVAL;
+  if(type == T_DIR && dp->nlink >= EXT2_LINK_MAX)
     return FS_ERR_INVAL;
 
   // Reserve in-memory tracking slot BEFORE mutating on-disk state.
@@ -2218,6 +2223,8 @@ ext2_op_link(void *ctx, uint64 target_inum, uint64 dir_inum,
     return FS_ERR_NOTDIR;
   if(target->nlink < 1 || dp->nlink < 1)
     return FS_ERR_NOENT;
+  if(target->nlink >= EXT2_LINK_MAX)
+    return FS_ERR_INVAL;
 
   int frc = ext2_find_dirent(dp, name, nlen, 0, 0);
   if(frc == FS_OK)

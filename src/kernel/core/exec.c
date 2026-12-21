@@ -302,7 +302,7 @@ kexec(char *path, char **argv, char **envp)
   // Use the rest as the user stack.
   uint64 stack_bytes = (uint64)(USERSTACK + 1) * PGSIZE;
   uint64 newsz = PGROUNDUP(sz);
-  if(newsz < sz || newsz + stack_bytes < newsz || newsz + stack_bytes >= DEV_DMA_BASE)
+  if(newsz < sz || newsz + stack_bytes < newsz || newsz + stack_bytes > DEV_DMA_BASE)
     goto bad;
   sz = newsz;
   uint64 sz1;

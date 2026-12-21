@@ -39,6 +39,9 @@ start()
   w_pmpaddr0(0x3fffffffffffffull);
   w_pmpcfg0(0xf);
 
+  // enable hardware updates of page table A and D bits
+  w_menvcfg(r_menvcfg() | MENVCFG_ADUE);
+
   // keep each CPU's hartid in its tp register, for cpuid().
   int id = r_mhartid();
   w_tp(id);
@@ -63,7 +66,7 @@ timerinit()
   w_mie(r_mie() | MIE_STIE);
   
   // enable the sstc extension (i.e. stimecmp).
-  w_menvcfg(r_menvcfg() | (1L << 63)); 
+  w_menvcfg(r_menvcfg() | MENVCFG_STCE);
   
   // allow supervisor to use stimecmp and time.
   w_mcounteren(r_mcounteren() | 2);

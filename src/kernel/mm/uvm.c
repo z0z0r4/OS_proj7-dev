@@ -52,27 +52,46 @@ uvmcreate(void)
   return pagetable;
 }
 
+// Advance past the largest unallocated page-table subtree containing va.
+static uint64
+uvm_skip_unmapped(pagetable_t pagetable, uint64 va)
+{
+  for(int level = VM_PT_TOP_LEVEL; level > 0; level--){
+    pte_t pte = pagetable[PX(level, va)];
+    if((pte & PTE_V) == 0){
+      uint64 span = 1ULL << PXSHIFT(level);
+      return (va & ~(span - 1)) + span;
+    }
+    pagetable = (pagetable_t)VM_PA2KVA(PTE2PA(pte));
+  }
+  return va + PGSIZE;
+}
+
 // Remove npages of mappings starting from page-aligned va.
 // Optionally free the underlying physical RAM pages.
 void
 uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
 {
-  uint64 a;
+  uint64 a, end;
   pte_t *pte;
 
   if((va % PGSIZE) != 0)
     panic("uvmunmap: not aligned");
 
-  for(a = va; a < va + npages * PGSIZE; a += PGSIZE){
-    if((pte = walk(pagetable, a, 0)) == 0)
+  end = va + npages * PGSIZE;
+  for(a = va; a < end; ){
+    if((pte = walk(pagetable, a, 0)) == 0){
+      a = uvm_skip_unmapped(pagetable, a);
       continue;
-    if((*pte & PTE_V) == 0)
-      continue;
-    uint64 pa = PTE2PA(*pte);
-    *pte = 0;
-    hal_tlb_flush_va(a);
-    if(do_free)
-      kfree((void *)VM_PA2KVA(pa));
+    }
+    if((*pte & PTE_V) != 0){
+      uint64 pa = PTE2PA(*pte);
+      *pte = 0;
+      hal_tlb_flush_va(a);
+      if(do_free)
+        kfree((void *)VM_PA2KVA(pa));
+    }
+    a += PGSIZE;
   }
 }
 
@@ -84,7 +103,7 @@ uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, uint64 xperm)
   char *mem;
   uint64 a;
 
-  if(newsz >= DEV_DMA_BASE)
+  if(newsz > DEV_DMA_BASE)
     return 0;
   if(newsz < oldsz)
     return oldsz;
@@ -138,11 +157,15 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
   uint64 pa, i, flags;
   int flushed = 0;
 
-  for(i = 0; i < sz; i += PGSIZE){
-    if((pte = walk(old, i, 0)) == 0)
+  for(i = 0; i < sz; ){
+    if((pte = walk(old, i, 0)) == 0){
+      i = uvm_skip_unmapped(old, i);
       continue;
-    if((*pte & PTE_V) == 0)
+    }
+    if((*pte & PTE_V) == 0){
+      i += PGSIZE;
       continue;
+    }
     pa = PTE2PA(*pte);
     flags = PTE_FLAGS(*pte);
     if(flags & PTE_W){
@@ -153,6 +176,7 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
     if(mappages(new, i, PGSIZE, pa, flags) != 0)
       goto err;
     kref_inc((void *)VM_PA2KVA(pa));
+    i += PGSIZE;
   }
   if(flushed)
     hal_tlb_flush_all();

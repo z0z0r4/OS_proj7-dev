@@ -207,6 +207,9 @@ w_stimecmp(uint64 x)
 }
 
 // Machine Environment Configuration Register
+#define MENVCFG_STCE (1L << 63)
+#define MENVCFG_ADUE (1L << 61)
+
 static inline uint64
 r_menvcfg()
 {
@@ -367,6 +370,23 @@ sfence_vma_va(uint64 va)
   asm volatile("sfence.vma %0, zero" : : "r" (va) : "memory");
 }
 
+// fence for memory-mapped IO
+#ifndef _IO_FENCE_DEFINED
+#define _IO_FENCE_DEFINED
+static inline void
+io_fence(void)
+{
+  asm volatile("fence iorw, iorw" ::: "memory");
+}
+#endif
+
+// fence for icache
+static inline void
+icache_fence()
+{
+  asm volatile("fence.i" ::: "memory");
+}
+
 static inline void
 cpu_idle()
 {
@@ -400,6 +420,7 @@ typedef uint64 *pagetable_t; // 512 PTEs
 #define PTE_FLAGS(pte) ((pte) & 0x3FF)
 
 // extract the three 9-bit page table indices from a virtual address.
+#define VM_PT_TOP_LEVEL 2
 #define PXMASK          0x1FF // 9 bits
 #define PXSHIFT(level)  (PGSHIFT+(9*(level)))
 #define PX(level, va) ((((uint64) (va)) >> PXSHIFT(level)) & PXMASK)

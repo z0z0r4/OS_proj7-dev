@@ -63,7 +63,7 @@ hal_send_ipi(int cpu)
 {
   if(cpu < 0 || cpu >= NCPU)
     return;
-  __sync_synchronize();
+  io_fence();
   *(volatile uint32*)CLINT_MSIP(cpu) = 1;
 }
 
@@ -141,6 +141,6 @@ hal_dev_quiesce_dma(void)
   if(*magic != 0x74726976U)
     return 0;
   *status = 0;
-  __sync_synchronize();
+  io_fence();
   return (*status == 0) ? 0 : -1;
 }

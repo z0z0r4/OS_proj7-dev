@@ -25,18 +25,10 @@ acquire(struct spinlock *lk)
   if(holding(lk))
     panic("acquire");
 
-  // On RISC-V, sync_lock_test_and_set turns into an atomic swap:
-  //   a5 = 1
-  //   s1 = &lk->locked
-  //   amoswap.w.aq a5, a5, (s1)
-  while(__sync_lock_test_and_set(&lk->locked, 1) != 0)
+  // Passing __ATOMIC_ACQUIRE tells the compiler and CPU not to move
+  // critical-section loads or stores before the lock acquisition.
+  while(__atomic_exchange_n(&lk->locked, 1, __ATOMIC_ACQUIRE) != 0)
     ;
-
-  // Tell the C compiler and the processor to not move loads or stores
-  // past this point, to ensure that the critical section's memory
-  // references happen strictly after the lock is acquired.
-  // On RISC-V, this emits a fence instruction.
-  __sync_synchronize();
 
   // Record info about lock acquisition for holding() and debugging.
   lk->cpu = mycpu();
@@ -48,11 +40,10 @@ int
 try_acquire(struct spinlock *lk)
 {
   push_off();
-  if(holding(lk) || __sync_lock_test_and_set(&lk->locked, 1) != 0){
+  if(holding(lk) || __atomic_exchange_n(&lk->locked, 1, __ATOMIC_ACQUIRE) != 0){
     pop_off();
     return 0;
   }
-  __sync_synchronize();
   lk->cpu = mycpu();
   return 1;
 }
@@ -66,22 +57,9 @@ release(struct spinlock *lk)
 
   lk->cpu = 0;
 
-  // Tell the C compiler and the CPU to not move loads or stores
-  // past this point, to ensure that all the stores in the critical
-  // section are visible to other CPUs before the lock is released,
-  // and that loads in the critical section occur strictly before
-  // the lock is released.
-  // On RISC-V, this emits a fence instruction.
-  __sync_synchronize();
-
-  // Release the lock, equivalent to lk->locked = 0.
-  // This code doesn't use a C assignment, since the C standard
-  // implies that an assignment might be implemented with
-  // multiple store instructions.
-  // On RISC-V, sync_lock_release turns into an atomic swap:
-  //   s1 = &lk->locked
-  //   amoswap.w zero, zero, (s1)
-  __sync_lock_release(&lk->locked);
+  // Passing __ATOMIC_RELEASE ensures all critical-section loads/stores
+  // complete before the atomic store releasing lk->locked.
+  __atomic_store_n(&lk->locked, 0, __ATOMIC_RELEASE);
 
   pop_off();
 }
