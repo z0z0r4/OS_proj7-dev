@@ -557,8 +557,11 @@ launch_service_by_id(enum svc_id id)
 
 // Service crash-recovery boundary:
 // - Non-core services (uartd, consoled, virtio_diskd, xv6fsd, ext2d, fat32d)
-//   recover transparently on their existing endpoints (active mounts on a
-//   restarted FS daemon fail stale handles honestly until umount + mount).
+//   recover transparently on their existing endpoints: xv6fsd remounts the
+//   root via ROOT_RESTART, and ext2d/fat32d auto-recover active mounts through
+//   the normal FS_OP_MOUNT path after readiness PING; pre-crash FDs/vnodes
+//   remain invalidated by mount generation while replaced daemons bring up new
+//   backend sessions.
 // - vfsd is the stateful core FD/namespace server: restarting it restores
 //   init's own console stdio and future shells, while pre-existing FDs held
 //   by already-running user processes are invalidated by design.
@@ -678,6 +681,10 @@ recover_one_service(enum svc_id id)
 
   if(id == SVC_XV6FS && svc_pids[SVC_VFS] > 0)
     notify_vfs(VFS_NOTIFY_ROOT_RESTART);
+  if(id == SVC_EXT2 && svc_pids[SVC_VFS] > 0)
+    notify_vfs(VFS_NOTIFY_EXT2_RESTART);
+  if(id == SVC_FAT32 && svc_pids[SVC_VFS] > 0)
+    notify_vfs(VFS_NOTIFY_FAT32_RESTART);
   if(id == SVC_VFS)
     reopen_init_stdio();
 

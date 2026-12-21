@@ -36,10 +36,10 @@ python3 "$ROOT_DIR/tests/runner/run_qemu_case.py" \
   --expect-count "fsck: fat32 dev 3 clean (0 repaired)" 1 \
   --expect-count "fsck: failed" 1 \
   --expect-count "[1/5] clean fsck == 0 and active-mount guard: OK" 1 \
-  --expect-count "[2/5] ext2 explicit fsck after open-unlinked daemon crash: OK (repaired=20)" 1 \
-  --expect-count "[3/5] ext2 dirty-bit automatic mount-time fsck: OK" 1 \
-  --expect-count "[4/5] fat32 explicit fsck after open-unlinked daemon crash: OK (repaired=8)" 1 \
-  --expect-count "[5/5] fat32 dirty-bit automatic mount-time fsck: OK" 1 \
+  --expect-count "[2/5] ext2 crash auto-remount reclaims open-unlinked orphan: OK (explicit_repaired=0)" 1 \
+  --expect-count "[3/5] ext2 recovery dirty-bit automatic fsck: OK" 1 \
+  --expect-count "[4/5] fat32 crash auto-remount reclaims open-unlinked clusters: OK (explicit_repaired=0)" 1 \
+  --expect-count "[5/5] fat32 recovery dirty-bit automatic fsck: OK" 1 \
   --expect-count "init: restarted ext2d" 2 \
   --expect-count "init: restarted fat32d" 2 \
   --expect-count "fscktest: ALL_OK [TOKEN:FSCK_SELF_HEAL_OK_6204]" 1 \

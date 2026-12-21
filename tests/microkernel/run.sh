@@ -38,11 +38,13 @@ python3 "$ROOT_DIR/tests/runner/run_qemu_case.py" \
   --expect "bcachetest: ALL_OK" \
   --expect "envtest: ALL_OK [TOKEN:ENV_PATH_7391]" \
   --expect "vfsrecovertest: ALL_OK" \
-  --expect "[7/7] verifying post-recovery clean state... OK" \
+  --expect "[7b] testing skeleton plan build failure rollback..." \
+  --expect "[9/9] verifying post-recovery clean state... OK" \
   --expect "vfsinflighttest: ALL_OK" \
   --expect "vfsfullwritetest: ALL_OK" \
+  --expect-count "vfsd: recover fail fstype=ext2 dev=2 stage=plan_build err=-17 queued=2 fresh=1" 1 \
   --expect-count "init: restarted vfsd" 6 \
-  --expect-count "init: restarted ext2d" 1 \
+  --expect-count "init: restarted ext2d" 10 \
   --expect-count "init: restarted fat32d" 1 \
   --expect-count "init: restarted consoled" 1 \
   --expect-count "init: restarted uartd" 1 \

@@ -33,5 +33,7 @@
 #define VFS_NOTIFY_ROOT_DOWN    (1ULL << 2)
 #define VFS_NOTIFY_EXT2_DOWN    (1ULL << 3)
 #define VFS_NOTIFY_FAT32_DOWN   (1ULL << 4)
+#define VFS_NOTIFY_EXT2_RESTART (1ULL << 5)
+#define VFS_NOTIFY_FAT32_RESTART (1ULL << 6)
 
 #endif // _ABI_VFS_ABI_H_

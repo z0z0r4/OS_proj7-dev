@@ -9,15 +9,114 @@
 //
 
 #include "kernel/include/types.h"
+#include "kernel/include/param.h"
 #include "include/stat.h"
 #include "include/fcntl.h"
+#include "include/fs_param.h"
 #include "user/lib/user.h"
+
+_Static_assert(NVNODE == 3 * NINODE,
+               "svcrecovertest saturation assumes NVNODE == 3 * NINODE");
+_Static_assert(NDENTRY == NVNODE,
+               "svcrecovertest saturation assumes NDENTRY == NVNODE");
 
 static void
 fail(const char *msg)
 {
   printf("svcrecovertest: FAIL: %s\n", msg);
   exit(1);
+}
+
+static void
+append_component(char *path, const char *comp)
+{
+  uint len = strlen(path);
+  uint clen = strlen(comp);
+  if(len + 1 + clen + 1 > MAXPATH)
+    fail("path buffer overflow while building test path");
+  path[len] = '/';
+  memmove(path + len + 1, comp, clen + 1);
+}
+
+static void
+append_rel_component(char *path, const char *comp)
+{
+  uint len = strlen(path);
+  uint clen = strlen(comp);
+  uint need = len + (len > 0 ? 1 : 0) + clen + 1;
+  if(need > MAXPATH)
+    fail("relative path buffer overflow while building test path");
+  if(len > 0)
+    path[len++] = '/';
+  memmove(path + len, comp, clen + 1);
+}
+
+static void
+strip_last_component(char *path)
+{
+  uint len = strlen(path);
+  if(len == 0)
+    fail("cannot strip empty path");
+  uint cut = len;
+  while(cut > 0 && path[cut - 1] != '/')
+    cut--;
+  if(cut == 0){
+    path[0] = '\0';
+    return;
+  }
+  if(cut == 1)
+    path[0] = '\0';
+  else
+    path[cut - 1] = '\0';
+}
+
+static int
+path_opens(const char *path)
+{
+  int fd = open(path, O_RDONLY);
+  if(fd < 0)
+    return 0;
+  close(fd);
+  return 1;
+}
+
+static void
+wait_path_ready(const char *path, const char *msg)
+{
+  for(int i = 0; i < 100; i++){
+    if(path_opens(path))
+      return;
+    pause(1);
+  }
+  fail(msg);
+}
+
+static void
+verify_stale_file_fd(int fd, const char *msg)
+{
+  char buf[16];
+  struct stat st;
+  if(read(fd, buf, sizeof(buf)) >= 0)
+    fail(msg);
+  if(write(fd, "X", 1) >= 0)
+    fail(msg);
+  if(fstat(fd, &st) >= 0)
+    fail(msg);
+  if(close(fd) < 0)
+    fail("closing invalidated file FD failed");
+}
+
+static void
+verify_stale_dir_fd(int fd, const char *msg)
+{
+  uchar dbuf[64];
+  struct stat st;
+  if(getdents(fd, dbuf, sizeof(dbuf)) >= 0)
+    fail(msg);
+  if(fstat(fd, &st) >= 0)
+    fail(msg);
+  if(close(fd) < 0)
+    fail("closing invalidated directory FD failed");
 }
 
 static int
@@ -104,7 +203,7 @@ cleanup_startup_probes(void)
 static int
 test_ext2d_recovery(void)
 {
-  printf("[1/7] testing ext2d crash isolation & restart... ");
+  printf("[1/9] testing ext2d auto-recovery, stale FD invalidation & nested mount... ");
   if(mkdir("/mnt") < 0)
     fail("mkdir /mnt for ext2d test failed");
   if(mount("ext2", "/mnt", 2) < 0)
@@ -114,6 +213,19 @@ test_ext2d_recovery(void)
     fail("mkdir nested /mnt/a/b/sub failed");
   if(mount("fat32", "/mnt/a/b/sub", 3) < 0)
     fail("nested mount fat32 on /mnt/a/b/sub failed");
+
+  int stale_file_fd = open("/mnt/rec_pre", O_RDWR);
+  if(stale_file_fd < 0)
+    fail("open pre-crash ext2 file FD failed");
+  char lead[4];
+  if(read(stale_file_fd, lead, sizeof(lead)) != (int)sizeof(lead))
+    fail("pre-crash ext2 file read failed");
+  int stale_dir_fd = open("/mnt", O_RDONLY);
+  if(stale_dir_fd < 0)
+    fail("open pre-crash ext2 directory FD failed");
+  uchar dbuf[64];
+  if(getdents(stale_dir_fd, dbuf, sizeof(dbuf)) <= 0)
+    fail("pre-crash ext2 getdents failed");
 
   int old_pid = must_findpid("ext2d");
   if(kill(old_pid) < 0)
@@ -125,17 +237,31 @@ test_ext2d_recovery(void)
     fail("unlink root check failed");
 
   int new_pid = wait_restart("ext2d", old_pid);
+  wait_path_ready("/mnt/rec_pre", "ext2 mount was not automatically recovered");
 
-  // Quarantined parent /mnt fails direct access honestly after ext2d crash.
-  if(open("/mnt/rec_pre", O_RDONLY) >= 0)
-    fail("quarantined ext2 file unexpectedly opened");
-  if(open("/mnt/a", O_RDONLY) >= 0)
-    fail("quarantined ext2 skeleton dir unexpectedly opened");
-  if(open("/mnt/a/probe", O_CREATE | O_RDWR) >= 0)
-    fail("create inside quarantined ext2 skeleton unexpectedly succeeded");
+  // Old FDs stay invalidated across the recovery mount generation change.
+  verify_stale_file_fd(stale_file_fd, "stale ext2 file FD resurrected after recovery");
+  verify_stale_dir_fd(stale_dir_fd, "stale ext2 directory FD resurrected after recovery");
+
+  // New path access succeeds with pre-crash contents, and a fresh open starts
+  // at offset 0 rather than inheriting the stale FD's business state.
+  verify_read_exact("/mnt/rec_pre", "EXT2_PRE_CRASH_OK");
+  int fresh_fd = open("/mnt/rec_pre", O_RDWR);
+  if(fresh_fd < 0)
+    fail("fresh open of auto-recovered ext2 file failed");
+  char fresh_buf[32];
+  memset(fresh_buf, 0, sizeof(fresh_buf));
+  int fresh_n = read(fresh_fd, fresh_buf, sizeof(fresh_buf) - 1);
+  if(fresh_n != 17 || memcmp(fresh_buf, "EXT2_PRE_CRASH_OK", 17) != 0)
+    fail("fresh ext2 FD inherited stale offset or session state");
+  close(fresh_fd);
+  int ad = open("/mnt/a", O_RDONLY);
+  if(ad < 0)
+    fail("recovered ext2 skeleton dir /mnt/a not accessible");
+  close(ad);
 
   // Deep nested child mount /mnt/a/b/sub (fat32d) remains reachable across the
-  // pinned dcache skeleton, including cross-mount ".." back out to "/".
+  // migrated dcache skeleton, including cross-mount ".." back out to "/".
   write_and_verify("/mnt/a/b/sub/NESTED.TXT", "FAT32_CHILD_REACHABLE");
   write_and_verify("/rec_root_up", "ROOT_VIA_SKELETON_OK");
   verify_read_exact("/mnt/a/b/sub/../../../../rec_root_up",
@@ -150,12 +276,13 @@ test_ext2d_recovery(void)
   if(umount("/mnt") >= 0)
     fail("parent /mnt unmounted while nested /mnt/a/b/sub still mounted");
   if(umount("/mnt/a/b/sub") < 0)
-    fail("nested /mnt/a/b/sub unmount deadlocked after parent ext2d restart");
+    fail("nested /mnt/a/b/sub unmount deadlocked after parent ext2d recovery");
   if(umount("/mnt") < 0)
     fail("stale /mnt unmount after /mnt/a/b/sub unmount failed");
 
+  // Explicit mount/umount semantics remain intact after automatic recovery.
   if(mount("ext2", "/mnt", 2) < 0)
-    fail("remount ext2 after restart failed");
+    fail("explicit remount ext2 after auto-recovery failed");
   verify_read_exact("/mnt/rec_pre", "EXT2_PRE_CRASH_OK");
   write_and_verify("/mnt/rec_post", "EXT2_POST_CRASH_OK");
   if(unlink("/mnt/rec_pre") < 0 || unlink("/mnt/rec_post") < 0 ||
@@ -173,12 +300,25 @@ test_ext2d_recovery(void)
 static int
 test_fat32d_active_mount_recovery(void)
 {
-  printf("[2/7] testing fat32d crash while mounted & honest remount... ");
+  printf("[2/9] testing fat32d auto-recovery & stale FD invalidation... ");
   if(mkdir("/fat") < 0 || mkdir("/mnt") < 0)
     fail("mkdir /fat or /mnt for fat32d test failed");
   if(mount("fat32", "/fat", 3) < 0)
     fail("initial mount fat32 failed");
   write_and_verify("/fat/RECPRE.TXT", "FAT32_PRE_CRASH");
+
+  int stale_file_fd = open("/fat/RECPRE.TXT", O_RDWR);
+  if(stale_file_fd < 0)
+    fail("open pre-crash fat32 file FD failed");
+  char lead[4];
+  if(read(stale_file_fd, lead, sizeof(lead)) != (int)sizeof(lead))
+    fail("pre-crash fat32 file read failed");
+  int stale_dir_fd = open("/fat", O_RDONLY);
+  if(stale_dir_fd < 0)
+    fail("open pre-crash fat32 directory FD failed");
+  uchar dbuf[64];
+  if(getdents(stale_dir_fd, dbuf, sizeof(dbuf)) <= 0)
+    fail("pre-crash fat32 getdents failed");
 
   // Crash fat32d while /fat is actively mounted.
   int old_pid = must_findpid("fat32d");
@@ -187,24 +327,39 @@ test_fat32d_active_mount_recovery(void)
 
   int new_pid = wait_restart("fat32d", old_pid);
 
-  // Unrelated ext2d and xv6fsd remain fully operational while /fat is stale.
+  // Unrelated ext2d and xv6fsd remain fully operational during fat32d recovery.
   if(mount("ext2", "/mnt", 2) < 0)
     fail("ext2 mount while fat32 crashed failed");
   write_and_verify("/mnt/iso_ok", "ISOLATION_OK");
   if(unlink("/mnt/iso_ok") < 0 || umount("/mnt") < 0 || unlink("/mnt") < 0)
     fail("ext2 cleanup failed");
 
-  // Stale /fat handle fails honestly rather than fabricating state; umount + remount restores it.
-  if(open("/fat/RECPRE.TXT", O_RDONLY) >= 0)
-    fail("stale fat32 mount unexpectedly served after daemon restart");
-  if(umount("/fat") < 0)
-    fail("umount stale fat32 failed");
-  if(mount("fat32", "/fat", 3) < 0)
-    fail("remount fat32 after recovery failed");
+  wait_path_ready("/fat/RECPRE.TXT", "fat32 mount was not automatically recovered");
+  verify_stale_file_fd(stale_file_fd, "stale fat32 file FD resurrected after recovery");
+  verify_stale_dir_fd(stale_dir_fd, "stale fat32 directory FD resurrected after recovery");
   verify_read_exact("/fat/RECPRE.TXT", "FAT32_PRE_CRASH");
+  int fresh_fd = open("/fat/RECPRE.TXT", O_RDWR);
+  if(fresh_fd < 0)
+    fail("fresh open of auto-recovered fat32 file failed");
+  char fresh_buf[32];
+  memset(fresh_buf, 0, sizeof(fresh_buf));
+  int fresh_n = read(fresh_fd, fresh_buf, sizeof(fresh_buf) - 1);
+  if(fresh_n != 15 || memcmp(fresh_buf, "FAT32_PRE_CRASH", 15) != 0)
+    fail("fresh fat32 FD inherited stale offset or session state");
+  close(fresh_fd);
+
   write_and_verify("/fat/RECPOST.TXT", "FAT32_POST_CRASH");
-  if(unlink("/fat/RECPRE.TXT") < 0 || unlink("/fat/RECPOST.TXT") < 0)
-    fail("unlink fat32 probes failed");
+  if(unlink("/fat/RECPOST.TXT") < 0)
+    fail("unlink fat32 post-recovery probe failed");
+
+  // Explicit unmount + remount still preserves the recovered volume contents.
+  if(umount("/fat") < 0)
+    fail("explicit umount of auto-recovered fat32 failed");
+  if(mount("fat32", "/fat", 3) < 0)
+    fail("explicit remount fat32 after auto-recovery failed");
+  verify_read_exact("/fat/RECPRE.TXT", "FAT32_PRE_CRASH");
+  if(unlink("/fat/RECPRE.TXT") < 0)
+    fail("unlink fat32 pre-crash probe failed");
   if(umount("/fat") < 0)
     fail("umount fat32 after recovery failed");
   if(unlink("/fat") < 0)
@@ -216,7 +371,7 @@ test_fat32d_active_mount_recovery(void)
 static int
 test_consoled_recovery(void)
 {
-  printf("[3/7] testing consoled crash & restart... ");
+  printf("[3/9] testing consoled crash & restart... ");
   int old_pid = must_findpid("consoled");
   if(kill(old_pid) < 0)
     fail("kill consoled failed");
@@ -232,7 +387,7 @@ test_consoled_recovery(void)
 static int
 test_uartd_recovery(void)
 {
-  printf("[4/7] testing uartd crash, IRQ release & restart... ");
+  printf("[4/9] testing uartd crash, IRQ release & restart... ");
   int old_pid = must_findpid("uartd");
   if(kill(old_pid) < 0)
     fail("kill uartd failed");
@@ -248,7 +403,7 @@ test_uartd_recovery(void)
 static int
 test_virtio_diskd_recovery(void)
 {
-  printf("[5/7] testing virtio_diskd crash, DMA quiesce & restart... ");
+  printf("[5/9] testing virtio_diskd crash, DMA quiesce & restart... ");
   if(mkdir("/mnt") < 0)
     fail("mkdir /mnt for virtio_diskd test failed");
   int old_pid = must_findpid("virtio_diskd");
@@ -272,7 +427,7 @@ test_virtio_diskd_recovery(void)
 static int
 test_xv6fsd_recovery(void)
 {
-  printf("[6/7] testing xv6fsd crash, root auto-remount, stale-FD invalidation & orphan reclaim... ");
+  printf("[6/9] testing xv6fsd crash, root auto-remount, stale-FD invalidation & orphan reclaim... ");
 
   if(mkdir("/mnt") < 0 || mkdir("/mnt/sub") < 0)
     fail("mkdir /mnt/sub for xv6fsd test failed");
@@ -470,12 +625,425 @@ test_xv6fsd_recovery(void)
   return new_pid;
 }
 
+static int
+test_recovery_failure_rollback(void)
+{
+  printf("[7/9] testing failed recovery keeps mount dead & rolls back cleanly... ");
+  char xpath[MAXPATH];
+  char epath[MAXPATH];
+  char fchain[MAXPATH];
+  memset(xpath, 0, sizeof(xpath));
+  memset(epath, 0, sizeof(epath));
+  memset(fchain, 0, sizeof(fchain));
+
+  // Saturate all three backend caches and the VFS vnode/dentry tables with
+  // pinned directory chains (95 dirs per filesystem: 1 root + 95 = NINODE=96,
+  // total 288 = NVNODE = NDENTRY). Each chain leaf is pinned by a mountpoint
+  // or by a child process cwd, so vfsd cannot allocate the replacement root
+  // vnode/dentry during automatic recovery.
+  for(int i = 0; i < 94; i++){
+    append_component(xpath, "d");
+    if(mkdir(xpath) < 0)
+      fail("failure test: mkdir xv6 saturation chain failed");
+  }
+  append_component(xpath, "mnt");
+  if(mkdir(xpath) < 0)
+    fail("failure test: mkdir xv6 mountpoint failed");
+  if(mount("ext2", xpath, 2) < 0)
+    fail("failure test: mount ext2 on deep skeleton failed");
+
+  strcpy(epath, xpath);
+  for(int i = 0; i < 94; i++){
+    append_component(epath, "d");
+    if(mkdir(epath) < 0)
+      fail("failure test: mkdir ext2 saturation chain failed");
+  }
+  append_component(epath, "fat");
+  if(mkdir(epath) < 0)
+    fail("failure test: mkdir ext2 mountpoint failed");
+  if(mount("fat32", epath, 3) < 0)
+    fail("failure test: mount fat32 on deep ext2 skeleton failed");
+
+  if(chdir(epath) < 0)
+    fail("failure test: chdir into nested fat32 root failed");
+  for(int i = 0; i < 95; i++){
+    append_rel_component(fchain, "d");
+    if(mkdir(fchain) < 0)
+      fail("failure test: mkdir fat32 saturation chain failed");
+  }
+
+  int p2c[2], c2p[2];
+  if(pipe(p2c) < 0 || pipe(c2p) < 0)
+    fail("failure test: pipe for fat32 leaf pin failed");
+  int pin_pid = fork();
+  if(pin_pid < 0)
+    fail("failure test: fork fat32 leaf pin child failed");
+  if(pin_pid == 0){
+    close(p2c[1]);
+    close(c2p[0]);
+    if(chdir(fchain) < 0)
+      exit(20);
+    char ch = 'R';
+    if(write(c2p[1], &ch, 1) != 1)
+      exit(21);
+    if(read(p2c[0], &ch, 1) != 1)
+      exit(22);
+    exit(0);
+  }
+  close(p2c[0]);
+  close(c2p[1]);
+  char sync = 0;
+  if(read(c2p[0], &sync, 1) != 1 || sync != 'R')
+    fail("failure test: pin child did not reach barrier");
+  if(chdir("/") < 0)
+    fail("failure test: chdir back to root failed");
+
+  // Ensure the ext2 recovery attempt fails in the staging phase after
+  // FS_OP_MOUNT succeeded, and that the failed mount stays dead.
+  int old_pid = must_findpid("ext2d");
+  if(kill(old_pid) < 0)
+    fail("failure test: kill ext2d failed");
+  (void)wait_restart("ext2d", old_pid);
+  pause(10);
+  if(open(xpath, O_RDONLY) >= 0)
+    fail("ext2 mount became live despite failed recovery staging");
+  int fat_root_fd = open(epath, O_RDONLY);
+  if(fat_root_fd < 0)
+    fail("nested fat32 child lost after failed parent recovery");
+  close(fat_root_fd);
+
+  // Release the pinned cwd and unwind the fat32 chain so enough VFS slots
+  // become free for a second, successful recovery attempt.
+  char wake = 'X';
+  if(write(p2c[1], &wake, 1) != 1)
+    fail("failure test: wake pin child failed");
+  close(p2c[1]);
+  close(c2p[0]);
+  int wstatus = -1;
+  if(wait(&wstatus) != pin_pid || wstatus != 0)
+    fail("failure test: pin child failed");
+
+  if(chdir(epath) < 0)
+    fail("failure test: chdir nested fat32 root for cleanup failed");
+  for(int i = 0; i < 95; i++){
+    if(unlink(fchain) < 0)
+      fail("failure test: unlink fat32 saturation dir failed");
+    strip_last_component(fchain);
+  }
+  if(chdir("/") < 0)
+    fail("failure test: chdir root after fat32 cleanup failed");
+  if(umount(epath) < 0)
+    fail("failure test: umount fat32 after failed recovery failed");
+
+  // Retry recovery after resource pressure is released; the same mount must
+  // recover cleanly without confused half-initialized state.
+  int old_pid2 = must_findpid("ext2d");
+  if(kill(old_pid2) < 0)
+    fail("failure test: second kill ext2d failed");
+  int new_pid2 = wait_restart("ext2d", old_pid2);
+  int recovered = 0;
+  for(int i = 0; i < 100; i++){
+    int fd = open(xpath, O_RDONLY);
+    if(fd >= 0){
+      close(fd);
+      recovered = 1;
+      break;
+    }
+    pause(1);
+  }
+  if(!recovered)
+    fail("ext2 mount did not recover after resource pressure was released");
+  char probe[MAXPATH];
+  strcpy(probe, xpath);
+  append_component(probe, "d");
+  int dfd = open(probe, O_RDONLY);
+  if(dfd < 0)
+    fail("recovered ext2 skeleton directory not accessible");
+  close(dfd);
+
+  // Remove the ext2 chain while mounted, then unwind the xv6 chain.
+  for(int i = 0; i < 95; i++){
+    if(unlink(epath) < 0)
+      fail("failure test: unlink ext2 saturation dir failed");
+    strip_last_component(epath);
+  }
+  if(umount(xpath) < 0)
+    fail("failure test: umount recovered ext2 mount failed");
+  for(int i = 0; i < 95; i++){
+    if(unlink(xpath) < 0)
+      fail("failure test: unlink xv6 saturation dir failed");
+    strip_last_component(xpath);
+  }
+  printf("OK\n");
+  return new_pid2;
+}
+
+static int
+test_plan_build_failure_rollback(void)
+{
+  printf("[7b] testing skeleton plan build failure rollback... ");
+  if(NVNODE != 3 * NINODE || NDENTRY != NVNODE ||
+     DENTRY_CACHE_PER_MNT <= 0 || NINODE < 4)
+    fail("plan failure test: unexpected VFS resource constants");
+
+  const int m = NINODE;
+  const char *comp = "d";
+  char xpath[MAXPATH];
+  char epath[MAXPATH];
+  char fchain[MAXPATH];
+  memset(xpath, 0, sizeof(xpath));
+  memset(epath, 0, sizeof(epath));
+  memset(fchain, 0, sizeof(fchain));
+
+  // Occupy every VFS vnode/dentry and backend node slot naturally:
+  // xv6 root + (M-3) main dirs + 2 direct extra dirs,
+  // ext2 root + (M-1) dirs (deepest is the fat32 mountpoint),
+  // fat32 root + (M-1) dirs (deepest pinned by a child process cwd).
+  for(int i = 0; i < m - 4; i++){
+    append_component(xpath, comp);
+    if(mkdir(xpath) < 0)
+      fail("plan failure test: mkdir xv6 saturation chain failed");
+  }
+  append_component(xpath, "mnt");
+  if(mkdir(xpath) < 0)
+    fail("plan failure test: mkdir xv6 mountpoint failed");
+  if(mount("ext2", xpath, 2) < 0)
+    fail("plan failure test: mount ext2 on deep skeleton failed");
+
+  strcpy(epath, xpath);
+  for(int i = 0; i < m - 2; i++){
+    append_component(epath, comp);
+    if(mkdir(epath) < 0)
+      fail("plan failure test: mkdir ext2 saturation chain failed");
+  }
+  append_component(epath, "fat");
+  if(mkdir(epath) < 0)
+    fail("plan failure test: mkdir ext2 mountpoint failed");
+  if(mount("fat32", epath, 3) < 0)
+    fail("plan failure test: mount fat32 on deep ext2 skeleton failed");
+
+  if(mkdir("/x7b_0") < 0 || mkdir("/x7b_1") < 0)
+    fail("plan failure test: mkdir xv6 extra leaves failed");
+
+  if(chdir(epath) < 0)
+    fail("plan failure test: chdir into nested fat32 root failed");
+  for(int i = 0; i < m - 1; i++){
+    append_rel_component(fchain, comp);
+    if(mkdir(fchain) < 0)
+      fail("plan failure test: mkdir fat32 saturation chain failed");
+  }
+
+  int p2c[2], c2p[2];
+  if(pipe(p2c) < 0 || pipe(c2p) < 0)
+    fail("plan failure test: pipe for fat32 leaf pin failed");
+  int pin_pid = fork();
+  if(pin_pid < 0)
+    fail("plan failure test: fork fat32 leaf pin child failed");
+  if(pin_pid == 0){
+    close(p2c[1]);
+    close(c2p[0]);
+    if(chdir(fchain) < 0)
+      exit(20);
+    char ch = 'R';
+    if(write(c2p[1], &ch, 1) != 1)
+      exit(21);
+    if(read(p2c[0], &ch, 1) != 1)
+      exit(22);
+    exit(0);
+  }
+  close(p2c[0]);
+  close(c2p[1]);
+  char sync = 0;
+  if(read(c2p[0], &sync, 1) != 1 || sync != 'R')
+    fail("plan failure test: pin child did not reach barrier");
+  if(chdir("/") < 0)
+    fail("plan failure test: chdir back to root failed");
+
+  // Free exactly two VFS vnode/dentry slots (and two xv6 backend slots) while
+  // keeping the pinned chains saturated.
+  if(unlink("/x7b_0") < 0 || unlink("/x7b_1") < 0)
+    fail("plan failure test: unlink xv6 extra leaves failed");
+
+  // First crash must fail inside vfs_skel_plan_build after the first fresh
+  // skeleton vnode allocation, and leave the mount dead.
+  int old_pid = must_findpid("ext2d");
+  if(kill(old_pid) < 0)
+    fail("plan failure test: kill ext2d failed");
+  (void)wait_restart("ext2d", old_pid);
+  pause(10);
+  if(path_opens(xpath))
+    fail("plan failure test: ext2 mount became live despite plan failure");
+  if(!path_opens(epath))
+    fail("plan failure test: nested fat32 child lost after failed parent recovery");
+
+  // Release the pinned cwd and delete all but the first-level fat32 directory,
+  // restoring exactly M free VFS vnode slots for the next recovery.
+  char wake = 'X';
+  if(write(p2c[1], &wake, 1) != 1)
+    fail("plan failure test: wake pin child failed");
+  close(p2c[1]);
+  close(c2p[0]);
+  int wstatus = -1;
+  if(wait(&wstatus) != pin_pid || wstatus != 0)
+    fail("plan failure test: pin child failed");
+
+  if(chdir(epath) < 0)
+    fail("plan failure test: chdir nested fat32 root for cleanup failed");
+  for(int i = 0; i < m - 2; i++){
+    if(unlink(fchain) < 0)
+      fail("plan failure test: unlink fat32 saturation dir failed");
+    strip_last_component(fchain);
+  }
+  if(chdir("/") < 0)
+    fail("plan failure test: chdir root after fat32 cleanup failed");
+
+  // Retry recovery with the fat32 mount still active. Success requires all M
+  // VFS vnode slots (new root + M-1 fresh skeleton vnodes) and no leaks from
+  // the failed staging attempt.
+  int old_pid2 = must_findpid("ext2d");
+  if(kill(old_pid2) < 0)
+    fail("plan failure test: second kill ext2d failed");
+  int new_pid2 = wait_restart("ext2d", old_pid2);
+  int recovered = 0;
+  for(int i = 0; i < 100; i++){
+    int fd = open(xpath, O_RDONLY);
+    if(fd >= 0){
+      close(fd);
+      recovered = 1;
+      break;
+    }
+    pause(1);
+  }
+  if(!recovered)
+    fail("plan failure test: ext2 mount did not recover with fat32 retained");
+  int fat_root_fd = open(epath, O_RDONLY);
+  if(fat_root_fd < 0)
+    fail("plan failure test: retained fat32 child mount unreachable");
+  close(fat_root_fd);
+
+  char probe[MAXPATH];
+  strcpy(probe, epath);
+  strip_last_component(probe);
+  int deep_fd = open(probe, O_RDONLY);
+  if(deep_fd < 0)
+    fail("plan failure test: recovered ext2 deep skeleton dir inaccessible");
+  close(deep_fd);
+
+  char fkeep[MAXPATH];
+  strcpy(fkeep, epath);
+  append_component(fkeep, "d");
+  int keep_fd = open(fkeep, O_RDONLY);
+  if(keep_fd < 0)
+    fail("plan failure test: retained fat32 first-level dir unreachable");
+  close(keep_fd);
+  char ffile[MAXPATH];
+  strcpy(ffile, fkeep);
+  append_component(ffile, "keep.txt");
+  write_and_verify(ffile, "FAT32_KEEP_OK");
+  if(unlink(ffile) < 0)
+    fail("plan failure test: unlink retained fat32 data failed");
+
+  // Complete cleanup: remove the remaining fat32 directory, unmount fat32,
+  // then unwind the ext2 chain (freeing a backend slot for an ext2 file op)
+  // and the xv6 saturation chain.
+  if(unlink(fkeep) < 0)
+    fail("plan failure test: unlink retained fat32 dir failed");
+  if(umount(epath) < 0)
+    fail("plan failure test: umount fat32 after recovery failed");
+  for(int i = 0; i < m - 1; i++){
+    if(unlink(epath) < 0)
+      fail("plan failure test: unlink ext2 saturation dir failed");
+    strip_last_component(epath);
+  }
+  char efile[MAXPATH];
+  strcpy(efile, xpath);
+  append_component(efile, "ext2_probe");
+  write_and_verify(efile, "EXT2_ROOT_OK");
+  if(unlink(efile) < 0)
+    fail("plan failure test: unlink recovered ext2 root probe failed");
+  if(umount(xpath) < 0)
+    fail("plan failure test: umount recovered ext2 mount failed");
+  for(int i = 0; i < m - 3; i++){
+    if(unlink(xpath) < 0)
+      fail("plan failure test: unlink xv6 saturation dir failed");
+    strip_last_component(xpath);
+  }
+  printf("OK\n");
+  return new_pid2;
+}
+
+static int
+kill_ext2d_settled(void)
+{
+  int old_pid = must_findpid("ext2d");
+  if(kill(old_pid) < 0)
+    fail("kill ext2d failed");
+  int new_pid = wait_restart("ext2d", old_pid);
+  pause(2);
+  if(must_findpid("ext2d") != new_pid)
+    fail("restarted ext2d pid flapped before settling");
+  return new_pid;
+}
+
+static int
+test_delayed_restart_after_umount(void)
+{
+  printf("[8/9] testing explicit umount before delayed RESTART is not recreated... ");
+
+  // Reset the rapid-restart window, then raise ext2d's crash streak so init's
+  // existing backoff deterministically delays the replacement daemon (and its
+  // readiness PING + RESTART notification) by 8 ticks.
+  pause(55);
+  for(int i = 0; i < 4; i++)
+    (void)kill_ext2d_settled();
+
+  if(mkdir("/mnt") < 0)
+    fail("delayed RESTART test: mkdir /mnt failed");
+  if(mount("ext2", "/mnt", 2) < 0)
+    fail("delayed RESTART test: mount ext2 failed");
+  write_and_verify("/mnt/e_pre", "EXT2_DELAYED_OK");
+
+  int old_pid = must_findpid("ext2d");
+  if(kill(old_pid) < 0)
+    fail("delayed RESTART test: kill ext2d failed");
+
+  int gone = 0;
+  for(int i = 0; i < 30; i++){
+    if(findpid("ext2d") <= 0){
+      gone = 1;
+      break;
+    }
+    pause(1);
+  }
+  if(!gone)
+    fail("delayed RESTART test: ext2d did not exit");
+  if(findpid("ext2d") > 0)
+    fail("delayed RESTART test: replacement spawned before explicit umount");
+  if(umount("/mnt") < 0)
+    fail("delayed RESTART test: explicit umount during backoff failed");
+  if(findpid("ext2d") > 0)
+    fail("delayed RESTART test: replacement spawned during explicit umount");
+
+  int new_pid = wait_restart("ext2d", old_pid);
+  pause(10);
+  if(mount("ext2", "/mnt", 2) < 0)
+    fail("delayed RESTART test: mount was auto-recreated or explicit mount failed");
+  verify_read_exact("/mnt/e_pre", "EXT2_DELAYED_OK");
+  if(unlink("/mnt/e_pre") < 0 || umount("/mnt") < 0 || unlink("/mnt") < 0)
+    fail("delayed RESTART test: cleanup failed");
+
+  // Let the crash streak window expire before any later ext2 activity.
+  pause(55);
+  printf("OK\n");
+  return new_pid;
+}
+
 static void
 verify_post_recovery_clean_state(int vfsd_pid, int ext2_pid, int fat32_pid,
                                  int consoled_pid, int uart_pid,
                                  int blk_pid, int xv6_pid)
 {
-  printf("[7/7] verifying post-recovery clean state... ");
+  printf("[9/9] verifying post-recovery clean state... ");
 
   if(must_findpid("vfsd") != vfsd_pid)
     fail("vfsd pid changed unexpectedly across backend/driver crashes");
@@ -533,6 +1101,9 @@ main(int argc, char *argv[])
   int uart_pid = test_uartd_recovery();
   int blk_pid = test_virtio_diskd_recovery();
   int xv6_pid = test_xv6fsd_recovery();
+  ext2_pid = test_recovery_failure_rollback();
+  ext2_pid = test_plan_build_failure_rollback();
+  ext2_pid = test_delayed_restart_after_umount();
   verify_post_recovery_clean_state(vfsd_pid, ext2_pid, fat32_pid,
                                    consoled_pid, uart_pid, blk_pid, xv6_pid);
   printf("svcrecovertest: ALL_OK\n");
