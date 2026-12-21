@@ -741,6 +741,8 @@ xv6_create_common(uint64 dir_inum, const char *raw_name, uint nlen,
   }
   if(lrc != FS_ERR_NOENT)
     return lrc;
+  if(type == T_DIR && dp->nlink >= NLINK_MAX)
+    return FS_ERR_INVAL;
 
   // Reserve in-memory tracking slot BEFORE mutating on-disk state.
   struct xv6_inode *xi = xi_alloc_slot();
@@ -969,6 +971,8 @@ xv6_op_link(void *ctx, uint64 target_inum, uint64 dir_inum,
     return FS_ERR_NOTDIR;
   if(target->nlink < 1 || dp->nlink < 1)
     return FS_ERR_NOENT;
+  if(target->nlink >= NLINK_MAX)
+    return FS_ERR_INVAL;
 
   char name[DIRSIZ];
   if(xv6_encode_name(raw_name, nlen, name) < 0)
