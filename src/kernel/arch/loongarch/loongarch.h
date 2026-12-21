@@ -311,6 +311,12 @@ invtlb_va(uint64 va)
   asm volatile("invtlb 0x5, $zero, %0" : : "r" (va) : "memory");
 }
 
+static inline void
+icache_fence(void)
+{
+  asm volatile("ibar 0" ::: "memory");
+}
+
 #define PGSIZE 4096 // bytes per page
 #define PGSHIFT 12  // bits of offset within a page
 

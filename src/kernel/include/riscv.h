@@ -370,6 +370,13 @@ sfence_vma_va(uint64 va)
   asm volatile("sfence.vma %0, zero" : : "r" (va) : "memory");
 }
 
+// fence for icache
+static inline void
+icache_fence()
+{
+  asm volatile("fence.i" ::: "memory");
+}
+
 static inline void
 cpu_idle()
 {
