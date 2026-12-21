@@ -890,8 +890,9 @@ scheduler(void)
 
     if(found == 0) {
       // nothing to run; stop running on this core until an interrupt.
-      __atomic_store_n(&c->idle, 1, __ATOMIC_RELEASE);
-      __sync_synchronize();
+      // Store-Load Dekker barrier pairs with wakeup_n_idle_cpus().
+      __atomic_store_n(&c->idle, 1, __ATOMIC_RELAXED);
+      __atomic_thread_fence(__ATOMIC_SEQ_CST);
       int any_runnable = 0;
       for(int i = 0; i < NPROC; i++){
         if(READ_ONCE(proc[i].state) == RUNNABLE){
@@ -1019,7 +1020,7 @@ wakeup_n_idle_cpus(int n)
 
   push_off();
   int me = cpuid();
-  __sync_synchronize();
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
   for(int off = 1; off < NCPU && n > 0; off++){
     int i = me + off;
     if(i >= NCPU)
