@@ -2742,6 +2742,46 @@ lazy_copy(char *s)
 }
 
 void
+lazy_copyinstr(char *s)
+{
+  char *p = sbrk(0);
+  if(((uint64)p % PGSIZE) != 0)
+    sbrk(PGSIZE - ((uint64)p % PGSIZE));
+
+  p = sbrk(0);
+  if((uint64)p % PGSIZE != 0){
+    printf("%s: sbrk did not align\n", s);
+    exit(1);
+  }
+
+  if(sbrklazy(2 * PGSIZE) == SBRK_ERROR){
+    printf("%s: sbrklazy failed\n", s);
+    exit(1);
+  }
+  p[4095] = '/';
+  int fd = open(&p[4095], O_RDONLY);
+  if(fd < 0){
+    printf("%s: could not open /\n", s);
+    exit(1);
+  }
+
+  struct stat st;
+  int r = fstat(fd, &st);
+  if(r < 0){
+    printf("%s: could not stat /\n", s);
+    exit(1);
+  }
+
+  if(st.type != T_DIR){
+    printf("%s: / is not T_DIR\n", s);
+    exit(1);
+  }
+
+  close(fd);
+  exit(0);
+}
+
+void
 lazy_sbrk(char *s)
 {
   uint64 limit = (uint64)DEV_DMA_BASE;
@@ -2918,6 +2958,7 @@ struct test {
   {lazy_alloc, "lazy_alloc"},
   {lazy_unmap, "lazy_unmap"},
   {lazy_copy, "lazy_copy"},
+  {lazy_copyinstr, "lazy_copyinstr"},
   {lazy_sbrk, "lazy_sbrk"},
   {unlinkcwd, "unlinkcwd"},
   { 0, 0},
