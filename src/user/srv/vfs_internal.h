@@ -217,10 +217,13 @@ int           fs_write(struct vnode *vp, const void *src, uint off, uint n);
 int           fs_stat(struct vnode *vp, struct stat *st);
 int           fs_trunc(struct vnode *vp);
 struct vnode *fs_lookup(struct vnode *dp, const char *name);
+struct vnode *fs_lookup_ex(struct vnode *dp, const char *name,
+                           int allow_shrink, int *status);
 struct vnode *fs_create(struct vnode *dp, const char *name, short type,
                         short major, short minor, int open_existing);
 int           fs_unlink(struct vnode *dp, const char *name);
 int           fs_link(struct vnode *ip, struct vnode *dp, const char *name);
+int           fs_mount_rpc(struct mount *mnt, struct ipc_reply_msg *rep);
 int           fs_mount_volume(struct mount *mnt);
 int           fs_unmount_volume(struct mount *mnt);
 int           fs_fsck_volume(enum fs_type fstype, uint dev);
@@ -242,8 +245,11 @@ int            d_shrink_mount(struct mount *mnt, int send_forget);
 int            d_subtree_has_mount(const struct dentry *root);
 
 // vfs_mount.c: Mount table & pathname resolution
+uint64         vfs_eff_gen(const struct mount *mnt);
+int            vfs_gen_live(const struct mount *mnt, uint64 gen);
 void           vfs_mark_mount_dead(struct mount *mnt);
 void           vfs_notify_fs_down(enum fs_type fstype);
+int            vfs_recover_mount(enum fs_type fstype);
 int            vfs_remount_root(void);
 int            vfs_mount_root(void);
 struct dentry *vfs_root_dentry(void);

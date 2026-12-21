@@ -8,6 +8,54 @@
 struct mount mtable[NMOUNT];
 static uint64 mount_gen_seq;
 
+struct vfs_recover_ctx {
+  int            active;
+  struct mount  *mnt;
+  uint64         gen;
+};
+
+static struct vfs_recover_ctx recover_ctx;
+
+struct vfs_skel_plan {
+  struct dentry *nodes[NDENTRY];
+  struct vnode *fresh[NDENTRY];
+  short          parent[NDENTRY];
+  uint8          unbacked[NDENTRY];
+  int            count;
+  int            err;
+};
+
+static struct vfs_skel_plan skel_plan;
+static short skel_mark[NDENTRY];
+
+uint64
+vfs_eff_gen(const struct mount *mnt)
+{
+  if(mnt == 0)
+    return 0;
+  if(recover_ctx.active && recover_ctx.mnt == mnt)
+    return recover_ctx.gen;
+  return mnt->gen;
+}
+
+int
+vfs_gen_live(const struct mount *mnt, uint64 gen)
+{
+  if(mnt == 0 || mnt->state == MOUNT_FREE || gen == 0)
+    return 0;
+  if(recover_ctx.active && recover_ctx.mnt == mnt)
+    return mnt->state == MOUNTED && gen == recover_ctx.gen;
+  return !mnt->dead && gen == mnt->gen;
+}
+
+static void
+vfs_recover_clear(void)
+{
+  recover_ctx.active = 0;
+  recover_ctx.mnt = 0;
+  recover_ctx.gen = 0;
+}
+
 static enum fs_type
 vfs_parse_fstype(const char *fstype)
 {
@@ -38,6 +86,184 @@ vfs_notify_fs_down(enum fs_type fstype)
     if(mtable[i].state != MOUNT_FREE && mtable[i].fstype == fstype)
       vfs_mark_mount_dead(&mtable[i]);
   }
+}
+
+static int
+vfs_skel_plan_build(struct mount *mnt, struct dentry *old_root,
+                    struct dentry *new_root, int strict, int allow_shrink,
+                    struct vfs_skel_plan *plan)
+{
+  plan->count = 0;
+  plan->err = 0;
+  for(int i = 0; i < NDENTRY; i++)
+    skel_mark[i] = -1;
+
+  // Mark the ancestor closure of active child mountpoints on this mount.
+  for(int i = 0; i < NDENTRY; i++){
+    struct dentry *d = &dtable[i];
+    if(!d->d_valid || d->d_mnt != mnt || d == old_root || d == new_root ||
+       d->d_sib_pprev == 0 || d->d_mounted == 0 ||
+       d->d_mounted->state == MOUNT_FREE)
+      continue;
+
+    struct dentry *cur = d;
+    int ok = 0;
+    for(int steps = 0; cur != 0 && steps < NDENTRY; steps++){
+      if(cur == old_root){
+        ok = 1;
+        break;
+      }
+      if(!cur->d_valid || cur->d_mnt != mnt || cur->d_sib_pprev == 0)
+        break;
+      cur = cur->d_parent;
+    }
+    if(!ok)
+      continue;
+
+    cur = d;
+    while(cur != 0 && cur != old_root){
+      int idx = (int)(cur - dtable);
+      if(idx < 0 || idx >= NDENTRY || skel_mark[idx] >= 0)
+        break;
+      skel_mark[idx] = 1;
+      cur = cur->d_parent;
+    }
+  }
+
+  // Enqueue skeleton roots (old_root children), then process top-down.
+  for(struct dentry *c = old_root->d_children; c != 0; c = c->d_sib_next){
+    if(!c->d_valid || c->d_mnt != mnt || c->d_sib_pprev == 0)
+      continue;
+    int ci = (int)(c - dtable);
+    if(ci < 0 || ci >= NDENTRY || skel_mark[ci] < 0)
+      continue;
+    if(plan->count >= NDENTRY){
+      plan->err = FS_ERR_NOMEM;
+      return -1;
+    }
+    int ni = plan->count++;
+    plan->nodes[ni] = c;
+    plan->parent[ni] = -1;
+    plan->fresh[ni] = 0;
+    plan->unbacked[ni] = 0;
+  }
+
+  for(int i = 0; i < plan->count; i++){
+    struct dentry *d = plan->nodes[i];
+    struct vnode *par_vp = 0;
+    int par_unbacked = 0;
+    if(plan->parent[i] < 0){
+      par_vp = new_root->d_vnode;
+      par_unbacked = (new_root->d_flags & DFLAGS_UNBACKED) != 0;
+    } else {
+      int pi = plan->parent[i];
+      par_vp = plan->fresh[pi];
+      par_unbacked = plan->unbacked[pi];
+    }
+    plan->fresh[i] = 0;
+    plan->unbacked[i] = 0;
+
+    if(par_unbacked || par_vp == 0 || par_vp->type != T_DIR){
+      plan->unbacked[i] = 1;
+    } else {
+      int st = 0;
+      struct vnode *vp = fs_lookup_ex(par_vp, d->d_name, allow_shrink, &st);
+      if(vp != 0){
+        if(vp->type == T_DIR){
+          plan->fresh[i] = vp;
+        } else {
+          vput(vp);
+          plan->unbacked[i] = 1;
+        }
+      } else if(!strict || st == FS_ERR_NOENT){
+        // Root recovery tolerates WAL rollback of directories by marking the
+        // skeleton unbacked; non-root recovery does the same only for NOENT
+        // and treats I/O, fsck, IPC, and resource errors as fatal.
+        plan->unbacked[i] = 1;
+      } else {
+        plan->err = (st != 0) ? st : -1;
+        return -1;
+      }
+    }
+
+    for(struct dentry *c = d->d_children; c != 0; c = c->d_sib_next){
+      if(!c->d_valid || c->d_mnt != mnt || c->d_sib_pprev == 0)
+        continue;
+      int ci = (int)(c - dtable);
+      if(ci < 0 || ci >= NDENTRY || skel_mark[ci] < 0)
+        continue;
+      if(plan->count >= NDENTRY){
+        plan->err = FS_ERR_NOMEM;
+        return -1;
+      }
+      int ni = plan->count++;
+      plan->nodes[ni] = c;
+      plan->parent[ni] = (short)i;
+      plan->fresh[ni] = 0;
+      plan->unbacked[ni] = 0;
+    }
+  }
+  return 0;
+}
+
+static void
+vfs_skel_plan_release(struct vfs_skel_plan *plan)
+{
+  for(int i = 0; i < plan->count; i++){
+    if(plan->fresh[i] != 0){
+      vput(plan->fresh[i]);
+      plan->fresh[i] = 0;
+    }
+  }
+}
+
+static void
+vfs_skel_plan_commit(struct mount *mnt, struct dentry *old_root,
+                     struct dentry *new_root, uint64 new_gen,
+                     struct vfs_skel_plan *plan)
+{
+  // Iteratively drop all non-mountpoint leaf subtrees on this mount (such as
+  // stale non-root process cwds), leaving only chains that anchor submounts.
+  int dropped;
+  do {
+    dropped = 0;
+    for(int i = 0; i < NDENTRY; i++){
+      struct dentry *d = &dtable[i];
+      if(d->d_valid && d->d_mnt == mnt &&
+         d != old_root && d != new_root &&
+         d->d_sib_pprev != 0 && d->d_children == 0 &&
+         (d->d_mounted == 0 || d->d_mounted->state == MOUNT_FREE)){
+        d_drop_ext(d, 0);
+        dropped = 1;
+      }
+    }
+  } while(dropped);
+
+  while(old_root->d_children != 0)
+    d_reparent(old_root->d_children, new_root);
+
+  for(int i = 0; i < plan->count; i++){
+    struct dentry *cur = plan->nodes[i];
+    struct vnode *old_vp = cur->d_vnode;
+    struct vnode *fresh_vp = plan->fresh[i];
+    plan->fresh[i] = 0;
+
+    if(plan->unbacked[i]){
+      if(fresh_vp != 0)
+        vput(fresh_vp);
+      cur->d_vnode = 0;
+      cur->d_flags |= DFLAGS_UNBACKED;
+    } else {
+      cur->d_vnode = fresh_vp;
+      cur->d_flags &= (uint8)~DFLAGS_UNBACKED;
+    }
+    if(old_vp != 0)
+      vput_ext(old_vp, 0);
+    cur->d_mnt_gen = new_gen;
+  }
+
+  d_drop_ext(old_root, 0);
+  dput_ext(old_root, 0);
 }
 
 static void
@@ -107,6 +333,168 @@ vfs_migrate_root_skeletons(struct mount *root, struct dentry *old_root,
 
   d_drop_ext(old_root, 0);
   dput_ext(old_root, 0);
+}
+
+static void
+vfs_diag_append(char *buf, int cap, int *len, const char *s)
+{
+  while(*s != '\0' && *len + 1 < cap)
+    buf[(*len)++] = *s++;
+  buf[*len] = '\0';
+}
+
+static void
+vfs_diag_append_uint(char *buf, int cap, int *len, uint v)
+{
+  char digits[12];
+  int n = 0;
+  do {
+    digits[n++] = (char)('0' + (v % 10));
+    v /= 10;
+  } while(v != 0);
+  while(n > 0 && *len + 1 < cap)
+    buf[(*len)++] = digits[--n];
+  buf[*len] = '\0';
+}
+
+static void
+vfs_diag_append_int(char *buf, int cap, int *len, int v)
+{
+  if(v < 0 && *len + 1 < cap){
+    buf[(*len)++] = '-';
+    buf[*len] = '\0';
+    v = -v;
+  }
+  vfs_diag_append_uint(buf, cap, len, (uint)v);
+}
+
+static void
+vfs_log_plan_build_failure(enum fs_type fstype, uint dev, int err,
+                           int queued, int fresh)
+{
+  if(vfs_console_cap <= 0)
+    return;
+
+  char buf[160];
+  int len = 0;
+  buf[0] = '\0';
+  vfs_diag_append(buf, (int)sizeof(buf), &len,
+                  "vfsd: recover fail fstype=");
+  if(fstype == FS_EXT2)
+    vfs_diag_append(buf, (int)sizeof(buf), &len, "ext2");
+  else if(fstype == FS_FAT32)
+    vfs_diag_append(buf, (int)sizeof(buf), &len, "fat32");
+  else if(fstype == FS_XV6)
+    vfs_diag_append(buf, (int)sizeof(buf), &len, "xv6");
+  else
+    vfs_diag_append(buf, (int)sizeof(buf), &len, "none");
+  vfs_diag_append(buf, (int)sizeof(buf), &len, " dev=");
+  vfs_diag_append_uint(buf, (int)sizeof(buf), &len, dev);
+  vfs_diag_append(buf, (int)sizeof(buf), &len, " stage=plan_build err=");
+  vfs_diag_append_int(buf, (int)sizeof(buf), &len, err);
+  vfs_diag_append(buf, (int)sizeof(buf), &len, " queued=");
+  vfs_diag_append_int(buf, (int)sizeof(buf), &len, queued);
+  vfs_diag_append(buf, (int)sizeof(buf), &len, " fresh=");
+  vfs_diag_append_int(buf, (int)sizeof(buf), &len, fresh);
+  vfs_diag_append(buf, (int)sizeof(buf), &len, "\n");
+
+  struct ipc_request_msg creq;
+  struct ipc_reply_msg cresp;
+  struct ipc_grant cgrant;
+  memset(&creq, 0, sizeof(creq));
+  memset(&cresp, 0, sizeof(cresp));
+  creq.tag = CONSOLE_OP_WRITE;
+  cgrant.va = (uint64)buf;
+  cgrant.len = (uint64)len;
+  cgrant.flags = IPC_GRANT_R;
+  (void)ipc_call_grant(vfs_console_cap, &creq, &cresp, &cgrant, 1);
+}
+
+static int
+vfs_recover_mount_one(struct mount *mnt)
+{
+  if(mnt == 0 || mnt->state != MOUNTED || !mnt->dead ||
+     mnt->root == 0 || mnt->mountpoint == 0 || mnt->parent_mnt == 0)
+    return -1;
+  if(recover_ctx.active || fs_cap_for(mnt->fstype) < 0)
+    return -1;
+
+  uint64 new_gen = ++mount_gen_seq;
+  if(new_gen == 0)
+    new_gen = ++mount_gen_seq;
+
+  recover_ctx.active = 1;
+  recover_ctx.mnt = mnt;
+  recover_ctx.gen = new_gen;
+
+  struct ipc_reply_msg rep;
+  int rc = fs_mount_rpc(mnt, &rep);
+  if(rc != EIPC_OK || rep.status != 0){
+    int err = (rc != EIPC_OK) ? -1 : rep.status;
+    vfs_recover_clear();
+    return err;
+  }
+
+  struct vnode *rvp = fs_attach(mnt, rep.data[0],
+                                (short)rep.data[1], (short)rep.data[2],
+                                (short)rep.data[3]);
+  struct dentry *new_root = 0;
+  if(rvp != 0){
+    new_root = d_alloc_root(mnt, rvp);
+    vput(rvp);
+  }
+  if(new_root == 0){
+    (void)fs_unmount_volume(mnt);
+    vfs_recover_clear();
+    return -1;
+  }
+
+  if(vfs_skel_plan_build(mnt, mnt->root, new_root, 1, 0, &skel_plan) < 0){
+    int err = skel_plan.err;
+    int queued = skel_plan.count;
+    int fresh = 0;
+    for(int i = 0; i < skel_plan.count; i++){
+      if(skel_plan.fresh[i] != 0)
+        fresh++;
+    }
+    enum fs_type fstype = mnt->fstype;
+    uint dev = mnt->dev;
+    vfs_skel_plan_release(&skel_plan);
+    d_drop_ext(new_root, 0);
+    dput_ext(new_root, 1);
+    (void)fs_unmount_volume(mnt);
+    vfs_recover_clear();
+    vfs_log_plan_build_failure(fstype, dev, err, queued, fresh);
+    return err;
+  }
+
+  // All staging succeeded: commit tree rebinding, then advance generation
+  // and clear dead in one final step.
+  vfs_skel_plan_commit(mnt, mnt->root, new_root, new_gen, &skel_plan);
+  mnt->root = new_root;
+  mnt->gen = new_gen;
+  mnt->dead = 0;
+  mnt->state = MOUNTED;
+  vfs_recover_clear();
+  return 0;
+}
+
+int
+vfs_recover_mount(enum fs_type fstype)
+{
+  if(fstype != FS_EXT2 && fstype != FS_FAT32)
+    return -1;
+
+  int result = 0;
+  for(int i = 1; i < NMOUNT; i++){
+    struct mount *mnt = &mtable[i];
+    if(mnt->state != MOUNTED || !mnt->dead || mnt->fstype != fstype)
+      continue;
+    int rc = vfs_recover_mount_one(mnt);
+    if(rc < 0)
+      result = rc;
+  }
+  return result;
 }
 
 int

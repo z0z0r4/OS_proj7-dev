@@ -19,10 +19,7 @@ int
 vp_is_live(const struct vnode *vp)
 {
   return vp != 0 && vp->mnt != 0 &&
-         vp->mnt->state != MOUNT_FREE &&
-         !vp->mnt->dead &&
-         vp->mnt_gen != 0 &&
-         vp->mnt_gen == vp->mnt->gen;
+         vfs_gen_live(vp->mnt, vp->mnt_gen);
 }
 
 static void
@@ -47,14 +44,15 @@ fs_forget_raw(enum fs_type fstype, uint64 inum, uint64 nlookup)
 struct vnode *
 vget(struct mount *mnt, uint64 inum)
 {
-  if(mnt == 0 || mnt->gen == 0)
+  uint64 gen = vfs_eff_gen(mnt);
+  if(mnt == 0 || gen == 0)
     return 0;
 
   struct vnode *empty = 0;
   for(int i = 0; i < NVNODE; i++){
     struct vnode *vp = &vtable[i];
     if(vp->ref > 0 && vp->valid &&
-       vp->mnt == mnt && vp->mnt_gen == mnt->gen &&
+       vp->mnt == mnt && vp->mnt_gen == gen &&
        vp->dev == mnt->dev && vp->inum == inum){
       vp->ref++;
       return vp;
@@ -70,7 +68,7 @@ vget(struct mount *mnt, uint64 inum)
   empty->inum = inum;
   empty->ref = 1;
   empty->mnt = mnt;
-  empty->mnt_gen = mnt->gen;
+  empty->mnt_gen = gen;
   return empty;
 }
 
@@ -339,8 +337,10 @@ fs_trunc(struct vnode *vp)
 }
 
 struct vnode *
-fs_lookup(struct vnode *dp, const char *name)
+fs_lookup_ex(struct vnode *dp, const char *name, int allow_shrink, int *status)
 {
+  if(status != 0)
+    *status = FS_ERR_INVAL;
   uint32 nlen = fs_namelen(name);
   if(dp == 0 || dp->mnt == 0 || nlen == 0)
     return 0;
@@ -358,15 +358,31 @@ fs_lookup(struct vnode *dp, const char *name)
   g.flags = IPC_GRANT_R;
 
   int st = fs_dispatch(dp, &req, &rep, &g, 1);
-  if(st == FS_ERR_NOMEM && d_shrink_mount(mnt, 1) > 0){
+  if(st == FS_ERR_NOMEM && allow_shrink && d_shrink_mount(mnt, 1) > 0){
     memset(&rep, 0, sizeof(rep));
     st = fs_dispatch(dp, &req, &rep, &g, 1);
   }
-  if(st != 0)
+  if(st != 0){
+    if(status != 0)
+      *status = st;
     return 0;
+  }
 
-  return fs_attach(mnt, rep.data[0],
-                   (short)rep.data[1], (short)rep.data[2], (short)rep.data[3]);
+  struct vnode *vp = fs_attach(mnt, rep.data[0],
+                               (short)rep.data[1], (short)rep.data[2],
+                               (short)rep.data[3]);
+  if(status != 0)
+    *status = (vp != 0) ? 0 : FS_ERR_NOMEM;
+  return vp;
+}
+
+struct vnode *
+fs_lookup(struct vnode *dp, const char *name)
+{
+  int st = 0;
+  struct vnode *vp = fs_lookup_ex(dp, name, 1, &st);
+  (void)st;
+  return vp;
 }
 
 struct vnode *
@@ -470,20 +486,29 @@ fs_link(struct vnode *ip, struct vnode *dp, const char *name)
 }
 
 int
-fs_mount_volume(struct mount *mnt)
+fs_mount_rpc(struct mount *mnt, struct ipc_reply_msg *rep)
 {
   int cap = fs_cap_for(mnt->fstype);
-  if(cap < 0 || mnt->root != 0)
+  if(cap < 0 || rep == 0)
     return -1;
 
   struct ipc_request_msg req;
-  struct ipc_reply_msg rep;
   memset(&req, 0, sizeof(req));
-  memset(&rep, 0, sizeof(rep));
+  memset(rep, 0, sizeof(*rep));
   req.tag = FS_OP_MOUNT;
   req.data[0] = (uint64)mnt->dev;
 
-  if(ipc_call(cap, &req, &rep) != EIPC_OK || rep.status != 0)
+  return ipc_call(cap, &req, rep);
+}
+
+int
+fs_mount_volume(struct mount *mnt)
+{
+  if(mnt->root != 0)
+    return -1;
+
+  struct ipc_reply_msg rep;
+  if(fs_mount_rpc(mnt, &rep) != EIPC_OK || rep.status != 0)
     return -1;
 
   struct vnode *rvp = fs_attach(mnt, rep.data[0],

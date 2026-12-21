@@ -54,9 +54,7 @@ d_name_eq(enum fs_type fstype, const char *a, const char *b, uint len)
 static int
 d_mount_live(const struct dentry *d)
 {
-  const struct mount *mnt = d->d_mnt;
-  return mnt != 0 && mnt->state != MOUNT_FREE &&
-         !mnt->dead && d->d_mnt_gen == mnt->gen;
+  return d->d_mnt != 0 && vfs_gen_live(d->d_mnt, d->d_mnt_gen);
 }
 
 static void
@@ -277,7 +275,7 @@ d_alloc_root(struct mount *mnt, struct vnode *root_vp)
   d->d_flags = DFLAGS_ROOT;
   d->d_ref = 1;
   d->d_mnt = mnt;
-  d->d_mnt_gen = mnt->gen;
+  d->d_mnt_gen = vfs_eff_gen(mnt);
   d->d_vnode = vdup(root_vp);
   d->d_parent = d;
   d->d_name[0] = '/';
@@ -341,7 +339,7 @@ d_add(struct dentry *parent, const char *name, uint len, struct vnode *vp)
   d->d_flags = 0;
   d->d_ref = 1;
   d->d_mnt = parent->d_mnt;
-  d->d_mnt_gen = parent->d_mnt->gen;
+  d->d_mnt_gen = vfs_eff_gen(parent->d_mnt);
   d->d_vnode = vdup(vp);
   memmove(d->d_name, name, len);
   d->d_name[len] = '\0';
