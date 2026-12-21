@@ -12,8 +12,8 @@
 #include "defs.h"
 #include "proc.h"
 
-volatile int panicking = 0; // printing a panic message
-volatile int panicked = 0; // spinning forever at end of a panic
+int panicking = 0; // printing a panic message
+int panicked = 0; // spinning forever at end of a panic
 
 // lock to avoid interleaving concurrent printf's.
 static struct {
@@ -25,7 +25,7 @@ static char digits[] = "0123456789abcdef";
 static void
 pr_putc(int c)
 {
-  if(panicked){
+  if(__atomic_load_n(&panicked, __ATOMIC_ACQUIRE)){
     for(;;)
       ;
   }
@@ -74,7 +74,7 @@ printf(char *fmt, ...)
   int i, cx, c0, c1, c2;
   char *s;
 
-  if(panicking == 0)
+  if(__atomic_load_n(&panicking, __ATOMIC_ACQUIRE) == 0)
     acquire(&pr.lock);
 
   va_start(ap, fmt);
@@ -134,7 +134,7 @@ printf(char *fmt, ...)
   }
   va_end(ap);
 
-  if(panicking == 0)
+  if(__atomic_load_n(&panicking, __ATOMIC_ACQUIRE) == 0)
     release(&pr.lock);
 
   return 0;
@@ -144,12 +144,10 @@ void
 panic(char *s)
 {
   intr_off();
-  panicking = 1;
-  __sync_synchronize();
+  __atomic_store_n(&panicking, 1, __ATOMIC_RELEASE);
   printf("panic: ");
   printf("%s\n", s);
-  panicked = 1; // freeze uart output from other CPUs
-  __sync_synchronize();
+  __atomic_store_n(&panicked, 1, __ATOMIC_RELEASE); // freeze uart output from other CPUs
   for(;;)
     ;
 }
