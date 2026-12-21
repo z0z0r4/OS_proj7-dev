@@ -318,7 +318,7 @@ growproc(int n)
   sz = p->sz;
   if(n > 0){
     uint64 inc = (uint64)n;
-    if(sz + inc < sz || sz + inc >= DEV_DMA_BASE)
+    if(sz + inc < sz || sz + inc > DEV_DMA_BASE)
       return -1;
     if((sz = uvmalloc(p->pagetable, sz, sz + inc, PTE_W | PTE_NX)) == 0) {
       return -1;

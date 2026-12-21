@@ -2651,6 +2651,81 @@ lazy_copy(char *s)
   exit(0);
 }
 
+void
+lazy_sbrk(char *s)
+{
+  uint64 limit = (uint64)DEV_DMA_BASE;
+  char *p = sbrk(0);
+
+  if(limit <= (1ULL << 39)){
+    // On 39-bit VA (RISC-V Sv39), step all the way up to DEV_DMA_BASE and
+    // verify the last valid page is usable while growing past it fails.
+    while((uint64)p < limit - (1UL << 30)){
+      p = sbrklazy(1 << 30);
+      if(p == SBRK_ERROR){
+        printf("%s: sbrklazy(%d) failed\n", s, 1 << 30);
+        exit(1);
+      }
+      p = sbrklazy(0);
+    }
+
+    int n = (int)(limit - PGSIZE - (uint64)p);
+    char *p1 = sbrklazy(n);
+    if(p1 == SBRK_ERROR || p1 != p){
+      printf("%s: sbrklazy(%d) returned %p, expected %p\n", s, n, p1, p);
+      exit(1);
+    }
+
+    p = sbrk(PGSIZE);
+    if(p == SBRK_ERROR || (uint64)p != limit - PGSIZE){
+      printf("%s: sbrk(%d) returned %p, expected %p\n",
+             s, PGSIZE, p, (void *)(limit - PGSIZE));
+      exit(1);
+    }
+
+    p[0] = 1;
+    if(p[1] != 0){
+      printf("%s: sbrk() returned non-zero-filled memory\n", s);
+      exit(1);
+    }
+
+    p = sbrk(1);
+    if(p != SBRK_ERROR){
+      printf("%s: sbrk(1) returned %p, expected error\n", s, p);
+      exit(1);
+    }
+
+    p = sbrklazy(1);
+    if(p != SBRK_ERROR){
+      printf("%s: sbrklazy(1) returned %p, expected error\n", s, p);
+      exit(1);
+    }
+  } else {
+    // On wide VA spaces (e.g. LoongArch 48-bit), stepping by 1 GiB to MAXVA
+    // would require 131K syscalls; exercise multi-GiB sparse lazy allocation,
+    // top-page allocation, and sparse-unmap teardown on exit instead.
+    for(int i = 0; i < 16; i++){
+      char *r = sbrklazy(1 << 30);
+      if(r == SBRK_ERROR){
+        printf("%s: sbrklazy(%d) failed at step %d\n", s, 1 << 30, i);
+        exit(1);
+      }
+    }
+    p = sbrk(PGSIZE);
+    if(p == SBRK_ERROR){
+      printf("%s: sbrk(%d) failed\n", s, PGSIZE);
+      exit(1);
+    }
+    p[0] = 1;
+    if(p[1] != 0){
+      printf("%s: sbrk() returned non-zero-filled memory\n", s);
+      exit(1);
+    }
+  }
+
+  exit(0);
+}
+
 struct test {
   void (*f)(char *);
   char *s;
@@ -2717,6 +2792,7 @@ struct test {
   {lazy_alloc, "lazy_alloc"},
   {lazy_unmap, "lazy_unmap"},
   {lazy_copy, "lazy_copy"},
+  {lazy_sbrk, "lazy_sbrk"},
   { 0, 0},
 };
 

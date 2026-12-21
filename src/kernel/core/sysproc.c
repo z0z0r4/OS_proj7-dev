@@ -57,7 +57,7 @@ sys_sbrk(void)
     // Lazily allocate memory for this process: increase its memory
     // size but don't allocate memory. If the processes uses the
     // memory, vmfault() will allocate it.
-    if(addr + n < addr || addr + n >= DEV_DMA_BASE)
+    if(addr + n < addr || addr + n > DEV_DMA_BASE)
       return -1;
     myproc()->sz += n;
   }
