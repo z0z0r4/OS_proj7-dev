@@ -960,10 +960,9 @@ forkret(void)
   // Still holding p->lock from scheduler.
   release(&p->lock);
 
-  if (first) {
-    first = 0;
+  if (__atomic_load_n(&first, __ATOMIC_ACQUIRE)) {
     // ensure other cores see first=0.
-    __sync_synchronize();
+    __atomic_store_n(&first, 0, __ATOMIC_RELEASE);
 
     // Bootstrap PID 1 directly from the in-memory initramfs archive.
     p->trapframe->a0 = kexec("/boot/init", (char *[]){ "/init", 0 }, 0);

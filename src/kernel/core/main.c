@@ -4,7 +4,7 @@
 #include "riscv.h"
 #include "defs.h"
 
-volatile static int started = 0;
+static int started = 0;
 
 // start() jumps here in supervisor mode on all CPUs.
 void
@@ -30,13 +30,11 @@ main()
     hal_intr_inithart();
     initramfsinit(); // read-only in-memory cpio boot archive
     userinit();      // first user process
-    __sync_synchronize();
-    started = 1;
+    __atomic_store_n(&started, 1, __ATOMIC_RELEASE);
     hal_boot_secondary();
   } else {
-    while(started == 0)
+    while(__atomic_load_n(&started, __ATOMIC_ACQUIRE) == 0)
       ;
-    __sync_synchronize();
     printf("hart %d starting\n", cpuid());
     kvminithart();    // turn on paging
     trapinithart();   // install kernel trap vector
