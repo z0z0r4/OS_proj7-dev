@@ -999,6 +999,11 @@ do_ipc_send(struct proc *self, struct ipc_endpoint *ep, uint64 badge,
     release(&ep->lock);
     return EIPC_TOPO;
   }
+  // Reject self-call: the sole receiver cannot block in send/call on itself.
+  if(ep->receiver == self){
+    release(&ep->lock);
+    return EIPC_BUSY;
+  }
 
   // Fast path for one-way ipc_send (does not consume a server reply slot).
   if(!is_call){
