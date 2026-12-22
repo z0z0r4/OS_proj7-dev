@@ -34,11 +34,49 @@ list_insert_tail(struct bbuf *head, struct bbuf *b)
   head->prev = b;
 }
 
+static inline uint
+bcache_hash(uint64 blockno)
+{
+  return (uint)((blockno ^ (blockno >> 7)) & (BCACHE_HASH_BUCKETS - 1U));
+}
+
+static void
+hash_insert(struct bcache *bc, struct bbuf *b)
+{
+  if(b->in_hash)
+    return;
+  uint h = bcache_hash(b->blockno);
+  b->hnext = bc->buckets[h];
+  bc->buckets[h] = b;
+  b->in_hash = 1;
+}
+
+static void
+hash_remove(struct bcache *bc, struct bbuf *b)
+{
+  if(!b->in_hash)
+    return;
+  uint h = bcache_hash(b->blockno);
+  struct bbuf **pp = &bc->buckets[h];
+  while(*pp != 0){
+    if(*pp == b){
+      *pp = b->hnext;
+      b->hnext = 0;
+      b->in_hash = 0;
+      return;
+    }
+    pp = &(*pp)->hnext;
+  }
+  b->hnext = 0;
+  b->in_hash = 0;
+}
+
 static struct bbuf *
 find_resident(struct bcache *bc, uint64 blockno)
 {
-  for(struct bbuf *b = bc->head.next; b != &bc->head; b = b->next){
-    if((b->valid || b->dirty || b->refcnt > 0) && b->blockno == blockno)
+  uint h = bcache_hash(blockno);
+  for(struct bbuf *b = bc->buckets[h]; b != 0; b = b->hnext){
+    if(b->blockno == blockno)
       return b;
   }
   return 0;
@@ -169,10 +207,12 @@ bcache_get(struct bcache *bc, uint64 blockno)
         b->dirty = 0;
         bc->writes++;
       }
+      hash_remove(bc, b);
       b->blockno = blockno;
       b->valid = 0;
       b->dirty = 0;
       b->refcnt = 1;
+      hash_insert(bc, b);
       return b;
     }
   }
@@ -315,8 +355,11 @@ bcache_write_contig(struct bcache *bc, uint64 start_blk,
     if(bcache_do_io_batch(bc, blk, run, payload, 1) < 0){
       for(uint k = 0; k < run; k++){
         struct bbuf *b = find_resident(bc, blk + k);
-        if(b != 0)
+        if(b != 0){
           b->valid = 0;
+          if(!b->dirty && b->refcnt == 0)
+            hash_remove(bc, b);
+        }
       }
       return -1;
     }
@@ -345,10 +388,12 @@ bcache_relse(struct bcache *bc, struct bbuf *b)
   b->refcnt--;
   if(b->refcnt == 0){
     list_unlink(b);
-    if(b->valid)
+    if(b->valid || b->dirty){
       list_insert_head(&bc->head, b);
-    else
+    } else {
+      hash_remove(bc, b);
       list_insert_tail(&bc->head, b);
+    }
   }
 }
 
@@ -454,9 +499,12 @@ bcache_invalidate(struct bcache *bc)
       return -1;
   }
 
+  memset(bc->buckets, 0, sizeof(bc->buckets));
   for(uint i = 0; i < bc->nbufs; i++){
     bc->bufs[i].valid = 0;
     bc->bufs[i].dirty = 0;
+    bc->bufs[i].in_hash = 0;
+    bc->bufs[i].hnext = 0;
     bc->bufs[i].blockno = 0;
   }
   return 0;
