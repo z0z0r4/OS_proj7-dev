@@ -1,139 +1,151 @@
-# xv6 Dual-Architecture Microkernel (`OS_proj7-dev`)
+<div align="center">
 
-面向 **RISC-V 64**（Sv39 / PLIC / VirtIO-MMIO）与 **LoongArch64**（4 级页表 / LS7A APIC + EXTIOI / VirtIO-PCI）双架构的 xv6 纯机制微内核操作系统项目，在用户态独立服务进程中支持 **xv6fs（含 WAL 日志）**、**ext2** 与 **FAT32（含 LFN）** 三种文件系统。内核已彻底清零文件系统、VFS、块缓存与常规外设驱动，由 7 个用户态常驻服务（`uartd` / `consoled` / `virtio_diskd` / `xv6fsd` / `ext2d` / `fat32d` / `vfsd`）配合能力化 IPC、双架构硬件级 DMA 静默与 `/boot/init` 运行期监管自愈提供完整 POSIX 文件系统语义与故障隔离能力。
+# AI 辅助的 xv6 微内核化重构
 
-## 目录结构
+面向 **RISC-V 64** 与 **LoongArch64** 双架构的 xv6 纯机制微内核操作系统
 
-```text
-.
-├── src/                  # 操作系统核心源码、用户态服务与工具、镜像制作工具与崩溃恢复脚本
-│   ├── kernel/           # 纯机制微内核模块化源码（include/、core/、ipc/、mm/、dev/、arch/{riscv,loongarch}/）
-│   ├── abi/              # 跨层平台无关协议头（blk/console/exec/fs/proc_hook/uart/vfs）
-│   ├── include/          # 共享文件系统/FD 类型与配额头文件
-│   ├── user/             # 用户态运行时库（lib/）、核心常驻服务（srv/）、命令行工具（bin/）与测试集（tests/）
-│   ├── mkfs/             # xv6fs (mkfs)、FAT32 (mkfat32) 与 initramfs (mkcpio.py) 镜像生成工具
-│   ├── Makefile          # 双架构内核、initramfs、用户程序与复合磁盘镜像构建脚本
-│   └── test-xv6.py       # 自动化 QEMU 驱动与 WAL 崩溃恢复测试脚本
-├── tests/                # 12 套双架构自动化 QEMU 测试套件与通用判分器
-│   ├── runner/           # 通用 QEMU 串口交互与断言运行器 (run_qemu_case.py)
-│   ├── check_env.sh      # 宿主工具链与 QEMU 环境自检脚本
-│   ├── run_all.sh        # 双架构常规测试套件串联回归脚本
-│   └── full_usertests.sh # 单架构完整 usertests（含慢速压测）回归脚本
-├── docs/                 # 架构设计、基线审计与工程约束文档
-│   ├── architecture/     # 双架构微内核总体架构、IPC/能力 ABI 与故障恢复契约
-│   ├── baseline/         # 原始基线缺陷清单 (bugs.md) 与工程陷阱手册 (traps.md)
-│   ├── AI_prompts/       # 关键工程提示词归档
-│   └── official/         # 赛事章程与赛题技术文档
-├── .github/              # GitHub Actions 双架构 CI 工作流与静态仓库检查脚本
-├── Dockerfile            # 预装双架构交叉工具链与 QEMU 8.2+ 的参考开发镜像
-├── Makefile              # 顶层双架构测试准备、运行与全量验证入口
-└── AGENTS.md             # 仓库级开发规范与分层验证约束
-```
+<p>
+  <a href="docs/architecture/README.md"><img src="https://img.shields.io/badge/平台-RISC--V%2064%20%C2%B7%20LoongArch64-2563EB" alt="平台" /></a>
+  <a href="docs/architecture/README.md"><img src="https://img.shields.io/badge/文件系统-xv6fs%20%C2%B7%20ext2%20%C2%B7%20FAT32-0F766E" alt="文件系统" /></a>
+  <a href="docs/architecture/README.md"><img src="https://img.shields.io/badge/架构-纯机制微内核-D97706" alt="架构" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/开源协议-BSD--2--Clause-475569" alt="开源协议" /></a>
+</p>
 
-## 环境准备
+[项目简介](#项目简介) · [系统架构](#系统架构) · [故障自愈](#故障隔离与自愈) · [性能基准](#双架构性能概览) · [快速开始](#快速开始) · [文档导航](#文档导航)
 
-### 1. 本地环境检查
+</div>
 
-项目依赖 `make`、`gcc`、`python3`、`perl`、`e2fsprogs`（`mkfs.ext2` / `debugfs`）、RISC-V 与 LoongArch64 交叉工具链以及 QEMU（`>= 7.2`，LoongArch64 推荐 `>= 8.2`）。运行环境自检脚本核对依赖：
+---
+
+## 项目简介
+
+本项目参加 **2026 年全国大学生计算机系统能力大赛操作系统设计赛（中西部与华南区域赛）**，赛题为 **AI 辅助的 xv6 微内核化重构**（`OS_proj7-dev`）。
+
+项目基于 MIT `xv6-riscv rev5` 与 2026 北航扩展版基线（`xv6-vfs-hal`），将文件系统、VFS、块缓存与常规外设驱动彻底迁出内核态，在保持双架构与三文件系统完整兼容的同时，实现了进程级故障隔离、运行期崩溃自愈与显著的性能提升。
+
+## 核心亮点
+
+- **彻底的微内核化拆分**：文件系统、VFS、块缓存与常规驱动全部移入用户态，内核仅保留进程调度、虚存管理、纯 IPC 传输与受控设备映射；内核代码段精简 **15%**、源码减少 **23.6%**，自动化符号门禁确保内核零残留。
+- **进程级故障隔离与运行期自愈**：7 个常驻服务运行在各自独立的地址空间内，任一服务崩溃均不影响内核与无关业务；监管进程从只读内存镜像原位重启故障服务，并自动完成卷重挂、日志重放、脏位修复与崩溃循环熔断。
+- **超越宏内核基线的端到端性能**：通过双架构写时复制（COW）、同步 IPC 本地核直递与系统调用合并、各文件系统独立块缓存以及 16 KiB 批量 I/O，在保持完整隔离边界的同时，双架构文件读写与综合回归较重构前宏内核基线提速 **2.3×–5.5×**。
+- **从死锁到野 DMA 的系统级安全边界**：基于最小权限能力令牌与严格单向服务拓扑，在内核态直接截断跨服务循环死锁；无 IOMMU 环境下，驱动异常退出时由双架构硬件确认 DMA 停机后再回收物理页，块驱动按不可伪造卷标识防止分区越界访问。
+- **双架构对称支持与高覆盖回归**：同一套架构与服务栈原生运行于 **RISC-V 64** 与 **LoongArch64**，完整支持 **xv6fs（日志恢复）**、**ext2** 与 **FAT32（长文件名）**，28 项双架构并发回归套件与完整 `usertests` 全部通过。
+
+---
+
+## 系统架构
+
+系统通过只读内存镜像嵌入 8 个核心服务程序（`init` 与 7 个常驻服务），构成严格单向依赖的分层拓扑：同步调用严格下行，异步就绪事件仅以非阻塞通知向上传递，从结构上杜绝循环阻塞。
+
+![微内核分层与服务拓扑](docs/assets/architecture.svg)
+
+> 各服务详细职责、IPC 能力状态机、抽象 ELF 流装载与双架构硬件抽象设计，见 **[系统架构文档](docs/architecture/README.md)**。
+
+---
+
+## 故障隔离与自愈
+
+当任一常驻服务发生异常退出时，内核立即隔离故障并完成硬件与 DMA 静默清理，监管进程随后从只读内存镜像原位拉起新实例并恢复业务状态；若服务在短时间内反复崩溃，则自动触发退避熔断。
+
+![服务故障隔离与自愈流程](docs/assets/fault-recovery.svg)
+
+---
+
+## 双架构性能概览
+
+在相同宿主机与 QEMU 11.1.3（3 核）环境下，对比重构前宏内核基线与当前纯微内核的端到端耗时：无论是三类文件系统的顺序读写，还是覆盖进程/虚存/管道/文件的 `usertests -q` 综合负载，微内核在 RISC-V 64 与 LoongArch64 均较重构前基线取得明显领先。
+
+![双架构量化性能对比](docs/assets/benchmark.svg)
+
+> 完整测试环境、静态体量对比、guest ticks 明细、IPC 与服务自愈专项耗时及复现步骤，见 **[双架构量化性能基准报告](docs/benchmark.md)**。
+
+---
+
+## 快速开始
+
+### 1. 环境准备
+
+本地开发可通过自检脚本核对双架构交叉工具链与 QEMU（`>= 7.2`，LoongArch64 推荐 `>= 8.2`），或直接使用预装全部依赖的 [`Dockerfile`](Dockerfile)：
 
 ```bash
+# 本地环境检查
 bash tests/check_env.sh
-```
 
-### 2. Docker 参考环境
-
-仓库根目录提供基于 Ubuntu 24.04 的 [`Dockerfile`](Dockerfile)，内置完整双架构交叉编译工具链与 QEMU：
-
-```bash
+# 或使用 Docker 开箱即用环境
 docker build -t xv6-microkernel .
 docker run --rm -it xv6-microkernel
 ```
 
-## 双架构构建与运行
+### 2. 双架构构建与交互运行
 
-> 编译产物按架构隔离输出至根目录 `build/riscv/` 与 `build/loongarch/`（含 `kernel/kernel`、`user/` 与 `fs.img`），双架构互不覆盖。`make -C src ARCH=<arch> kernel/kernel` 与 `fs.img` 仍保留兼容入口目标。
-
-### RISC-V 64（默认）
+编译产物按架构隔离输出至 `build/riscv/` 与 `build/loongarch/`，启动 QEMU 后按 `Ctrl-A X` 退出：
 
 ```bash
-# 编译内核与复合磁盘镜像（xv6fs + ext2 + FAT32）
+# RISC-V 64（默认）
 make -C src ARCH=riscv kernel/kernel fs.img
-
-# 启动 3 核 QEMU 交互终端（按 Ctrl-A X 退出）
 make -C src ARCH=riscv CPUS=3 qemu
-```
 
-### LoongArch64
-
-```bash
-# 编译内核与复合磁盘镜像
+# LoongArch64
 make -C src ARCH=loongarch kernel/kernel fs.img
-
-# 启动 3 核 QEMU 交互终端（按 Ctrl-A X 退出）
 make -C src ARCH=loongarch CPUS=3 qemu
 ```
 
-## 验证与测试
+进入 xv6 shell 后，可直接体验多文件系统挂载、离线一致性检查与全服务崩溃自愈：
 
-### 1. 静态仓库检查
-
-校验 Markdown 相对链接、禁止追踪的构建产物/敏感文件及内核隔离规则：
-
-```bash
-python3 .github/scripts/check_repo.py
+```sh
+mkdir /mnt
+mount ext2 /mnt
+ls /mnt
+umount /mnt
+fsck ext2
+svcrecovertest
 ```
 
-### 2. 定向 QEMU 测试套件
-
-顶层 [`Makefile`](Makefile) 为每个测试套件提供 RISC-V 与 LoongArch64 两套目标（LoongArch64 以 `loongarch_` 为前缀，基线快速回归为 `test_baseline` / `loongarch_baseline`）：
-
-| 套件目标（RISC-V） | 套件目标（LoongArch64） | 覆盖范围 |
-| :--- | :--- | :--- |
-| `test_baseline` | `loongarch_baseline` | `usertests -q` 快速基线回归 |
-| `public_vfs` | `loongarch_public_vfs` | 跨文件系统 VFS 公共接口测试 |
-| `ext2` | `loongarch_ext2` | ext2 挂载、读写、覆盖与删除 |
-| `fat32` | `loongarch_fat32` | FAT32 8.3 / LFN 创建、读写与删除 |
-| `error` | `loongarch_error` | VFS 非法参数与错误路径稳定性 |
-| `semantics` | `loongarch_semantics` | 挂载父目录、`..` 与链接语义 |
-| `persist` | `loongarch_persist` | 跨重启 ext2 / FAT32 数据持久化 |
-| `smp` | `loongarch_smp` | 多核并发 I/O 与卸载压测 |
-| `mount_lifecycle` | `loongarch_mount_lifecycle` | 挂载/卸载生命周期边界 |
-| `remount_io` | `loongarch_remount_io` | 反复重挂载 I/O 一致性 |
-| `mount_storm` | `loongarch_mount_storm` | 高频挂载/卸载风暴压测 |
-| `microkernel` | `loongarch_microkernel` | IPC/能力、FD/终端、bcache 与服务崩溃自愈回归 |
-
-示例（准备镜像并运行单套测试）：
+### 3. 自动化回归验证
 
 ```bash
-make public_vfs && make run
-make loongarch_public_vfs && make run
+python3 .github/scripts/check_repo.py          # 静态链接、ABI 纯洁性与内核符号门禁
+make test-parallel SUITES="microkernel fsck"   # 并发运行指定双架构套件
+make verify-all                                # 全量 28 项双架构并发回归
 ```
 
-### 3. 全量双架构回归与崩溃恢复
+> 全部 14 类（28 项）测试套件说明、单架构调试与完整慢速 `usertests` 用法，见 **[测试与验证指南](tests/README.md)**。
 
-```bash
-# 全量双架构回归（环境检查 + 24 项 QEMU 套件 + 双架构完整 usertests）
-make verify-all
+---
 
-# WAL 日志与孤儿 inode 崩溃恢复测试
-(cd src && ARCH=riscv python3 test-xv6.py crash)
-(cd src && ARCH=loongarch python3 test-xv6.py crash)
+## 仓库结构
+
+```text
+.
+├── src/
+│   ├── kernel/         # 纯机制微内核（core/ ipc/ mm/ dev/ include/ arch/{riscv,loongarch}/）
+│   ├── abi/            # 平台无关跨层协议头（blk / console / exec / fs / proc_hook / uart / vfs）
+│   ├── include/        # 用户态共享文件系统与 FD 头文件
+│   ├── user/           # 运行时库（lib/）、核心服务（srv/）、命令工具（bin/）与测例（tests/）
+│   └── mkfs/           # xv6fs / FAT32 / initramfs 镜像打包工具
+├── tests/              # 13 套双架构 QEMU 套件、并发调度器（runner/）与测试指南
+├── docs/               # 架构设计、性能基准、基线审计、矢量图示、AI 提示词与合规说明
+├── .github/            # 双架构 CI 工作流与静态门禁（check_repo.py）
+├── Dockerfile          # Ubuntu 24.04 双架构参考开发镜像
+└── Makefile            # 顶层双架构并发测试与全量验证入口
 ```
 
-## 核心文档索引
+## 文档导航
 
-- **架构设计**：[`docs/architecture/README.md`](docs/architecture/README.md) — 双架构纯机制微内核服务拓扑、IPC/能力与 DMA 隔离、运行期服务监管自愈及演进方向
-- **基线审计与工程陷阱**：[`docs/baseline/README.md`](docs/baseline/README.md) — 原始基线缺陷清单（[`bugs.md`](docs/baseline/bugs.md)）与重构陷阱手册（[`traps.md`](docs/baseline/traps.md)）
-- **开源合规与来源说明**：[`docs/compliance.md`](docs/compliance.md) — 开源协议体系、基线仓库锚点与逐文件第三方源码来源清单
-- **开发与验证规范**：[`AGENTS.md`](AGENTS.md) — 分层验证矩阵、仓库不变量与安全边界
+| 文档                                    | 内容说明                                                                                               |
+|:------------------------------------- |:-------------------------------------------------------------------------------------------------- |
+| [系统架构设计](docs/architecture/README.md) | 微内核分层拓扑、能力化 IPC、硬件 DMA 静默、服务监管自愈与演进方向                                                              |
+| [量化性能基准](docs/benchmark.md)           | 双架构宏内核 vs 微内核端到端性能数据、内核体量对比与复现步骤                                                                   |
+| [测试与验证指南](tests/README.md)            | 28 项双架构测试套件说明、并发运行参数与静态门禁                                                                          |
+| [基线审计与陷阱](docs/baseline/README.md)    | 原始基线 57 项缺陷闭环（[`bugs.md`](docs/baseline/bugs.md)）与 21 项双架构陷阱（[`traps.md`](docs/baseline/traps.md)） |
+| [AI 提示词归档](docs/AI_prompts/README.md) | 关键架构取舍、复杂排障与构建改造的原始提示词记录                                                                           |
+| [开发与协作规范](AGENTS.md)                  | 分层验证契约、仓库不变量与安全边界                                                                                  |
+| [开源合规清单](docs/compliance.md)          | 开源协议体系、上游基线锚点与逐文件第三方源码来源                                                                           |
 
-## 开源许可证与第三方源码合规
+---
 
-- **项目代码许可证**：本队（`OS_proj7-dev` / `xv6-microkernel`）及 2026 北航扩展版基线（`xv6-vfs-hal`）新增代码采用 **BSD-2-Clause License**（见 [`LICENSE`](LICENSE) 与 [`LICENSES/BSD-2-Clause.txt`](LICENSES/BSD-2-Clause.txt)）。
-- **上游与第三方源码**：
-  - 核心操作系统基础源自 MIT **xv6-riscv rev5**（[MIT License](src/LICENSE)）；`src/user/tests/cowtest.c` 衍生自 MIT xv6-riscv labs；
-  - 扩展 VFS / ext2 / FAT32 / 双架构 HAL 与测试框架基于 2026 北航扩展版 **"颜值爆表"团队 `xv6-vfs-hal`**（<https://gitlab.eduxiji.net/educg-group-48534-3136859/T2026100069911110-2748>，`BSD-2-Clause`）；
-  - LoongArch64 移植底层参考 **`xv6-loongarch-exp`**（<https://github.com/SKT-CPUOS/xv6-loongarch-exp>，`MIT` / xv6 衍生）；
-  - 赛题官方 VFS 测试用例（`src/user/tests/test1.c`、`src/user/tests/test2.c`、`src/tests/hello.c`、`src/tests/cmds.sh`）源自 **`yanjun-wen/xv6-extend-vfs`**（<https://github.com/yanjun-wen/xv6-extend-vfs>，`GPL-3.0-only`，见 [`LICENSES/GPL-3.0-only.txt`](LICENSES/GPL-3.0-only.txt) 与 [`tests/VFS_TESTS_PIN.txt`](tests/VFS_TESTS_PIN.txt)）。
-- **文档许可证**：本仓库自撰技术与设计文档遵循 **CC-BY-SA 4.0**（见 [`LICENSES/CC-BY-SA-4.0.txt`](LICENSES/CC-BY-SA-4.0.txt)）；`docs/official/` 下赛事官方文件版权归大赛组委会所有。
-- 详细声明与逐文件清单见 [`NOTICE`](NOTICE) 与 [`docs/compliance.md`](docs/compliance.md)。
+## 许可证与合规说明
+
+原始 MIT `xv6-riscv rev5` 源码保留 MIT License（见 [`src/LICENSE`](src/LICENSE)）；本队（`OS_proj7-dev`）及 2026 北航扩展版基线（[`xv6-vfs-hal`](https://gitlab.eduxiji.net/educg-group-48534-3136859/T2026100069911110-2748)）新增代码采用 **BSD-2-Clause License**（见 [`LICENSE`](LICENSE)）；LoongArch64 初始移植参考 [`xv6-loongarch-exp`](https://github.com/SKT-CPUOS/xv6-loongarch-exp)；赛题官方 VFS 测试用例源自 [`yanjun-wen/xv6-extend-vfs`](https://github.com/yanjun-wen/xv6-extend-vfs)（`GPL-3.0-only`，独立用户态测试源码，见 [`LICENSES/GPL-3.0-only.txt`](LICENSES/GPL-3.0-only.txt) 与 [`tests/VFS_TESTS_PIN.txt`](tests/VFS_TESTS_PIN.txt)）。自撰技术文档与图示遵循 **CC-BY-SA 4.0**。逐文件来源与完整声明见 [`NOTICE`](NOTICE) 与 [`docs/compliance.md`](docs/compliance.md)。
+
+**AI 辅助声明**：本项目采用“架构师定边界与不变量、AI 辅助迭代实现、双架构全量回归与静态门禁把关”的协作模式，所有关键设计决策与排障提示词均归档于 [`docs/AI_prompts/`](docs/AI_prompts/README.md)。
