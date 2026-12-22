@@ -126,7 +126,7 @@ extern uint     ticks;
 void            trapinit(void);
 void            trapinithart(void);
 extern struct spinlock tickslock;
-void            prepare_return(void);
+uint32          prepare_return(void);
 
 // vm.c / uvm.c
 void            kvminit(void);
@@ -150,6 +150,11 @@ int             ismapped(pagetable_t, uint64);
 uint64          vmfault(pagetable_t, uint64, int);
 uint64          vmfault_proc(struct proc *, uint64, int);
 uint64          cow_alloc(pagetable_t, uint64);
+uint64          cow_alloc_proc(struct proc *, uint64);
+uint64          uvm_alloc_mm_gen(void);
+void            uvm_invalidate_proc_slot(struct proc *);
+uint32          uvm_prepare_user_asid(struct proc *);
+void            uvm_tlb_flush_local_proc(struct proc *, uint64);
 int             uvm_copy_between(struct proc *, uint64, struct proc *, uint64, uint64);
 int             uvm_copy_kbuf(struct proc *, uint64, char *, uint64, int);
 int             uvmmap_dev(pagetable_t, uint64, uint64, uint64);

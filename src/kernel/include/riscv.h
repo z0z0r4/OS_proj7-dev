@@ -240,9 +240,14 @@ w_pmpaddr0(uint64 x)
 }
 
 // use riscv's sv39 page table scheme.
-#define SATP_SV39 (8L << 60)
+#define SATP_SV39       (8L << 60)
+#define SATP_ASID_SHIFT 44
+#define SATP_ASID_MASK  0xffffULL
 
-#define MAKE_SATP(pagetable) (SATP_SV39 | (((uint64)pagetable) >> 12))
+#define MAKE_SATP_ASID(pagetable, asid) \
+  (SATP_SV39 | ((((uint64)(asid)) & SATP_ASID_MASK) << SATP_ASID_SHIFT) | (((uint64)(pagetable)) >> 12))
+#define MAKE_SATP_K(pagetable) MAKE_SATP_ASID((pagetable), 0)
+#define MAKE_SATP(pagetable)   MAKE_SATP_K(pagetable)
 
 // supervisor address translation and protection;
 // holds the address of the page table.
@@ -370,6 +375,20 @@ sfence_vma_va(uint64 va)
   asm volatile("sfence.vma %0, zero" : : "r" (va) : "memory");
 }
 
+static inline void
+sfence_vma_asid(uint32 asid)
+{
+  uint64 a = (uint64)asid;
+  asm volatile("sfence.vma zero, %0" : : "r" (a) : "memory");
+}
+
+static inline void
+sfence_vma_va_asid(uint64 va, uint32 asid)
+{
+  uint64 a = (uint64)asid;
+  asm volatile("sfence.vma %0, %1" : : "r" (va), "r" (a) : "memory");
+}
+
 // fence for memory-mapped IO
 #ifndef _IO_FENCE_DEFINED
 #define _IO_FENCE_DEFINED
@@ -435,13 +454,22 @@ typedef uint64 *pagetable_t; // 512 PTEs
 #define VM_KVA2PA(kva)          ((uint64)(kva))
 #define VM_PTE_IS_READABLE(pte) (((pte) & PTE_R) != 0)
 #define VM_PTE_IS_WRITABLE(pte) (((pte) & PTE_W) != 0)
+#define VM_PTE_IS_EXEC(pte)     (((pte) & PTE_X) != 0)
 #define VM_PTE_WRITE_BITS       (PTE_W)
 #define VM_USER_PERM(xperm)     (PTE_R | PTE_U | (xperm))
 #define VM_LAZY_PERM            (PTE_R | PTE_W | PTE_U)
 #define VM_DEV_PERM             (PTE_R | PTE_W | PTE_U)
 #define VM_DMA_PERM             (PTE_R | PTE_W | PTE_U)
 #define VM_DMA_PA_VALID(pa)     (1)
-#define hal_tlb_flush_all()     sfence_vma()
-#define hal_tlb_flush_va(va)    sfence_vma_va(va)
+#define hal_tlb_flush_all()             sfence_vma()
+#define hal_tlb_flush_va(va)            sfence_vma_va(va)
+#define hal_asid_enabled()              (riscv_asid_enabled)
+#define hal_tlb_flush_asid(asid)        sfence_vma_asid((uint32)(asid))
+#define hal_tlb_flush_va_asid(va, asid) sfence_vma_va_asid((va), (uint32)(asid))
+#define hal_tlb_notify_map(p, va)       ((void)(p), (void)(va))
+
+#ifndef __ASSEMBLER__
+extern int riscv_asid_enabled;
+#endif
 
 #endif

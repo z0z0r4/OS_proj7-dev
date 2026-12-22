@@ -178,7 +178,9 @@ found:
     return 0;
   }
 
-  // An empty user page table.
+  // An empty user page table with a fresh monotonic address-space generation.
+  p->mm_gen = uvm_alloc_mm_gen();
+  uvm_invalidate_proc_slot(p);
   p->pagetable = proc_pagetable(p);
   if(p->pagetable == 0){
     freeproc(p);
@@ -220,9 +222,11 @@ freeproc(struct proc *p)
 
   pmem_cleanup(p, pt);
   devmap_cleanup(p, pt);
+  uvm_invalidate_proc_slot(p);
   p->trapframe = 0;
   p->pagetable = 0;
   p->sz = 0;
+  p->mm_gen = 0;
   __atomic_store_n(&p->pid, 0, __ATOMIC_RELEASE);
   p->flags = 0;
   p->name[0] = 0;
@@ -688,9 +692,11 @@ kexit(int status)
   struct trapframe *tf = p->trapframe;
   pagetable_t pt = p->pagetable;
   uint64 sz = p->sz;
+  uvm_invalidate_proc_slot(p);
   p->trapframe = 0;
   p->pagetable = 0;
   p->sz = 0;
+  p->mm_gen = 0;
   releaseproc_mem(tf, pt, sz);
 
   acquire(&wait_lock);
@@ -976,8 +982,9 @@ forkret(void)
 #ifdef ARCH_LOONGARCH
   usertrapret();
 #else
-  prepare_return();
-  uint64 satp = MAKE_SATP(p->pagetable);
+  uint32 asid = prepare_return();
+  uint64 satp = asid ? MAKE_SATP_ASID(p->pagetable, asid)
+                     : MAKE_SATP_K(p->pagetable);
   uint64 trampoline_userret = TRAMPOLINE + (userret - trampoline);
   ((void (*)(uint64))trampoline_userret)(satp);
 #endif

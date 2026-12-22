@@ -84,16 +84,14 @@ uservec:
         # fetch the kernel page table address, from p->trapframe->kernel_satp.
         ld t1, 0(a0)
 
-        # wait for any previous memory operations to complete, so that
-        # they use the user page table.
+        # install the kernel page table (ASID 0); only flush full TLB on
+        # fallback hardware where user satp ran with ASID == 0.
+        csrrw t1, satp, t1
+        slli t1, t1, 4
+        srli t1, t1, 48
+        bnez t1, 1f
         sfence.vma zero, zero
-
-        # install the kernel page table.
-        csrw satp, t1
-
-        # flush now-stale user entries from the TLB.
-        sfence.vma zero, zero
-
+1:
         # call usertrap()
         jalr t0
 
@@ -107,9 +105,16 @@ userret:
         fence.i
 
         # switch to the user page table.
+        slli t0, a0, 4
+        srli t0, t0, 48
+        bnez t0, 1f
         sfence.vma zero, zero
         csrw satp, a0
         sfence.vma zero, zero
+        j 2f
+1:
+        csrw satp, a0
+2:
 
         li a0, TRAPFRAME
 

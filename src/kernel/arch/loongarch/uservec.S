@@ -47,16 +47,28 @@ uservec:
 
         ld.d   $t0, $a0, 256
 
-        ld.d   $t1, $a0, 280
-        csrwr  $t1, LOONGARCH_CSR_PGDL
-        invtlb 0x0,$zero,$zero
+        ld.d   $t2, $a0, 280
 
-        jirl   $zero ,$t0, 0
+        # Execute CSR.ASID = 0 BEFORE CSR.PGDL = kernel_pgdl (from unpaged
+        # DMWIN0 after all TRAPFRAME loads) so (kernel_pgdl, user_asid)
+        # never coexists in the pipeline.
+        li.w   $t1, LOONGARCH_CSR_ASID_KERNEL
+        csrwr  $t1, LOONGARCH_CSR_ASID
+        csrwr  $t2, LOONGARCH_CSR_PGDL
+        andi   $t1, $t1, 0x3ff
+        bnez   $t1, 1f
+        invtlb 0x0, $zero, $zero
+1:
+        jirl   $zero, $t0, 0
 
 .globl userret
 userret:
+        andi   $t0, $a2, 0x3ff
         csrwr  $a1, LOONGARCH_CSR_PGDL
-        invtlb 0x0,$zero,$zero
+        csrwr  $a2, LOONGARCH_CSR_ASID
+        bnez   $t0, 1f
+        invtlb 0x0, $zero, $zero
+1:
         ibar   0
 
         ld.d   $t0, $a0, 24

@@ -10,6 +10,7 @@
 struct spinlock tickslock;
 uint ticks;
 
+extern pagetable_t kernel_pagetable;
 extern char trampoline[], uservec[];
 
 // in kernelvec.S, calls kerneltrap().
@@ -73,8 +74,8 @@ usertrap(void)
             vmfault(p->pagetable, r_stval(), 1) != 0) {
     // load page fault on lazily-allocated page
   } else if(r_scause() == 15 &&
-            (cow_alloc(p->pagetable, r_stval()) != 0 ||
-             vmfault(p->pagetable, r_stval(), 0) != 0)) {
+            (cow_alloc_proc(p, r_stval()) != 0 ||
+             vmfault_proc(p, r_stval(), 0) != 0)) {
     // store page fault on COW or lazily-allocated page
   } else {
     printf("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
@@ -89,10 +90,11 @@ usertrap(void)
   if(which_dev == 2)
     yield();
 
-  prepare_return();
+  uint32 asid = prepare_return();
 
   // the user page table to switch to, for trampoline.S
-  uint64 satp = MAKE_SATP(p->pagetable);
+  uint64 satp = asid ? MAKE_SATP_ASID(p->pagetable, asid)
+                     : MAKE_SATP_K(p->pagetable);
 
   // return to trampoline.S; satp value in a0.
   return satp;
@@ -101,7 +103,7 @@ usertrap(void)
 //
 // set up trapframe and control registers for a return to user space
 //
-void
+uint32
 prepare_return(void)
 {
   struct proc *p = myproc();
@@ -117,7 +119,7 @@ prepare_return(void)
 
   // set up trapframe values that uservec will need when
   // the process next traps into the kernel.
-  p->trapframe->kernel_satp = r_satp();         // kernel page table
+  p->trapframe->kernel_satp = MAKE_SATP_K(kernel_pagetable);
   p->trapframe->kernel_sp = p->kstack + PGSIZE; // process's kernel stack
   p->trapframe->kernel_trap = (uint64)usertrap;
   p->trapframe->kernel_hartid = r_tp();         // hartid for cpuid()
@@ -133,6 +135,8 @@ prepare_return(void)
 
   // set S Exception Program Counter to the saved user pc.
   w_sepc(p->trapframe->epc);
+
+  return uvm_prepare_user_asid(p);
 }
 
 // interrupts and exceptions from kernel code go here via kernelvec,
