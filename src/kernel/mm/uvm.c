@@ -20,6 +20,7 @@
 static uint64 next_mm_gen;
 static uint64 tlb_slot_gen[NPROC];
 static uint32 tlb_stale_cpus[NPROC];
+static uint32 icache_synced_cpus[NPROC];
 
 uint64
 uvm_alloc_mm_gen(void)
@@ -40,6 +41,20 @@ uvm_invalidate_proc_slot(struct proc *p)
     return;
   __atomic_store_n(&tlb_slot_gen[slot], 0ULL, __ATOMIC_RELEASE);
   __atomic_store_n(&tlb_stale_cpus[slot], TLB_ALL_CPUS, __ATOMIC_RELEASE);
+  __atomic_store_n(&icache_synced_cpus[slot], 0U, __ATOMIC_RELEASE);
+}
+
+void
+uvm_notify_exec_map(pagetable_t pagetable)
+{
+  push_off();
+  struct proc *cur = cpus[cpuid()].proc;
+  if(cur != 0 && cur->pagetable == pagetable){
+    int slot = (int)(cur - proc);
+    if(slot >= 0 && slot < NPROC)
+      __atomic_store_n(&icache_synced_cpus[slot], 0U, __ATOMIC_RELEASE);
+  }
+  pop_off();
 }
 
 uint32
@@ -58,11 +73,18 @@ uvm_prepare_user_asid(struct proc *p)
   if(__atomic_load_n(&tlb_slot_gen[slot], __ATOMIC_ACQUIRE) != gen){
     __atomic_store_n(&tlb_slot_gen[slot], gen, __ATOMIC_RELEASE);
     __atomic_store_n(&tlb_stale_cpus[slot], TLB_ALL_CPUS & ~bit, __ATOMIC_RELEASE);
+    __atomic_store_n(&icache_synced_cpus[slot], bit, __ATOMIC_RELEASE);
+    icache_fence();
     if(hal_asid_enabled()){
       hal_tlb_flush_asid(asid);
       return asid;
     }
     return 0;
+  }
+
+  if((__atomic_load_n(&icache_synced_cpus[slot], __ATOMIC_ACQUIRE) & bit) == 0){
+    __atomic_fetch_or(&icache_synced_cpus[slot], bit, __ATOMIC_ACQ_REL);
+    icache_fence();
   }
 
   if(!hal_asid_enabled())
@@ -356,14 +378,18 @@ cow_alloc_inner(struct proc *p, pagetable_t pagetable, uint64 va)
   if(pte == 0 || (*pte & PTE_V) == 0 || (*pte & PTE_U) == 0 || (*pte & PTE_COW) == 0)
     return 0;
 
+  int is_exec = VM_PTE_IS_EXEC(*pte);
   uint64 pa = PTE2PA(*pte);
   void *kva = (void *)VM_PA2KVA(pa);
   if(kref_get(kva) == 1){
     *pte = (*pte | VM_PTE_WRITE_BITS) & ~PTE_COW;
-    if(p != 0)
+    if(p != 0){
+      if(is_exec)
+        __atomic_store_n(&icache_synced_cpus[p - proc], 0U, __ATOMIC_RELEASE);
       uvm_tlb_invalidate_page_proc(p, va);
-    else
+    } else {
       hal_tlb_flush_va(va);
+    }
     return (uint64)kva;
   }
 
@@ -374,10 +400,13 @@ cow_alloc_inner(struct proc *p, pagetable_t pagetable, uint64 va)
 
   uint64 flags = (PTE_FLAGS(*pte) | VM_PTE_WRITE_BITS) & ~PTE_COW;
   *pte = PA2PTE(mem) | flags;
-  if(p != 0)
+  if(p != 0){
+    if(is_exec)
+      __atomic_store_n(&icache_synced_cpus[p - proc], 0U, __ATOMIC_RELEASE);
     uvm_tlb_invalidate_page_proc(p, va);
-  else
+  } else {
     hal_tlb_flush_va(va);
+  }
   kfree(kva);
   return (uint64)mem;
 }

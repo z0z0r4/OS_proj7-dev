@@ -155,6 +155,7 @@ uint64          uvm_alloc_mm_gen(void);
 void            uvm_invalidate_proc_slot(struct proc *);
 uint32          uvm_prepare_user_asid(struct proc *);
 void            uvm_tlb_flush_local_proc(struct proc *, uint64);
+void            uvm_notify_exec_map(pagetable_t);
 int             uvm_copy_between(struct proc *, uint64, struct proc *, uint64, uint64);
 int             uvm_copy_kbuf(struct proc *, uint64, char *, uint64, int);
 int             uvmmap_dev(pagetable_t, uint64, uint64, uint64);
