@@ -198,6 +198,28 @@ uvmcreate(void)
   return pagetable;
 }
 
+// Return pointer to the 512-entry L0 leaf page table covering va,
+// allocating intermediate directories when alloc != 0.
+static pte_t *
+uvm_walk_l0(pagetable_t pagetable, uint64 va, int alloc)
+{
+  if(va >= MAXVA)
+    panic("uvm_walk_l0");
+
+  for(int level = VM_PT_TOP_LEVEL; level > 0; level--){
+    pte_t *pte = &pagetable[PX(level, va)];
+    if(*pte & PTE_V){
+      pagetable = (pagetable_t)VM_PA2KVA(PTE2PA(*pte));
+    } else {
+      if(!alloc || (pagetable = (pagetable_t)kalloc()) == 0)
+        return 0;
+      memset(pagetable, 0, PGSIZE);
+      *pte = PA2PTE(pagetable) | PTE_V;
+    }
+  }
+  return pagetable;
+}
+
 // Advance past the largest unallocated page-table subtree containing va.
 static uint64
 uvm_skip_unmapped(pagetable_t pagetable, uint64 va)
@@ -213,33 +235,34 @@ uvm_skip_unmapped(pagetable_t pagetable, uint64 va)
   return va + PGSIZE;
 }
 
-// Remove npages of mappings starting from page-aligned va.
+// Remove npages of mappings starting from page-aligned va (L0 leaf-batched).
 // Optionally free the underlying physical RAM pages.
 void
 uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
 {
-  uint64 a, end;
-  pte_t *pte;
-
   if((va % PGSIZE) != 0)
     panic("uvmunmap: not aligned");
 
-  end = va + npages * PGSIZE;
+  uint64 end = va + npages * PGSIZE;
   uint64 unmapped = 0, last_va = 0;
-  for(a = va; a < end; ){
-    if((pte = walk(pagetable, a, 0)) == 0){
+
+  for(uint64 a = va; a < end; ){
+    pte_t *l0 = uvm_walk_l0(pagetable, a, 0);
+    if(l0 == 0){
       a = uvm_skip_unmapped(pagetable, a);
       continue;
     }
-    if((*pte & PTE_V) != 0){
-      uint64 pa = PTE2PA(*pte);
-      *pte = 0;
-      last_va = a;
-      unmapped++;
-      if(do_free)
-        kfree((void *)VM_PA2KVA(pa));
+    for(uint idx = PX(0, a); idx < 512 && a < end; idx++, a += PGSIZE){
+      pte_t pte = l0[idx];
+      if((pte & PTE_V) != 0){
+        uint64 pa = PTE2PA(pte);
+        l0[idx] = 0;
+        last_va = a;
+        unmapped++;
+        if(do_free)
+          kfree((void *)VM_PA2KVA(pa));
+      }
     }
-    a += PGSIZE;
   }
 
   if(unmapped > 0){
@@ -256,39 +279,48 @@ uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
   }
 }
 
-// Allocate PTEs and physical memory to grow a process from oldsz to newsz.
-// Returns new size or 0 on error.
+// Allocate PTEs and physical memory to grow a process from oldsz to newsz
+// using L0 512-entry leaf batching. Returns new size or 0 on error.
 uint64
 uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, uint64 xperm)
 {
-  char *mem;
-  uint64 a;
-
   if(newsz > DEV_DMA_BASE)
     return 0;
   if(newsz < oldsz)
     return oldsz;
 
-  oldsz = PGROUNDUP(oldsz);
-  for(a = oldsz; a < newsz; a += PGSIZE){
-    mem = kalloc();
-    if(mem == 0){
-      uvmdealloc(pagetable, a, oldsz);
+  uint64 start_a = PGROUNDUP(oldsz);
+  uint64 perm = VM_USER_PERM(xperm);
+
+  for(uint64 a = start_a; a < newsz; ){
+    pte_t *l0 = uvm_walk_l0(pagetable, a, 1);
+    if(l0 == 0){
+      uvmdealloc(pagetable, a, start_a);
       return 0;
     }
-    memset(mem, 0, PGSIZE);
-    if(mappages(pagetable, a, PGSIZE, (uint64)mem, VM_USER_PERM(xperm)) != 0){
-      kfree(mem);
-      uvmdealloc(pagetable, a, oldsz);
-      return 0;
+    for(uint idx = PX(0, a); idx < 512 && a < newsz; idx++, a += PGSIZE){
+      if(l0[idx] & PTE_V)
+        panic("uvmalloc: remap");
+      char *mem = (char *)kalloc();
+      if(mem == 0){
+        uvmdealloc(pagetable, a, start_a);
+        return 0;
+      }
+      memset(mem, 0, PGSIZE);
+      l0[idx] = PA2PTE(mem) | perm | PTE_V;
     }
   }
-  if(oldsz < newsz && (oldsz & PGSIZE) != 0){
-    push_off();
-    struct proc *cur = cpus[cpuid()].proc;
-    if(cur != 0 && cur->pagetable == pagetable)
-      hal_tlb_notify_map(cur, oldsz);
-    pop_off();
+
+  if(start_a < newsz){
+    if(VM_PTE_IS_EXEC(perm))
+      uvm_notify_exec_map(pagetable);
+    if((start_a & PGSIZE) != 0){
+      push_off();
+      struct proc *cur = cpus[cpuid()].proc;
+      if(cur != 0 && cur->pagetable == pagetable)
+        hal_tlb_notify_map(cur, start_a);
+      pop_off();
+    }
   }
   return newsz;
 }
@@ -317,34 +349,42 @@ uvmfree(pagetable_t pagetable, uint64 sz)
   freewalk(pagetable);
 }
 
-// Share a parent's user mappings into a child page table using COW.
+// Share a parent's user mappings into a child page table using COW
+// with L0 512-entry leaf batching.
 int
 uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
 {
-  pte_t *pte;
-  uint64 pa, i, flags;
+  uint64 i = 0;
   int flushed = 0;
 
-  for(i = 0; i < sz; ){
-    if((pte = walk(old, i, 0)) == 0){
+  while(i < sz){
+    pte_t *old_l0 = uvm_walk_l0(old, i, 0);
+    if(old_l0 == 0){
       i = uvm_skip_unmapped(old, i);
       continue;
     }
-    if((*pte & PTE_V) == 0){
-      i += PGSIZE;
-      continue;
+    pte_t *new_l0 = 0;
+    for(uint idx = PX(0, i); idx < 512 && i < sz; idx++, i += PGSIZE){
+      pte_t pte = old_l0[idx];
+      if((pte & PTE_V) == 0)
+        continue;
+      if(new_l0 == 0){
+        new_l0 = uvm_walk_l0(new, i, 1);
+        if(new_l0 == 0)
+          goto err;
+      }
+      uint64 pa = PTE2PA(pte);
+      uint64 flags = PTE_FLAGS(pte);
+      if(flags & PTE_W){
+        flags = (flags & ~VM_PTE_WRITE_BITS) | PTE_COW;
+        old_l0[idx] = PA2PTE(pa) | flags;
+        flushed = 1;
+      }
+      if(new_l0[idx] & PTE_V)
+        panic("uvmcopy: remap");
+      new_l0[idx] = PA2PTE(pa) | flags | PTE_V;
+      kref_inc((void *)VM_PA2KVA(pa));
     }
-    pa = PTE2PA(*pte);
-    flags = PTE_FLAGS(*pte);
-    if(flags & PTE_W){
-      flags = (flags & ~VM_PTE_WRITE_BITS) | PTE_COW;
-      *pte = PA2PTE(pa) | flags;
-      flushed = 1;
-    }
-    if(mappages(new, i, PGSIZE, pa, flags) != 0)
-      goto err;
-    kref_inc((void *)VM_PA2KVA(pa));
-    i += PGSIZE;
   }
   if(flushed){
     struct proc *cur = myproc();
