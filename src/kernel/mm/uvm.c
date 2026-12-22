@@ -12,6 +12,130 @@
 #include "proc.h"
 #include "defs.h"
 
+#define TLB_ALL_CPUS ((NCPU >= 32) ? 0xffffffffU : ((1U << NCPU) - 1U))
+
+// Per-slot ASID TLB lazy synchronization state (slot s -> ASID s + 1).
+// Keyed by monotonic 64-bit proc::mm_gen so LIFO kalloc() root-page reuse can
+// never suffer ABA collisions and teardown invalidates slots in O(1).
+static uint64 next_mm_gen;
+static uint64 tlb_slot_gen[NPROC];
+static uint32 tlb_stale_cpus[NPROC];
+
+uint64
+uvm_alloc_mm_gen(void)
+{
+  uint64 g = __atomic_add_fetch(&next_mm_gen, 1ULL, __ATOMIC_RELAXED);
+  if(g == 0)
+    g = __atomic_add_fetch(&next_mm_gen, 1ULL, __ATOMIC_RELAXED);
+  return g;
+}
+
+void
+uvm_invalidate_proc_slot(struct proc *p)
+{
+  if(p == 0)
+    return;
+  int slot = (int)(p - proc);
+  if(slot < 0 || slot >= NPROC)
+    return;
+  __atomic_store_n(&tlb_slot_gen[slot], 0ULL, __ATOMIC_RELEASE);
+  __atomic_store_n(&tlb_stale_cpus[slot], TLB_ALL_CPUS, __ATOMIC_RELEASE);
+}
+
+uint32
+uvm_prepare_user_asid(struct proc *p)
+{
+  if(p == 0 || p->pagetable == 0 || p->mm_gen == 0)
+    return 0;
+  int slot = (int)(p - proc);
+  if(slot < 0 || slot >= NPROC)
+    return 0;
+
+  uint32 bit = 1U << cpuid();
+  uint32 asid = (uint32)(slot + 1);
+  uint64 gen = p->mm_gen;
+
+  if(__atomic_load_n(&tlb_slot_gen[slot], __ATOMIC_ACQUIRE) != gen){
+    __atomic_store_n(&tlb_slot_gen[slot], gen, __ATOMIC_RELEASE);
+    __atomic_store_n(&tlb_stale_cpus[slot], TLB_ALL_CPUS & ~bit, __ATOMIC_RELEASE);
+    if(hal_asid_enabled()){
+      hal_tlb_flush_asid(asid);
+      return asid;
+    }
+    return 0;
+  }
+
+  if(!hal_asid_enabled())
+    return 0;
+
+  if(__atomic_load_n(&tlb_stale_cpus[slot], __ATOMIC_ACQUIRE) & bit){
+    __atomic_fetch_and(&tlb_stale_cpus[slot], ~bit, __ATOMIC_ACQ_REL);
+    hal_tlb_flush_asid(asid);
+  }
+  return asid;
+}
+
+void
+uvm_tlb_flush_local_proc(struct proc *p, uint64 va)
+{
+  if(p == 0)
+    return;
+  push_off();
+  struct proc *cur = cpus[cpuid()].proc;
+  if(cur == p){
+    if(hal_asid_enabled())
+      hal_tlb_flush_va_asid(va, (uint32)((p - proc) + 1));
+    else
+      hal_tlb_flush_va(va);
+  }
+  pop_off();
+}
+
+static void
+uvm_tlb_invalidate_page_proc(struct proc *p, uint64 va)
+{
+  if(p == 0)
+    return;
+  if(!hal_asid_enabled()){
+    uvm_tlb_flush_local_proc(p, va);
+    return;
+  }
+  int slot = (int)(p - proc);
+  if(slot < 0 || slot >= NPROC)
+    return;
+
+  push_off();
+  int cpu = cpuid();
+  struct proc *cur = cpus[cpu].proc;
+  if(cur == p){
+    if(__atomic_load_n(&tlb_slot_gen[slot], __ATOMIC_ACQUIRE) == p->mm_gen){
+      hal_tlb_flush_va_asid(va, (uint32)(slot + 1));
+      __atomic_fetch_or(&tlb_stale_cpus[slot], TLB_ALL_CPUS & ~(1U << cpu), __ATOMIC_ACQ_REL);
+    }
+    pop_off();
+    return;
+  }
+  pop_off();
+  __atomic_store_n(&tlb_stale_cpus[slot], TLB_ALL_CPUS, __ATOMIC_RELEASE);
+}
+
+static void
+uvm_tlb_invalidate_all_proc(struct proc *p)
+{
+  if(p == 0)
+    return;
+  if(!hal_asid_enabled()){
+    push_off();
+    if(cpus[cpuid()].proc == p)
+      hal_tlb_flush_all();
+    pop_off();
+    return;
+  }
+  int slot = (int)(p - proc);
+  if(slot >= 0 && slot < NPROC)
+    __atomic_store_n(&tlb_stale_cpus[slot], TLB_ALL_CPUS, __ATOMIC_RELEASE);
+}
+
 // Look up a user virtual address below DEV_MMIO_BASE and return its physical
 // address, or 0 if not mapped or not user-accessible.
 uint64
@@ -79,6 +203,7 @@ uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
     panic("uvmunmap: not aligned");
 
   end = va + npages * PGSIZE;
+  uint64 unmapped = 0, last_va = 0;
   for(a = va; a < end; ){
     if((pte = walk(pagetable, a, 0)) == 0){
       a = uvm_skip_unmapped(pagetable, a);
@@ -87,11 +212,25 @@ uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
     if((*pte & PTE_V) != 0){
       uint64 pa = PTE2PA(*pte);
       *pte = 0;
-      hal_tlb_flush_va(a);
+      last_va = a;
+      unmapped++;
       if(do_free)
         kfree((void *)VM_PA2KVA(pa));
     }
     a += PGSIZE;
+  }
+
+  if(unmapped > 0){
+    push_off();
+    struct proc *cur = cpus[cpuid()].proc;
+    int is_cur = (cur != 0 && cur->pagetable == pagetable);
+    pop_off();
+    if(is_cur){
+      if(unmapped == 1)
+        uvm_tlb_invalidate_page_proc(cur, last_va);
+      else
+        uvm_tlb_invalidate_all_proc(cur);
+    }
   }
 }
 
@@ -121,6 +260,13 @@ uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, uint64 xperm)
       uvmdealloc(pagetable, a, oldsz);
       return 0;
     }
+  }
+  if(oldsz < newsz && (oldsz & PGSIZE) != 0){
+    push_off();
+    struct proc *cur = cpus[cpuid()].proc;
+    if(cur != 0 && cur->pagetable == pagetable)
+      hal_tlb_notify_map(cur, oldsz);
+    pop_off();
   }
   return newsz;
 }
@@ -178,19 +324,29 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
     kref_inc((void *)VM_PA2KVA(pa));
     i += PGSIZE;
   }
-  if(flushed)
-    hal_tlb_flush_all();
+  if(flushed){
+    struct proc *cur = myproc();
+    if(cur != 0 && cur->pagetable == old)
+      uvm_tlb_invalidate_all_proc(cur);
+    else
+      hal_tlb_flush_all();
+  }
   return 0;
 
  err:
-  if(flushed)
-    hal_tlb_flush_all();
+  if(flushed){
+    struct proc *cur = myproc();
+    if(cur != 0 && cur->pagetable == old)
+      uvm_tlb_invalidate_all_proc(cur);
+    else
+      hal_tlb_flush_all();
+  }
   uvmunmap(new, 0, i / PGSIZE, 1);
   return -1;
 }
 
-uint64
-cow_alloc(pagetable_t pagetable, uint64 va)
+static uint64
+cow_alloc_inner(struct proc *p, pagetable_t pagetable, uint64 va)
 {
   if(va >= DEV_MMIO_BASE)
     return 0;
@@ -204,7 +360,10 @@ cow_alloc(pagetable_t pagetable, uint64 va)
   void *kva = (void *)VM_PA2KVA(pa);
   if(kref_get(kva) == 1){
     *pte = (*pte | VM_PTE_WRITE_BITS) & ~PTE_COW;
-    hal_tlb_flush_va(va);
+    if(p != 0)
+      uvm_tlb_invalidate_page_proc(p, va);
+    else
+      hal_tlb_flush_va(va);
     return (uint64)kva;
   }
 
@@ -215,9 +374,29 @@ cow_alloc(pagetable_t pagetable, uint64 va)
 
   uint64 flags = (PTE_FLAGS(*pte) | VM_PTE_WRITE_BITS) & ~PTE_COW;
   *pte = PA2PTE(mem) | flags;
-  hal_tlb_flush_va(va);
+  if(p != 0)
+    uvm_tlb_invalidate_page_proc(p, va);
+  else
+    hal_tlb_flush_va(va);
   kfree(kva);
   return (uint64)mem;
+}
+
+uint64
+cow_alloc_proc(struct proc *p, uint64 va)
+{
+  if(p == 0 || p->pagetable == 0)
+    return 0;
+  return cow_alloc_inner(p, p->pagetable, va);
+}
+
+uint64
+cow_alloc(pagetable_t pagetable, uint64 va)
+{
+  struct proc *cur = myproc();
+  if(cur != 0 && cur->pagetable == pagetable)
+    return cow_alloc_inner(cur, pagetable, va);
+  return cow_alloc_inner(0, pagetable, va);
 }
 
 // Mark a PTE invalid for user access (used by exec for the stack guard page).
@@ -228,6 +407,9 @@ uvmclear(pagetable_t pagetable, uint64 va)
   if(pte == 0)
     panic("uvmclear");
   *pte &= ~PTE_U;
+  struct proc *cur = myproc();
+  if(cur != 0 && cur->pagetable == pagetable)
+    uvm_tlb_invalidate_page_proc(cur, va);
 }
 
 // Allocate and map a zeroed page for a lazy sbrk() address.
@@ -251,8 +433,7 @@ vmfault_proc(struct proc *p, uint64 va, int read)
     kfree(mem);
     return 0;
   }
-  if(p == myproc())
-    hal_tlb_flush_va(va);
+  hal_tlb_notify_map(p, va);
   return VM_KVA2PA(mem);
 }
 
@@ -385,7 +566,7 @@ uvm_resolve_kva(struct proc *p, uint64 va, int write)
       return 0;
     pte = walk(p->pagetable, va0, 0);
   } else if(write && (*pte & PTE_COW) && (*pte & PTE_W) == 0){
-    if(cow_alloc(p->pagetable, va0) == 0)
+    if(cow_alloc_proc(p, va0) == 0)
       return 0;
     pte = walk(p->pagetable, va0, 0);
   }
@@ -484,13 +665,16 @@ uvmmap_dev(pagetable_t pagetable, uint64 va, uint64 pa, uint64 size)
   if(va < DEV_MMIO_BASE || va + size < va || va + size > DEV_MMIO_TOP)
     return -1;
 
+  struct proc *cur = myproc();
+  int is_cur = (cur != 0 && cur->pagetable == pagetable);
   for(uint64 off = 0; off < size; off += PGSIZE){
     if(mappages(pagetable, va + off, PGSIZE, pa + off, VM_DEV_PERM) != 0){
       if(off > 0)
         uvmunmap(pagetable, va, off / PGSIZE, 0);
       return -1;
     }
-    hal_tlb_flush_va(va + off);
+    if(is_cur)
+      hal_tlb_notify_map(cur, va + off);
   }
   return 0;
 }
@@ -509,6 +693,8 @@ uvmmap_dma_page(pagetable_t pagetable, uint64 va, uint64 pa)
 
   if(mappages(pagetable, va, PGSIZE, pa, VM_DMA_PERM) != 0)
     return -1;
-  hal_tlb_flush_va(va);
+  struct proc *cur = myproc();
+  if(cur != 0 && cur->pagetable == pagetable)
+    hal_tlb_notify_map(cur, va);
   return 0;
 }

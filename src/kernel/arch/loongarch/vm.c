@@ -8,13 +8,20 @@
 #include "proc.h"
 
 pagetable_t kernel_pagetable;
+int la_asid_enabled = 0;
 
 void
 tlbinit(void)
 {
   invtlb_all();
   w_csr_stlbps(0xcU);
-  w_csr_asid(0x0U);
+  w_csr_asid(CSR_ASID_KERNEL);
+  if(cpuid() == 0){
+    uint32 asidbits = (r_csr_asid() >> CSR_ASID_BITS_SHIFT) & 0xffU;
+    __atomic_store_n(&la_asid_enabled,
+                     (asidbits >= 7U && (1U << asidbits) > (uint32)NPROC) ? 1 : 0,
+                     __ATOMIC_RELEASE);
+  }
   w_csr_tlbrehi(0xcU);
 }
 

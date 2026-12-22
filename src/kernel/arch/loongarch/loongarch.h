@@ -1,4 +1,5 @@
 #include <larchintrin.h>
+#include "asm.h"
 
 #define  CSR_CRMD_IE_SHIFT		    2
 #define  CSR_CRMD_IE			        ( 0x1 << CSR_CRMD_IE_SHIFT )
@@ -174,10 +175,24 @@ w_csr_stlbps(uint32 x)
   asm volatile("csrwr %0, 0x1e" : : "r" (x) );
 }
 
+#define CSR_ASID_MASK       0x3ffU
+#define CSR_ASID_BITS_SHIFT LOONGARCH_CSR_ASID_BITS_SHIFT
+#define CSR_ASID_BITS_10    ((uint32)LOONGARCH_CSR_ASID_BITS_10)
+#define CSR_ASID_KERNEL     ((uint32)LOONGARCH_CSR_ASID_KERNEL)
+#define CSR_ASID_MAKE(asid) (CSR_ASID_BITS_10 | ((uint32)(asid) & CSR_ASID_MASK))
+
+static inline uint32
+r_csr_asid()
+{
+  uint32 x;
+  asm volatile("csrrd %0, %1" : "=r" (x) : "i" (LOONGARCH_CSR_ASID));
+  return x;
+}
+
 static inline void
 w_csr_asid(uint32 x)
 {
-  asm volatile("csrwr %0, 0x18" : : "r" (x) );
+  asm volatile("csrwr %0, %1" : : "r" (x), "i" (LOONGARCH_CSR_ASID));
 }
 
 #define CSR_TCFG_EN            (1U << 0)
@@ -311,6 +326,20 @@ invtlb_va(uint64 va)
   asm volatile("invtlb 0x5, $zero, %0" : : "r" (va) : "memory");
 }
 
+static inline void
+invtlb_asid(uint32 asid)
+{
+  uint64 a = (uint64)(asid & CSR_ASID_MASK);
+  asm volatile("invtlb 0x4, %0, $zero" : : "r" (a) : "memory");
+}
+
+static inline void
+invtlb_va_asid(uint64 va, uint32 asid)
+{
+  uint64 a = (uint64)(asid & CSR_ASID_MASK);
+  asm volatile("invtlb 0x5, %0, %1" : : "r" (a), "r" (va) : "memory");
+}
+
 #ifndef _IO_FENCE_DEFINED
 #define _IO_FENCE_DEFINED
 static inline void
@@ -362,14 +391,23 @@ icache_fence(void)
 #define VM_KVA2PA(kva)          (((uint64)(kva)) & ~DMWIN_MASK)
 #define VM_PTE_IS_READABLE(pte) (((pte) & PTE_NR) == 0)
 #define VM_PTE_IS_WRITABLE(pte) (((pte) & (PTE_W | PTE_D)) == (PTE_W | PTE_D))
+#define VM_PTE_IS_EXEC(pte)     (((pte) & PTE_NX) == 0)
 #define VM_PTE_WRITE_BITS       (PTE_W | PTE_D)
 #define VM_USER_PERM(xperm)     (PTE_P | PTE_U | PTE_MAT | (xperm) | (((xperm) & PTE_W) ? PTE_D : 0))
 #define VM_LAZY_PERM            (PTE_P | PTE_W | PTE_U | PTE_MAT | PTE_D | PTE_NX)
 #define VM_DEV_PERM             (PTE_P | PTE_W | PTE_D | PTE_U | PTE_NX)
 #define VM_DMA_PERM             (PTE_P | PTE_W | PTE_D | PTE_U | PTE_MAT | PTE_NX)
 #define VM_DMA_PA_VALID(pa)     (((pa) & (DMWIN_MASK | DMWIN_UC_MASK)) == 0)
-#define hal_tlb_flush_all()     invtlb_all()
-#define hal_tlb_flush_va(va)    invtlb_va(va)
+#define hal_tlb_flush_all()             invtlb_all()
+#define hal_tlb_flush_va(va)            invtlb_va(va)
+#define hal_asid_enabled()              (la_asid_enabled)
+#define hal_tlb_flush_asid(asid)        invtlb_asid((uint32)(asid))
+#define hal_tlb_flush_va_asid(va, asid) invtlb_va_asid((va), (uint32)(asid))
+#define hal_tlb_notify_map(p, va)       uvm_tlb_flush_local_proc((p), (va))
 
 typedef uint64 pte_t;
 typedef uint64 *pagetable_t;
+
+struct proc;
+extern int la_asid_enabled;
+void uvm_tlb_flush_local_proc(struct proc *p, uint64 va);

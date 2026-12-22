@@ -385,6 +385,8 @@ kexec(char *path, char **argv, char **envp)
   oldpagetable = p->pagetable;
   p->pagetable = pagetable;
   p->sz = sz;
+  p->mm_gen = uvm_alloc_mm_gen();
+  uvm_invalidate_proc_slot(p);
 #ifdef ARCH_LOONGARCH
   p->trapframe->era = entry;  // initial program counter = main
 #else

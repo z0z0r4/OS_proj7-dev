@@ -10,12 +10,14 @@
 struct spinlock tickslock;
 uint ticks;
 
+extern pagetable_t kernel_pagetable;
+
 void kernelvec();
 void uservec();
 void handle_tlbr();
 void handle_merr();
 void usertrapret(void);
-void userret(uint64, uint64);
+void userret(uint64, uint64, uint64);
 
 extern int devintr();
 
@@ -44,6 +46,28 @@ la_page_fault(uint32 ecode, int *read)
     return 1;
   }
   return 0;
+}
+
+static int
+la_refresh_stale_tlb(struct proc *p, uint32 ecode, uint64 badv)
+{
+  if(p == 0 || badv >= DEV_MMIO_TOP)
+    return 0;
+  uint64 va0 = PGROUNDDOWN(badv);
+  pte_t *pte = walk(p->pagetable, va0, 0);
+  if(pte == 0 || (*pte & (PTE_V | PTE_P | PTE_U)) != (PTE_V | PTE_P | PTE_U))
+    return 0;
+  if(ecode == LA_ECODE_PIL && !VM_PTE_IS_READABLE(*pte))
+    return 0;
+  if((ecode == LA_ECODE_PIS || ecode == LA_ECODE_PME) && !VM_PTE_IS_WRITABLE(*pte))
+    return 0;
+  if(ecode == LA_ECODE_PIF && !VM_PTE_IS_EXEC(*pte))
+    return 0;
+  if(ecode != LA_ECODE_PIL && ecode != LA_ECODE_PIS &&
+     ecode != LA_ECODE_PME && ecode != LA_ECODE_PIF)
+    return 0;
+  uvm_tlb_flush_local_proc(p, va0);
+  return 1;
 }
 
 void
@@ -96,10 +120,14 @@ usertrap(void)
     syscall();
   } else if((which_dev = devintr()) != 0){
   } else if(ecode == LA_ECODE_PME &&
-            cow_alloc(p->pagetable, r_csr_badv()) != 0){
+            (cow_alloc_proc(p, r_csr_badv()) != 0 ||
+             la_refresh_stale_tlb(p, ecode, r_csr_badv()))){
   } else if(la_page_fault(ecode, &read) &&
-            ((read == 0 && cow_alloc(p->pagetable, r_csr_badv()) != 0) ||
-             vmfault(p->pagetable, r_csr_badv(), read) != 0)){
+            ((read == 0 && cow_alloc_proc(p, r_csr_badv()) != 0) ||
+             vmfault_proc(p, r_csr_badv(), read) != 0 ||
+             la_refresh_stale_tlb(p, ecode, r_csr_badv()))){
+  } else if(ecode == LA_ECODE_PIF &&
+            la_refresh_stale_tlb(p, ecode, r_csr_badv())){
   } else {
     printf("usertrap(): unexpected trapcause %x pid=%d\n", r_csr_estat(), p->pid);
     printf("            era=0x%lx badv=0x%lx badi=0x%x sp=0x%lx crmd=0x%x prmd=0x%x\n",
@@ -126,7 +154,7 @@ usertrapret(void)
 
   w_csr_eentry((uint64)uservec);
 
-  p->trapframe->kernel_pgdl = r_csr_pgdl();         // kernel page table
+  p->trapframe->kernel_pgdl = (uint64)kernel_pagetable;
   p->trapframe->kernel_sp = p->kstack + PGSIZE; // process's kernel stack
   p->trapframe->kernel_trap = (uint64)usertrap;
   p->trapframe->kernel_hartid = r_tp();         // hartid for cpuid()
@@ -138,9 +166,11 @@ usertrapret(void)
 
   w_csr_era(p->trapframe->era);
 
+  uint32 asid = uvm_prepare_user_asid(p);
+  uint64 csr_asid = asid ? (uint64)CSR_ASID_MAKE(asid) : (uint64)CSR_ASID_KERNEL;
   volatile uint64 pgdl = (uint64)(p->pagetable);
 
-  userret(TRAPFRAME, pgdl);
+  userret(TRAPFRAME, pgdl, csr_asid);
 }
 
 void 

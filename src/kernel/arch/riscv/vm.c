@@ -11,6 +11,7 @@
  * the kernel's page table.
  */
 pagetable_t kernel_pagetable;
+int riscv_asid_enabled = 0;
 
 extern char etext[];  // kernel.ld sets this to end of kernel code.
 
@@ -75,12 +76,17 @@ kvminit(void)
 void
 kvminithart(void)
 {
-  // wait for any previous writes to the page table memory to finish.
   sfence_vma();
 
-  w_satp(MAKE_SATP(kernel_pagetable));
+  if(cpuid() == 0){
+    w_satp(MAKE_SATP_ASID(kernel_pagetable, SATP_ASID_MASK));
+    uint64 max_asid = (r_satp() >> SATP_ASID_SHIFT) & SATP_ASID_MASK;
+    __atomic_store_n(&riscv_asid_enabled,
+                     (max_asid >= (uint64)NPROC) ? 1 : 0,
+                     __ATOMIC_RELEASE);
+  }
 
-  // flush stale entries from the TLB.
+  w_satp(MAKE_SATP_K(kernel_pagetable));
   sfence_vma();
 }
 

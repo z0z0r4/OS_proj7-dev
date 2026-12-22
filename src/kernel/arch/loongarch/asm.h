@@ -9,6 +9,10 @@
 #define LOONGARCH_CSR_DMWIN3		0x183	/* 64 direct map win3: MEM */
 
 #define LOONGARCH_CSR_TLBEHI		0x11	/* TLB EntryHi */
+#define LOONGARCH_CSR_ASID		0x18	/* Address space ID */
+#define LOONGARCH_CSR_ASID_BITS_SHIFT	16
+#define LOONGARCH_CSR_ASID_BITS_10	(10 << LOONGARCH_CSR_ASID_BITS_SHIFT)
+#define LOONGARCH_CSR_ASID_KERNEL	LOONGARCH_CSR_ASID_BITS_10
 #define LOONGARCH_CSR_PGDL          0x19
 #define LOONGARCH_CSR_PGD           0x1b
 #define LOONGARCH_CSR_TLBRENTRY		0x88	/* TLB refill exception entry */
