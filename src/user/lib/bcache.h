@@ -20,13 +20,16 @@
 #include "kernel/include/types.h"
 #include "abi/blk_abi.h"
 
-#define BCACHE_MAX_BUFS 128U
+#define BCACHE_MAX_BUFS     128U
+#define BCACHE_HASH_BUCKETS 128U
 
 struct bbuf {
   int          valid;           // 1 if data[] holds valid block contents
   int          dirty;           // 1 if data[] has uncommitted modifications
+  int          in_hash;         // 1 if linked in bc->buckets[]
   uint64       blockno;         // Logical block index (BLK_BSIZE units)
   uint         refcnt;          // Active borrows + WAL pins (0 => evictable)
+  struct bbuf *hnext;           // Next buffer in hash bucket chain
   struct bbuf *prev;            // LRU doubly-linked list
   struct bbuf *next;
   uchar        data[BLK_BSIZE]; // Cached block payload
@@ -39,6 +42,7 @@ struct bcache {
   struct bbuf  *bufs;
   uint          nbufs;
   struct bbuf   head;           // Circular LRU sentinel (next = MRU, prev = LRU)
+  struct bbuf  *buckets[BCACHE_HASH_BUCKETS];
   int           blk_cap;        // CAP_W endpoint to block driver (when io_fn == 0)
   bcache_io_fn  io_fn;          // Optional custom I/O callback (0 => IPC via blk_cap)
   void         *io_ctx;
