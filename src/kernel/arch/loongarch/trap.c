@@ -245,5 +245,12 @@ devintr()
       ret = 1;
   }
 
+  // On LoongArch64 SMP, CSR.ESTAT.ECODE == 0 identifies an asynchronous
+  // interrupt trap (synchronous exceptions always carry ECODE != 0), while
+  // CSR.ESTAT.IS[9:2] (HWI_VEC) is live-wired to EXTIOI and can deassert if
+  // another hart claims/masks the shared IRQ between trap entry and devintr().
+  if(ret == 0 && ((estat & CSR_ESTAT_ECODE) >> 16) == 0)
+    ret = 1;
+
   return ret;
 }
