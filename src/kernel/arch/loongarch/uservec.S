@@ -69,7 +69,6 @@ userret:
         bnez   $t0, 1f
         invtlb 0x0, $zero, $zero
 1:
-        ibar   0
 
         ld.d   $t0, $a0, 24
         csrwr  $t0, LOONGARCH_CSR_SAVE0

@@ -94,6 +94,8 @@ mappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, uint64 perm)
     a += PGSIZE;
     pa += PGSIZE;
   }
+  if((perm & PTE_U) && VM_PTE_IS_EXEC(perm))
+    uvm_notify_exec_map(pagetable);
   return 0;
 }
 

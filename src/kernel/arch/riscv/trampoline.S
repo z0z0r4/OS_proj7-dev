@@ -98,13 +98,7 @@ uservec:
 .globl userret
 userret:
         # usertrap() returns here, with user satp in a0.
-        # return from kernel to user.
-
-        # flush icache, in case this is the first time
-        # we're running this proc on this hart.
-        fence.i
-
-        # switch to the user page table.
+        # Per-hart I-cache & stale ASID entries were synced lazily in prepare_return().
         slli t0, a0, 4
         srli t0, t0, 48
         bnez t0, 1f
