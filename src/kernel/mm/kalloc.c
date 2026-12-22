@@ -46,12 +46,14 @@ kref_inc(void *pa)
   int idx = pa_to_idx(pa);
   if(idx < 0)
     return -1;
-  acquire(&kmem.lock);
-  if(kmem.refcount[idx] < 1)
-    panic("kref_inc: refcount < 1");
-  int count = ++kmem.refcount[idx];
-  release(&kmem.lock);
-  return count;
+  int cur = __atomic_load_n(&kmem.refcount[idx], __ATOMIC_RELAXED);
+  for(;;){
+    if(cur < 1)
+      panic("kref_inc: refcount < 1");
+    if(__atomic_compare_exchange_n(&kmem.refcount[idx], &cur, cur + 1, 1,
+                                   __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+      return cur + 1;
+  }
 }
 
 int
@@ -60,10 +62,7 @@ kref_get(void *pa)
   int idx = pa_to_idx(pa);
   if(idx < 0)
     return -1;
-  acquire(&kmem.lock);
-  int count = kmem.refcount[idx];
-  release(&kmem.lock);
-  return count;
+  return __atomic_load_n(&kmem.refcount[idx], __ATOMIC_ACQUIRE);
 }
 
 void
@@ -86,7 +85,7 @@ freerange(void *pa_start, void *pa_end)
     int idx = pa_to_idx(p);
     if(idx < 0)
       panic("freerange: bad pa");
-    kmem.refcount[idx] = 1;
+    __atomic_store_n(&kmem.refcount[idx], 1, __ATOMIC_RELAXED);
     kfree(p);
   }
 }
@@ -112,14 +111,11 @@ kfree(void *pa)
   if(idx < 0)
     panic("kfree: bad idx");
 
-  acquire(&kmem.lock);
-  if(kmem.refcount[idx] <= 0)
+  int prev = __atomic_fetch_sub(&kmem.refcount[idx], 1, __ATOMIC_ACQ_REL);
+  if(prev <= 0)
     panic("kfree: refcount <= 0");
-  if(--kmem.refcount[idx] > 0){
-    release(&kmem.lock);
+  if(prev > 1)
     return;
-  }
-  release(&kmem.lock);
 
   // Fill with junk to catch dangling refs.
   memset(pa, 1, PGSIZE);
@@ -145,9 +141,9 @@ kalloc(void)
   if(r){
     kmem.freelist = r->next;
     int idx = pa_to_idx(r);
-    if(idx < 0 || kmem.refcount[idx] != 0)
+    if(idx < 0 || __atomic_load_n(&kmem.refcount[idx], __ATOMIC_RELAXED) != 0)
       panic("kalloc: bad refcount");
-    kmem.refcount[idx] = 1;
+    __atomic_store_n(&kmem.refcount[idx], 1, __ATOMIC_RELEASE);
   }
   release(&kmem.lock);
 
