@@ -181,15 +181,25 @@ sys_proc_get_tier(void)
   return (uint64)kproc_get_tier();
 }
 
+#define STRVEC_MAX_PAGES (USERSTACK + 2)
+
+struct strvec_arena {
+  char *pages[STRVEC_MAX_PAGES];
+  int   npages;
+  int   off;
+};
+
 static void
-free_strvec(char **vec, int cap)
+arena_free(struct strvec_arena *ar)
 {
-  for(int i = 0; i < cap && vec[i] != 0; i++)
-    kfree(vec[i]);
+  for(int i = 0; i < ar->npages; i++)
+    kfree(ar->pages[i]);
+  ar->npages = 0;
+  ar->off = 0;
 }
 
 static int
-fetch_strvec(uint64 uvec, char **vec, int cap)
+fetch_strvec(uint64 uvec, char **vec, int cap, struct strvec_arena *ar)
 {
   uint64 ustr;
 
@@ -206,11 +216,33 @@ fetch_strvec(uint64 uvec, char **vec, int cap)
       vec[i] = 0;
       return 0;
     }
-    vec[i] = kalloc();
-    if(vec[i] == 0)
+
+    if(ar->npages > 0 && ar->off < PGSIZE){
+      char *cur = ar->pages[ar->npages - 1];
+      int rem = PGSIZE - ar->off;
+      int slen = fetchstr(ustr, cur + ar->off, rem);
+      if(slen >= 0){
+        vec[i] = cur + ar->off;
+        ar->off += slen + 1;
+        continue;
+      }
+      if(rem == PGSIZE)
+        return -1;
+    }
+
+    if(ar->npages >= STRVEC_MAX_PAGES)
       return -1;
-    if(fetchstr(ustr, vec[i], PGSIZE) < 0)
+    char *np = (char *)kalloc();
+    if(np == 0)
       return -1;
+    ar->pages[ar->npages++] = np;
+    ar->off = 0;
+
+    int slen = fetchstr(ustr, np, PGSIZE);
+    if(slen < 0)
+      return -1;
+    vec[i] = np;
+    ar->off = slen + 1;
   }
 }
 
@@ -218,18 +250,19 @@ uint64
 sys_exec(void)
 {
   char path[MAXPATH], *argv[MAXARG];
+  struct strvec_arena ar = { {0}, 0, 0 };
   uint64 uargv;
 
   argaddr(1, &uargv);
   if(argstr(0, path, MAXPATH) < 0)
     return -1;
-  if(fetch_strvec(uargv, argv, NELEM(argv)) < 0){
-    free_strvec(argv, NELEM(argv));
+  if(fetch_strvec(uargv, argv, NELEM(argv), &ar) < 0){
+    arena_free(&ar);
     return -1;
   }
 
   int ret = kexec(path, argv, 0);
-  free_strvec(argv, NELEM(argv));
+  arena_free(&ar);
   return ret;
 }
 
@@ -237,6 +270,7 @@ uint64
 sys_execve(void)
 {
   char path[MAXPATH], *argv[MAXARG], *envp[MAXENV + 1];
+  struct strvec_arena ar = { {0}, 0, 0 };
   uint64 uargv, uenvp;
 
   argaddr(1, &uargv);
@@ -244,18 +278,16 @@ sys_execve(void)
   if(argstr(0, path, MAXPATH) < 0)
     return -1;
   memset(envp, 0, sizeof(envp));
-  if(fetch_strvec(uargv, argv, NELEM(argv)) < 0){
-    free_strvec(argv, NELEM(argv));
+  if(fetch_strvec(uargv, argv, NELEM(argv), &ar) < 0){
+    arena_free(&ar);
     return -1;
   }
-  if(uenvp != 0 && fetch_strvec(uenvp, envp, NELEM(envp)) < 0){
-    free_strvec(envp, NELEM(envp));
-    free_strvec(argv, NELEM(argv));
+  if(uenvp != 0 && fetch_strvec(uenvp, envp, NELEM(envp), &ar) < 0){
+    arena_free(&ar);
     return -1;
   }
 
   int ret = kexec(path, argv, uenvp != 0 ? envp : 0);
-  free_strvec(envp, NELEM(envp));
-  free_strvec(argv, NELEM(argv));
+  arena_free(&ar);
   return ret;
 }
