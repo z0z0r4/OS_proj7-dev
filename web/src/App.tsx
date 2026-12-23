@@ -10,11 +10,16 @@ import {
 } from '../shared/catalog';
 import type {
   Arch,
+  BenchResult,
+  InvariantResult,
+  InvariantTestId,
   PulseEvent,
   ServerWsMessage,
   ServiceId,
   SessionSnapshot,
+  VolumeId,
 } from '../shared/protocol';
+import { BenchmarkView } from './components/BenchmarkView';
 import { NodeDeck } from './components/NodeDeck';
 import { SourceDrawer } from './components/SourceDrawer';
 import {
@@ -22,6 +27,7 @@ import {
   type TerminalPaneHandle,
 } from './components/TerminalPane';
 import { TopologyGraph } from './components/TopologyGraph';
+import { VolumeExplorer } from './components/VolumeExplorer';
 import { connectConsoleWs, consoleApi } from './lib/api';
 
 export type ActiveTab = 'topology' | 'volumes' | 'benchmark';
@@ -46,6 +52,14 @@ export function App() {
     'service'
   );
   const [toast, setToast] = useState<ToastState | null>(null);
+  const [liveBench, setLiveBench] = useState<
+    Partial<Record<`${Arch}:${VolumeId}`, BenchResult>>
+  >({});
+  const [invariantResults, setInvariantResults] = useState<
+    Partial<Record<InvariantTestId, InvariantResult>>
+  >({});
+  const [runningInvariant, setRunningInvariant] =
+    useState<InvariantTestId | null>(null);
 
   const termRef = useRef<TerminalPaneHandle | null>(null);
   const wsRef = useRef<ReturnType<typeof connectConsoleWs> | null>(null);
@@ -210,14 +224,45 @@ export function App() {
     }
   };
 
-  const handleQuickSvcRecover = async () => {
+  const handleRunBench = async (target: VolumeId | 'all') => {
     try {
-      showToast('info', '实机执行 svcrecovertest（约 22s）...');
-      const { result } = await consoleApi.runInvariant('svcrecovertest');
-      showToast(result.passed ? 'success' : 'error', result.summary);
+      showToast('info', `正在实机运行 vfsbench (${target})...`);
+      const { results } = await consoleApi.runBench(target);
+      setLiveBench((prev) => {
+        const next = { ...prev };
+        for (const r of results) {
+          next[`${r.arch}:${r.volume}`] = r;
+        }
+        return next;
+      });
+      const last = results[results.length - 1];
+      if (last) {
+        showToast(
+          'success',
+          `vfsbench (${last.volume}) 完成：${(last.wallMs / 1000).toFixed(2)}s（write ${last.writeTicks}t / read ${last.readTicks}t）`
+        );
+      }
     } catch (err) {
       showToast('error', err instanceof Error ? err.message : String(err));
     }
+  };
+
+  const handleRunInvariant = async (test: InvariantTestId) => {
+    setRunningInvariant(test);
+    try {
+      showToast('info', `正在实机执行 ${test}...`);
+      const { result } = await consoleApi.runInvariant(test);
+      setInvariantResults((prev) => ({ ...prev, [test]: result }));
+      showToast(result.passed ? 'success' : 'error', result.summary);
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setRunningInvariant(null);
+    }
+  };
+
+  const handleQuickSvcRecover = async () => {
+    await handleRunInvariant('svcrecovertest');
   };
 
   const drawerLinks: SourceLink[] = useMemo(() => {
@@ -368,19 +413,23 @@ export function App() {
           )}
 
           {activeTab === 'volumes' && (
-            <div className="panel-scroll">
-              <div style={{ color: 'var(--ink-secondary)' }}>
-                02 三卷文件系统视图加载中...
-              </div>
-            </div>
+            <VolumeExplorer
+              snapshot={snapshot}
+              onKillService={handleKillService}
+              onToast={showToast}
+            />
           )}
 
           {activeTab === 'benchmark' && (
-            <div className="panel-scroll">
-              <div style={{ color: 'var(--ink-secondary)' }}>
-                03 双架构性能基准与不变量验真视图加载中...
-              </div>
-            </div>
+            <BenchmarkView
+              arch={arch}
+              snapshot={snapshot}
+              liveBench={liveBench}
+              invariantResults={invariantResults}
+              runningInvariant={runningInvariant}
+              onRunBench={handleRunBench}
+              onRunInvariant={handleRunInvariant}
+            />
           )}
         </section>
 
