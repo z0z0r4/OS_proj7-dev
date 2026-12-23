@@ -25,6 +25,8 @@ static char console_buf[INPUT_BUF_SIZE];
 static uint console_r;
 static uint console_w;
 static uint console_e;
+static int tx_notify_vfs_armed;
+static char tx_stage[1024];
 
 static int
 uart_send_bytes(const char *buf, int n)
@@ -32,32 +34,31 @@ uart_send_bytes(const char *buf, int n)
   if(n <= 0)
     return 0;
 
-  // Retry transiently on EIPC_BUSY (e.g. uartd TX ring full) rather than
-  // failing console writes immediately.
-  for(int tries = 0; tries < 200; tries++){
-    struct ipc_request_msg req;
-    struct ipc_reply_msg resp;
-    struct ipc_grant grant;
+  struct ipc_request_msg req;
+  struct ipc_reply_msg resp;
+  struct ipc_grant grant;
 
-    memset(&req, 0, sizeof(req));
-    memset(&resp, 0, sizeof(resp));
-    req.tag = UART_OP_WRITE;
-    grant.va = (uint64)buf;
-    grant.len = (uint32)n;
-    grant.flags = IPC_GRANT_R;
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = UART_OP_WRITE;
+  grant.va = (uint64)buf;
+  grant.len = (uint32)n;
+  grant.flags = IPC_GRANT_R;
 
-    int rc = ipc_call_grant(uart_cap, &req, &resp, &grant, 1);
-    if(rc != EIPC_OK)
-      return -1;
-    if(resp.status == EIPC_BUSY){
-      pause(1);
-      continue;
+  int rc = ipc_call_grant(uart_cap, &req, &resp, &grant, 1);
+  if(rc != EIPC_OK){
+    if(rc == EIPC_DEAD && tx_notify_vfs_armed){
+      tx_notify_vfs_armed = 0;
+      if(vfs_notify_cap >= 0)
+        ipc_notify(vfs_notify_cap, VFS_NOTIFY_CONSOLE_TX);
     }
-    if(resp.status < 0 || resp.status > n)
-      return -1;
-    return resp.status;
+    return -1;
   }
-  return -1;
+  if(resp.status == UART_AGAIN)
+    return UART_AGAIN;
+  if(resp.status < 0 || resp.status > n)
+    return -1;
+  return resp.status;
 }
 
 static void
@@ -188,18 +189,27 @@ handle_write(const struct ipc_request_msg *req)
     return;
   }
 
-  char stage[256];
   uint32 off = 0;
   while(off < n){
     uint32 chunk = n - off;
-    if(chunk > sizeof(stage))
-      chunk = sizeof(stage);
-    if(ipc_grant_read(req->rcvid, 0, stage, off, chunk) != EIPC_OK){
+    if(chunk > sizeof(tx_stage))
+      chunk = sizeof(tx_stage);
+    if(ipc_grant_read(req->rcvid, 0, tx_stage, off, chunk) != EIPC_OK){
       rep.status = (off > 0) ? (int)off : -1;
       ipc_loop_reply(&srv_loop, req->rcvid, &rep);
       return;
     }
-    int sent = uart_send_bytes(stage, (int)chunk);
+    int sent = uart_send_bytes(tx_stage, (int)chunk);
+    if(sent == UART_AGAIN){
+      if(off == 0){
+        tx_notify_vfs_armed = 1;
+        rep.status = CONSOLE_AGAIN;
+      } else {
+        rep.status = (int)off;
+      }
+      ipc_loop_reply(&srv_loop, req->rcvid, &rep);
+      return;
+    }
     if(sent < 0){
       rep.status = (off > 0) ? (int)off : -1;
       ipc_loop_reply(&srv_loop, req->rcvid, &rep);
@@ -336,6 +346,13 @@ main(void)
     if(req.tag == IPC_TAG_NOTIFY){
       if(req.notify & CONSOLE_NOTIFY_UART_RX)
         pull_uart_rx();
+      if(req.notify & CONSOLE_NOTIFY_UART_TX){
+        if(tx_notify_vfs_armed){
+          tx_notify_vfs_armed = 0;
+          if(vfs_notify_cap >= 0)
+            ipc_notify(vfs_notify_cap, VFS_NOTIFY_CONSOLE_TX);
+        }
+      }
       continue;
     }
 

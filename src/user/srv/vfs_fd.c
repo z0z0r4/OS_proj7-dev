@@ -145,7 +145,8 @@ oldest_waiter(enum wait_kind kind, int pipe_id)
   for(int i = 0; i < NPROC; i++){
     if(waiters[i].kind != kind)
       continue;
-    if(kind != WAIT_CONSOLE_READ && waiters[i].pipe_id != pipe_id)
+    if(kind != WAIT_CONSOLE_READ && kind != WAIT_CONSOLE_WRITE &&
+       waiters[i].pipe_id != pipe_id)
       continue;
     if(best == 0 || waiters[i].seq < best->seq)
       best = &waiters[i];
@@ -421,6 +422,82 @@ pump_console_waiters(void)
   }
 }
 
+#define CONSOLE_WRITE_CHUNK 1024U
+
+int
+console_step_write(uint64 rcvid, uint32 len, uint32 *io_off)
+{
+  if(len == 0){
+    vfs_reply_status(rcvid, 0, 0);
+    return 1;
+  }
+
+  uint32 off = *io_off;
+  while(off < len){
+    uint32 chunk = len - off;
+    if(chunk > CONSOLE_WRITE_CHUNK)
+      chunk = CONSOLE_WRITE_CHUNK;
+
+    int rc = ipc_grant_read(rcvid, 0, vfs_stage, off, chunk);
+    if(rc == EIPC_DEAD){
+      *io_off = off;
+      return 1;
+    }
+    if(rc != EIPC_OK){
+      *io_off = off;
+      vfs_reply_status(rcvid, (off > 0) ? (int)off : -1, 0);
+      return 1;
+    }
+
+    struct ipc_request_msg creq;
+    struct ipc_reply_msg cresp;
+    struct ipc_grant cgrant;
+    memset(&creq, 0, sizeof(creq));
+    memset(&cresp, 0, sizeof(cresp));
+    creq.tag = CONSOLE_OP_WRITE;
+    cgrant.va = (uint64)vfs_stage;
+    cgrant.len = chunk;
+    cgrant.flags = IPC_GRANT_R;
+
+    if(ipc_call_grant(vfs_console_cap, &creq, &cresp, &cgrant, 1) != EIPC_OK){
+      *io_off = off;
+      vfs_reply_status(rcvid, (off > 0) ? (int)off : -1, 0);
+      return 1;
+    }
+    if(cresp.status == CONSOLE_AGAIN){
+      *io_off = off;
+      return 0;
+    }
+    if(cresp.status <= 0 || (uint32)cresp.status > chunk){
+      *io_off = off;
+      vfs_reply_status(rcvid, (off > 0) ? (int)off : -1, 0);
+      return 1;
+    }
+    off += (uint32)cresp.status;
+  }
+
+  *io_off = off;
+  vfs_reply_status(rcvid, (int)len, 0);
+  return 1;
+}
+
+void
+pump_console_write_waiters(void)
+{
+  for(;;){
+    struct io_waiter *w = oldest_waiter(WAIT_CONSOLE_WRITE, -1);
+    if(w == 0)
+      break;
+    uint32 off = w->off;
+    if(console_step_write(w->rcvid, w->len, &off)){
+      memset(w, 0, sizeof(*w));
+    } else {
+      w->off = off;
+      break;
+    }
+  }
+}
+
 // ---- Process lifecycle hooks (sender_pid == 0 strictly enforced) ----
 
 int
@@ -488,11 +565,14 @@ handle_hook_exit(const struct ipc_request_msg *req)
 
   int pid = (int)req->data[0];
 
-  int had_console_waiter = 0;
+  int had_console_read_waiter = 0;
+  int had_console_write_waiter = 0;
   for(int i = 0; i < NPROC; i++){
     if(waiters[i].kind != WAIT_NONE && waiters[i].pid == pid){
       if(waiters[i].kind == WAIT_CONSOLE_READ)
-        had_console_waiter = 1;
+        had_console_read_waiter = 1;
+      else if(waiters[i].kind == WAIT_CONSOLE_WRITE)
+        had_console_write_waiter = 1;
       memset(&waiters[i], 0, sizeof(waiters[i]));
     }
   }
@@ -514,8 +594,10 @@ handle_hook_exit(const struct ipc_request_msg *req)
     vp->pid = 0;
   }
 
-  if(had_console_waiter)
+  if(had_console_read_waiter)
     pump_console_waiters();
+  if(had_console_write_waiter)
+    pump_console_write_waiters();
 
   return 0;
 }

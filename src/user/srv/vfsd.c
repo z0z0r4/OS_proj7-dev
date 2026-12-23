@@ -306,32 +306,14 @@ handle_write(const struct ipc_request_msg *req)
   }
 
   if(vf->type == VF_CONSOLE){
-    uint32 done = 0;
-    while(done < (uint32)n){
-      uint32 chunk = (uint32)n - done;
-      if(chunk > STAGE_SZ)
-        chunk = STAGE_SZ;
-      if(ipc_grant_read(req->rcvid, 0, vfs_stage, done, chunk) != EIPC_OK)
-        return (done > 0) ? (int)done : -1;
-
-      struct ipc_request_msg creq;
-      struct ipc_reply_msg cresp;
-      struct ipc_grant cgrant;
-      memset(&creq, 0, sizeof(creq));
-      memset(&cresp, 0, sizeof(cresp));
-      creq.tag = CONSOLE_OP_WRITE;
-      cgrant.va = (uint64)vfs_stage;
-      cgrant.len = chunk;
-      cgrant.flags = IPC_GRANT_R;
-
-      if(ipc_call_grant(vfs_console_cap, &creq, &cresp, &cgrant, 1) != EIPC_OK ||
-         cresp.status < 0 || (uint32)cresp.status > chunk)
-        return (done > 0) ? (int)done : -1;
-      done += (uint32)cresp.status;
-      if((uint32)cresp.status < chunk)
-        break;
-    }
-    return (int)done;
+    uint32 off = 0;
+    if(oldest_waiter(WAIT_CONSOLE_WRITE, -1) == 0 &&
+       console_step_write(req->rcvid, (uint32)n, &off))
+      return VFS_DEFERRED;
+    if(park_waiter(WAIT_CONSOLE_WRITE, req->sender_pid, -1,
+                   req->rcvid, (uint32)n, off) < 0)
+      return (off > 0) ? (int)off : -1;
+    return VFS_DEFERRED;
   }
 
   if(vf->type == VF_INODE && vf->vp != 0){
@@ -744,6 +726,8 @@ main(void)
         (void)vfs_recover_mount(FS_FAT32);
       if(req.notify & VFS_NOTIFY_CONSOLE_RX)
         pump_console_waiters();
+      if(req.notify & VFS_NOTIFY_CONSOLE_TX)
+        pump_console_write_waiters();
       continue;
     }
 

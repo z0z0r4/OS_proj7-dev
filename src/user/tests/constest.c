@@ -8,12 +8,16 @@
 #include "kernel/include/types.h"
 #include "kernel/include/memlayout.h"
 #include "include/stat.h"
+#include "include/fcntl.h"
 #include "kernel/include/ipc.h"
 #include "kernel/include/devdrv.h"
 #include "user/lib/user.h"
 
 #define DUMMY_MMIO_PA 0x10000000UL
 #define DUMMY_MMIO_SZ 4096UL
+#define BULK_TX_SZ    6000
+
+static char bulk_tx_buf[BULK_TX_SZ];
 
 static void
 fail(const char *msg)
@@ -190,6 +194,95 @@ test_concurrent_writers(void)
   }
 }
 
+static void
+test_bulk_write_and_kill_isolation(void)
+{
+  // Exceed uartd TX_BUF_SZ (4096 B) across concurrent writers while exercising
+  // pipes, filesystem ops, fork/exit hooks, and mid-write kill cleanup in vfsd.
+  for(int i = 0; i < BULK_TX_SZ; i++)
+    bulk_tx_buf[i] = ((i % 80) == 79) ? '\n' : ('a' + (i % 26));
+  bulk_tx_buf[BULK_TX_SZ - 1] = '\n';
+
+  int victim = fork();
+  if(victim < 0)
+    fail("fork killed bulk writer failed");
+  if(victim == 0){
+    for(int r = 0; r < 8; r++){
+      if(write(1, bulk_tx_buf, BULK_TX_SZ) != BULK_TX_SZ)
+        exit(1);
+    }
+    exit(0);
+  }
+
+  int writer = fork();
+  if(writer < 0)
+    fail("fork completing bulk writer failed");
+  if(writer == 0){
+    if(write(1, bulk_tx_buf, BULK_TX_SZ) != BULK_TX_SZ)
+      exit(1);
+    exit(0);
+  }
+
+  // Concurrent pipe, filesystem, and fork/exit activity through vfsd while
+  // console TX is saturated.
+  int pfd[2];
+  if(pipe(pfd) < 0)
+    fail("pipe during bulk console write failed");
+  const char *ptok = "CT_PIPE_ASYNC_71";
+  int plen = strlen(ptok);
+  if(write(pfd[1], ptok, plen) != plen)
+    fail("pipe write during bulk console write failed");
+  char pbuf[32];
+  memset(pbuf, 0, sizeof(pbuf));
+  if(read(pfd[0], pbuf, plen) != plen || strcmp(pbuf, ptok) != 0)
+    fail("pipe readback during bulk console write failed");
+  close(pfd[0]);
+  close(pfd[1]);
+
+  int ffd = open("/ct_async_probe", O_CREATE | O_RDWR | O_TRUNC);
+  if(ffd < 0)
+    fail("file open during bulk console write failed");
+  if(write(ffd, ptok, plen) != plen)
+    fail("file write during bulk console write failed");
+  close(ffd);
+  ffd = open("/ct_async_probe", O_RDONLY);
+  if(ffd < 0)
+    fail("file reopen during bulk console write failed");
+  memset(pbuf, 0, sizeof(pbuf));
+  if(read(ffd, pbuf, plen) != plen || strcmp(pbuf, ptok) != 0)
+    fail("file readback during bulk console write failed");
+  close(ffd);
+  if(unlink("/ct_async_probe") < 0)
+    fail("file unlink during bulk console write failed");
+
+  // Kill the looping bulk writer mid-flight and reap both children in any order.
+  (void)kill(victim);
+  int got_victim = 0;
+  int got_writer = 0;
+  for(int i = 0; i < 2; i++){
+    int st = -1;
+    int wpid = wait(&st);
+    if(wpid == victim){
+      got_victim = 1;
+    } else if(wpid == writer){
+      if(st != 0)
+        fail("completing bulk writer exited with error");
+      got_writer = 1;
+    } else {
+      fail("wait returned unexpected child pid");
+    }
+  }
+  if(!got_victim || !got_writer)
+    fail("missing bulk writer child exit");
+
+  const char *post = "\nconstest: POST_KILL_WRITE_OK\n";
+  int post_len = strlen(post);
+  if(write(1, post, post_len) != post_len)
+    fail("post-kill console write failed");
+
+  printf("constest: ASYNC_TX_OK=%d\n", BULK_TX_SZ);
+}
+
 int
 main(void)
 {
@@ -198,6 +291,7 @@ main(void)
   test_init_kill_protection();
   test_read_edge_and_kill();
   test_concurrent_writers();
+  test_bulk_write_and_kill_isolation();
 
   printf("constest: ALL_OK\n");
   exit(0);

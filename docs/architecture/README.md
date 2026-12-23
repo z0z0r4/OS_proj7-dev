@@ -100,7 +100,7 @@ flowchart TB
 ### 6. 中断路由、MMIO 映射、串口/终端分层与驱动预授权启动
 - **三层中断解耦与默认拒绝独占授权**：纯软件 IPC（`ipc.c`）→ 中断路由与独占授权（`irq.c`）→ 双架构中断控制器 HAL（RISC-V PLIC / LoongArch64 LS7A APIC + EXTIOI）。中断管理拆分为正交原语（路由 `bind/unbind`、控制器开关 `enable/disable`、完成应答 `ack`）；`proc_irq_authorized()` 对硬件中断实行默认拒绝，`UART0_IRQ` 与 `VIRTIO0_IRQ` 仅能由 `init` 通过 `irq_grant` 按全局唯一 owner + PID 代次表独占授予对应驱动进程，并在进程退出时幂等回收。
 - **正交服务创建、高位 MMIO 映射与 `spawn_service` 预授权初始化**：`fork_svc` 仅负责从预留服务池 `[0, NPROC_SVC)` 分配 `PFLAG_SERVICE` 进程，与具体设备或中断解耦；`dvmmap` / `dvmunmap` 将经 `dev_grant` 单设备归属与 HAL 白名单双重校验的外设物理窗口映射至 `[DEV_MMIO_BASE, DEV_MMIO_TOP)`（LoongArch64 强制强序非缓存 `MAT_SUC` 并保留页内偏移），退出或 `exec` 时按 `do_free=0` 安全卸载，绝不混入 `kfree`。`init` 在 `spawn_service` 引导握手阶段（子进程 `exec` 前）即一次性完成 `proc_set_tier`、`dev_grant`、`irq_grant` 与最小权限 `CAP_R` 注入，因此 `uartd` 与 `virtio_diskd` 在 `main()` 入口即可直接初始化硬件与绑定 IRQ，随后再通过 `PING` 向 `init` 确认就绪，无需额外 `hw_ready` `PING` 门控。
-- **串口与终端分层 + `early_uart` 兜底**：`uartd` 独占 16550A MMIO 与 `UART0_IRQ`，内置 1 KiB RX 与 4 KiB TX 环形缓冲，按 TX 队列动态开关 `IER_TX_ENABLE` 中断驱动发送并结合 `pending_tx_rcvid` 延迟应答提供原始字节流收发；`consoled` 零硬件特权，仅负责规范行规程与 `Ctrl-P`（`SYS_procdump`）；内核仅保留无锁、仅发送的轮询 `early_uart` 用于开机早期打印与 `panic` 兜底。
+- **串口与终端分层 + `early_uart` 兜底**：`uartd` 独占 16550A MMIO 与 `UART0_IRQ`，内置 1 KiB RX 与 4 KiB TX 环形缓冲，提供永不阻塞的原始字节流收发（TX 缓冲满时立即返回 `UART_AGAIN` 并在排空至低水位后通过 `CONSOLE_NOTIFY_UART_TX` 异步唤醒上层）；`consoled` 零硬件特权，负责规范行规程、`Ctrl-P`（`SYS_procdump`）及非阻塞输出透传（配合 `VFS_NOTIFY_CONSOLE_TX` 驱动 `vfsd` 的 `WAIT_CONSOLE_WRITE` 延迟应答队列，避免慢串口阻塞 `vfsd`）；内核仅保留无锁、仅发送的轮询 `early_uart` 用于开机早期打印与 `panic` 兜底。
 
 ### 7. `/boot/init` 运行期服务监管与诚实故障自愈
 - **PID 1 常驻监管与防杀保护**：内核 `kkill()` 显式拒绝用户态杀死 `initproc`（PID 1），保障系统监管者自身不被误杀；`/boot/init` 在常驻 `wait()` 主循环中按服务 PID 追踪全部 7 个常驻服务，监测到任一服务异常退出时从只读 `/boot/*` 原位重启，重新授予所需 IRQ 与最小权限能力，并等待 `PING` 握手成功后恢复服务。

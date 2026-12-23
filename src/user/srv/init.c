@@ -95,7 +95,7 @@ notify_vfs_service_down(enum svc_id id)
   switch(id){
   case SVC_UART:
   case SVC_CONSOLE:
-    notify_vfs(VFS_NOTIFY_CONSOLE_RX);
+    notify_vfs(VFS_NOTIFY_CONSOLE_RX | VFS_NOTIFY_CONSOLE_TX);
     break;
   case SVC_XV6FS:
     notify_vfs(VFS_NOTIFY_ROOT_DOWN);
@@ -689,6 +689,8 @@ recover_one_service(enum svc_id id)
     if(svc_pids[SVC_FAT32] > 0)
       notify_vfs(VFS_NOTIFY_FAT32_RESTART);
   }
+  if((id == SVC_UART || id == SVC_CONSOLE) && svc_pids[SVC_VFS] > 0)
+    notify_vfs(VFS_NOTIFY_CONSOLE_RX | VFS_NOTIFY_CONSOLE_TX);
   if(id == SVC_XV6FS && svc_pids[SVC_VFS] > 0)
     notify_vfs(VFS_NOTIFY_ROOT_RESTART);
   if(id == SVC_EXT2 && svc_pids[SVC_VFS] > 0)
