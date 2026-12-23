@@ -47,8 +47,10 @@ export function BenchmarkView({
     <>
       <div className="mod-header">
         <div className="mod-title-group">
-          <span className="mod-code">MOD.A // 03</span>
-          <span className="mod-title">双架构性能基准（vs 宏内核 c4efc2f）与不变量验真</span>
+          <span className="mod-title">双架构性能基准与不变量验真</span>
+          <span style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+            对照宏内核基线 c4efc2f
+          </span>
         </div>
         <span
           style={{
@@ -102,7 +104,7 @@ export function BenchmarkView({
                 端到端实测对比（越短越快 · 灰条=宏内核基线 c4efc2f · 绿/黑条=纯微内核 · 橙标=本次实机）
               </div>
               <div style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
-                基线数据源自 docs/benchmark.md（SMP 3）；点击右侧按钮直接在 MOD.B 实机运行 vfsbench 叠加实时成绩
+                基线数据源自 docs/benchmark.md（SMP 3）；可在右侧实机终端即时运行 vfsbench 叠加本次成绩
               </div>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -151,16 +153,12 @@ export function BenchmarkView({
             </div>
 
             {BENCHMARK_BASELINES.map((row) => {
-              const rvLive = row.volume
-                ? liveBench[`riscv:${row.volume}`]
-                : row.id === 'boot' && arch === 'riscv' && snapshot?.bootMs
-                  ? { wallMs: snapshot.bootMs }
-                  : undefined;
-              const laLive = row.volume
-                ? liveBench[`loongarch:${row.volume}`]
-                : row.id === 'boot' && arch === 'loongarch' && snapshot?.bootMs
-                  ? { wallMs: snapshot.bootMs }
-                  : undefined;
+              const rvLive = row.volume ? liveBench[`riscv:${row.volume}`] : undefined;
+              const laLive = row.volume ? liveBench[`loongarch:${row.volume}`] : undefined;
+              const liveBootSec =
+                row.id === 'boot' && snapshot?.bootMs
+                  ? (snapshot.bootMs / 1000).toFixed(2)
+                  : null;
 
               const renderSide = (
                 sideArch: Arch,
@@ -222,6 +220,17 @@ export function BenchmarkView({
                         />
                       )}
                     </div>
+                    {row.id === 'boot' && isActive && liveBootSec && (
+                      <div
+                        style={{
+                          fontFamily: 'var(--font-mono)',
+                          fontSize: 10,
+                          color: 'var(--ink-secondary)',
+                        }}
+                      >
+                        本次实机冷启动：{liveBootSec}s
+                      </div>
+                    )}
                     {live && 'writeTicks' in live && live.writeTicks !== undefined && (
                       <div
                         style={{

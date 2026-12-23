@@ -258,7 +258,7 @@ export function NodeDeck({
           </button>
         </div>
         <span className="deck-hint">
-          可点选图中任意节点（含 sh、8 个核心服务与底部内核 TCB）对比隔离边界
+          点击图中任意节点可查看隔离边界、源码或实机注入故障
         </span>
       </div>
 

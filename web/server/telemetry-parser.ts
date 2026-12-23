@@ -296,7 +296,7 @@ export function parseInvariantOutput(
         passed: ok,
         summary: ok
           ? '14/14 项能力授权、单接收者代次与 EIPC_TOPO 截断全部通过'
-          : 'ipctest 未出现全部通过标记，请检查 MOD.B 输出',
+          : 'ipctest 未出现全部通过标记，请检查右侧 QEMU 终端输出',
       };
     }
     case 'svcrecovertest': {
@@ -308,7 +308,7 @@ export function parseInvariantOutput(
         passed: ok,
         summary: ok
           ? `ALL_OK · 实机完成 ${restarts} 次服务重启与洁净态幂等回归`
-          : 'svcrecovertest 失败或超时，请查看 MOD.B 日志',
+          : 'svcrecovertest 失败或超时，请查看右侧 QEMU 终端日志',
       };
     }
     case 'fscktest': {
@@ -320,7 +320,7 @@ export function parseInvariantOutput(
         passed: ok,
         summary: ok
           ? `ALL_OK${tok ? ` · ${tok[1]}` : ''}`
-          : 'fscktest 失败，请查看 MOD.B 输出',
+          : 'fscktest 失败，请查看右侧 QEMU 终端输出',
       };
     }
     case 'dvmmap_pmem': {

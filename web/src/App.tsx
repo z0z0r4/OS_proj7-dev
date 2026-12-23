@@ -77,6 +77,8 @@ export function App() {
   const termRef = useRef<TerminalPaneHandle | null>(null);
   const wsRef = useRef<ReturnType<typeof connectConsoleWs> | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const runningInvariantRef = useRef<InvariantTestId | null>(null);
+  runningInvariantRef.current = runningInvariant;
 
   const showToast = useCallback(
     (level: ToastState['level'], text: string) => {
@@ -124,6 +126,8 @@ export function App() {
             }));
             break;
           case 'service_event':
+            // Avoid spamming 15+ toasts while svcrecovertest / fscktest is executing
+            if (runningInvariantRef.current !== null) break;
             if (msg.event === 'restarted') {
               showToast(
                 'success',
@@ -322,7 +326,7 @@ export function App() {
       <header className="top-bar">
         <div className="brand-group">
           <span className="brand-led" />
-          <span className="brand-title">HN-xv6 // BENCH 01</span>
+          <span className="brand-title">HN-xv6</span>
           <span className="brand-sub">双架构纯机制微内核实机控制台</span>
         </div>
 
@@ -386,12 +390,11 @@ export function App() {
 
       {/* ====== Core Dual-Module Workspace ====== */}
       <main className="workspace">
-        <section className="mod-a" aria-label="MOD.A 架构与交互视图">
+        <section className="mod-a" aria-label="主视图工作区">
           {activeTab === 'topology' && (
             <>
               <div className="mod-header">
                 <div className="mod-title-group">
-                  <span className="mod-code">MOD.A</span>
                   <span className="mod-title">分层隔离架构与 IPC 通信图谱</span>
                 </div>
                 <div className="legend-row">

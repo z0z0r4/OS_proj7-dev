@@ -312,11 +312,13 @@ export function AudioNarrationBar({
           ))}
         </div>
 
-        <div className="vu-meter" aria-hidden="true">
-          {vuLevels.map((h, i) => (
-            <span key={i} className="vu-bar" style={{ height: `${h}px` }} />
-          ))}
-        </div>
+        {playing && !muted && (
+          <div className="vu-meter" aria-hidden="true">
+            {vuLevels.map((h, i) => (
+              <span key={i} className="vu-bar" style={{ height: `${h}px` }} />
+            ))}
+          </div>
+        )}
 
         <button
           type="button"

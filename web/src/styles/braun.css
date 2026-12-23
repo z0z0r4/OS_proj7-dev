@@ -885,10 +885,38 @@ textarea {
   padding: 8px 10px;
   background: var(--terminal-bg);
   overflow: hidden;
+  display: flex;
+}
+
+.term-canvas-host {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
 }
 
 .term-body .xterm {
   height: 100%;
+}
+
+.term-body .xterm-viewport {
+  scrollbar-width: thin;
+  scrollbar-color: #4a4942 #1a1a18;
+}
+
+.term-body .xterm-viewport::-webkit-scrollbar {
+  width: 8px;
+}
+
+.term-body .xterm-viewport::-webkit-scrollbar-track {
+  background: #1a1a18;
+}
+
+.term-body .xterm-viewport::-webkit-scrollbar-thumb {
+  background: #4a4942;
+  border-radius: 4px;
 }
 
 .term-footer {

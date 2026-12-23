@@ -1034,23 +1034,22 @@ export function TopologyGraph({
             x={666}
             y={376}
             textAnchor="end"
-            fontSize={11}
+            fontFamily="var(--font-mono)"
+            fontSize={10.5}
             fontWeight={600}
             fill={
               virtioSvc?.status === 'fused'
                 ? '#DC2626'
-                : selectedNode === 'virtio_diskd'
-                  ? '#EA580C'
+                : virtioSvc?.verified
+                  ? '#15803D'
                   : '#7D7B73'
             }
           >
             {virtioSvc?.status === 'fused'
               ? '端点已熔断'
               : virtioSvc?.verified
-                ? '已验证 · 透明自愈'
-                : selectedNode === 'virtio_diskd'
-                  ? '已选中 · 待注入'
-                  : profile.blkBus}
+                ? '透明自愈 ✓'
+                : profile.blkBus}
           </text>
           <text x={169} y={401} fontSize={10.5} fill="#585751">
             {profile.virtioSubtitle}

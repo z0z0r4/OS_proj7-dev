@@ -32,21 +32,21 @@ const VOLUME_META: Array<{
     id: 'xv6',
     mountPoint: '/',
     title: '/  (xv6fs)',
-    spec: 'dev 1 · WAL 日志 · 根卷',
+    spec: 'dev 1 · WAL 日志',
     service: 'xv6fsd',
   },
   {
     id: 'ext2',
     mountPoint: '/mnt',
     title: '/mnt  (ext2)',
-    spec: 'dev 2 · s_state 脏位自愈',
+    spec: 'dev 2 · s_state 脏位',
     service: 'ext2d',
   },
   {
     id: 'fat32',
     mountPoint: '/fat',
     title: '/fat  (FAT32)',
-    spec: 'dev 3 · LFN 长文件名 · FAT[1]',
+    spec: 'dev 3 · LFN · FAT[1]',
     service: 'fat32d',
   },
 ];
@@ -292,7 +292,7 @@ export function VolumeExplorer({
     if (kind === 'elf') {
       onToast(
         'info',
-        `${entry.name} (${formatBytes(entry.size)}) 为编译后的用户态 ELF 可执行程序，可直接在右侧 MOD.B 终端输入 ${entry.name} 运行`
+        `${entry.name} (${formatBytes(entry.size)}) 为编译后的用户态 ELF 可执行程序，可直接在右侧 QEMU 终端输入 ${entry.name} 运行`
       );
       return;
     }
@@ -411,8 +411,10 @@ export function VolumeExplorer({
     <>
       <div className="mod-header">
         <div className="mod-title-group">
-          <span className="mod-code">MOD.A // 02</span>
-          <span className="mod-title">三卷文件系统实机浏览器（1:1 映射 MOD.B 命令）</span>
+          <span className="mod-title">三卷文件系统实机浏览器</span>
+          <span style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+            所有操作 1:1 映射右侧实时 QEMU 命令
+          </span>
         </div>
         <button
           type="button"
@@ -862,7 +864,7 @@ export function VolumeExplorer({
                               {kind === 'elf' ? 'ELF 程序' : '二进制/大文件'}
                             </span>
                           )}
-                          {kind !== 'device' && kind !== 'elf' && (
+                          {kind !== 'device' && kind !== 'elf' && ent.name !== 'lost+found' && (
                             <button
                               type="button"
                               className="chip-btn danger"

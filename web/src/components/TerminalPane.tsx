@@ -25,39 +25,36 @@ interface TerminalPaneProps {
   onReset: () => void;
 }
 
-// Colorize complete notable lines without holding partial interactive echo bytes.
-function decorateTerminalChunk(chunk: string, atLineStart: boolean): string {
-  if (!chunk.includes('\n')) return chunk;
-  const parts = chunk.split('\n');
-  const decorated = parts.map((line, idx) => {
-    // Do not touch trailing partial line fragment
-    if (idx === parts.length - 1) return line;
-    // Allow init: supervision notices printed right after `$ ` prompt to highlight,
-    // while avoiding mid-word split coloring on arbitrary continuations.
-    if (idx === 0 && !atLineStart && !/^init:\s+/.test(line)) return line;
-    if (/init:\s+restarted\s+/.test(line)) {
-      return `\x1b[48;2;72;38;18m\x1b[38;2;253;186;116m${line}\x1b[0m`;
-    }
-    if (/crash loop detected|failed to restart/.test(line)) {
-      return `\x1b[48;2;92;24;24m\x1b[38;2;254;202;202m${line}\x1b[0m`;
-    }
-    if (
-      /ALL_OK|ALL IPC TESTS PASSED|clean \(\d+ repaired\)|mount:\s+(ext2|fat32)/.test(
-        line
-      )
-    ) {
-      return `\x1b[38;2;74;222;128m${line}\x1b[0m`;
-    }
-    if (/^vfsbench:\s+(write|read)/.test(line)) {
-      return `\x1b[38;2;253;224;71m${line}\x1b[0m`;
-    }
-    if (/^(init: starting sh|xv6 kernel is booting|hart \d starting|initramfs:)/.test(line)) {
-      return `\x1b[38;2;168;166;158m${line}\x1b[0m`;
-    }
-    return line;
-  });
-  return decorated.join('\n');
+// Colorize complete notable lines cleanly without holding interactive echo.
+function colorizeCompleteLine(line: string): string {
+  if (/init:\s+restarted\s+/.test(line)) {
+    return `\x1b[1;38;2;251;146;60m${line}\x1b[0m`;
+  }
+  if (/crash loop detected|failed to restart/.test(line)) {
+    return `\x1b[1;38;2;248;113;113m${line}\x1b[0m`;
+  }
+  if (
+    /ALL_OK|ALL IPC TESTS PASSED|clean \(\d+ repaired\)|mount:\s+(ext2|fat32)/.test(
+      line
+    )
+  ) {
+    return `\x1b[38;2;74;222;128m${line}\x1b[0m`;
+  }
+  if (/^vfsbench:\s+(write|read)/.test(line)) {
+    return `\x1b[38;2;253;224;71m${line}\x1b[0m`;
+  }
+  if (
+    /^(init: starting sh|xv6 kernel is booting|hart \d starting|initramfs:)/.test(
+      line
+    )
+  ) {
+    return `\x1b[38;2;168;166;158m${line}\x1b[0m`;
+  }
+  return line;
 }
+
+const COALESCE_PREFIX_RE =
+  /^(?:\$\s*)?(?:init:|vfsbench:|fsck:|mount:|===|svcrecovertest|fscktest|dvmmaptest|pmemtest)/;
 
 export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(
   function TerminalPane(
@@ -77,7 +74,8 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(
     const containerRef = useRef<HTMLDivElement | null>(null);
     const termRef = useRef<Terminal | null>(null);
     const fitRef = useRef<FitAddon | null>(null);
-    const atLineStartRef = useRef(true);
+    const pendingLineRef = useRef('');
+    const flushTimerRef = useRef<number | null>(null);
     const stdinCallbackRef = useRef(onUserStdin);
     stdinCallbackRef.current = onUserStdin;
 
@@ -113,25 +111,39 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(
       const fit = new FitAddon();
       term.loadAddon(fit);
       term.open(el);
-      fit.fit();
+
+      const safeFit = () => {
+        try {
+          const dims = fit.proposeDimensions();
+          if (dims && dims.cols > 12 && dims.rows > 4) {
+            // Keep a 1-column safety margin so long wrapped lines never touch the scrollbar
+            term.resize(Math.max(12, dims.cols - 1), dims.rows);
+          }
+        } catch {
+          // ignore resize during unmount
+        }
+      };
+
+      safeFit();
+      const rafId = window.requestAnimationFrame(safeFit);
+      void document.fonts?.ready.then(safeFit);
 
       const disp = term.onData((data) => {
         stdinCallbackRef.current(data);
       });
 
-      const ro = new ResizeObserver(() => {
-        try {
-          fit.fit();
-        } catch {
-          // ignore resize during unmount
-        }
-      });
+      const ro = new ResizeObserver(safeFit);
       ro.observe(el);
 
       termRef.current = term;
       fitRef.current = fit;
 
       return () => {
+        if (flushTimerRef.current !== null) {
+          window.clearTimeout(flushTimerRef.current);
+          flushTimerRef.current = null;
+        }
+        window.cancelAnimationFrame(rafId);
         ro.disconnect();
         disp.dispose();
         term.dispose();
@@ -142,17 +154,51 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(
 
     useImperativeHandle(ref, () => ({
       write(chunk: string) {
-        const out = decorateTerminalChunk(chunk, atLineStartRef.current);
-        if (chunk.length > 0) {
-          atLineStartRef.current = chunk.endsWith('\n');
+        const term = termRef.current;
+        if (!term || !chunk) return;
+        if (flushTimerRef.current !== null) {
+          window.clearTimeout(flushTimerRef.current);
+          flushTimerRef.current = null;
         }
-        termRef.current?.write(out);
+
+        const combined = pendingLineRef.current + chunk;
+        pendingLineRef.current = '';
+
+        const parts = combined.split('\n');
+        const tail = parts.pop() ?? '';
+
+        if (parts.length > 0) {
+          const colored = parts.map(colorizeCompleteLine).join('\n') + '\n';
+          term.write(colored);
+        }
+
+        if (tail.length > 0) {
+          // Only hold a partial line briefly (18ms) if it starts with a known
+          // telemetry prefix so split TCP frames color consistently; interactive
+          // keystrokes and `$ ` prompts flush with 0ms latency.
+          if (COALESCE_PREFIX_RE.test(tail)) {
+            pendingLineRef.current = tail;
+            flushTimerRef.current = window.setTimeout(() => {
+              flushTimerRef.current = null;
+              if (pendingLineRef.current) {
+                termRef.current?.write(pendingLineRef.current);
+                pendingLineRef.current = '';
+              }
+            }, 18);
+          } else {
+            term.write(tail);
+          }
+        }
       },
       reset(banner?: string) {
         const term = termRef.current;
         if (!term) return;
+        if (flushTimerRef.current !== null) {
+          window.clearTimeout(flushTimerRef.current);
+          flushTimerRef.current = null;
+        }
+        pendingLineRef.current = '';
         term.reset();
-        atLineStartRef.current = true;
         if (banner) {
           term.writeln(`\x1b[38;2;140;138;130m${banner}\x1b[0m`);
         }
@@ -168,9 +214,9 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(
     const ready = Boolean(snapshot?.ready);
 
     return (
-      <section className="mod-b" aria-label="MOD.B 实机 QEMU 串口终端">
+      <section className="mod-b" aria-label="QEMU 实时串口终端">
         <div className="term-header">
-          <span className="term-title">MOD.B // LIVE QEMU PTY</span>
+          <span className="term-title">QEMU 实时串口终端</span>
           <div className="term-meta">
             {busy && snapshot?.busyLabel && (
               <span
@@ -196,7 +242,9 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(
           </div>
         </div>
 
-        <div className="term-body" ref={containerRef} />
+        <div className="term-body">
+          <div className="term-canvas-host" ref={containerRef} />
+        </div>
 
         <div className="term-footer">
           <div className="term-keycaps">
