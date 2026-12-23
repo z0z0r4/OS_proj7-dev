@@ -19,6 +19,7 @@ interface NodeDeckProps {
   ready: boolean;
   onKill: (svc: ServiceId) => void;
   onCrashLoop: (svc: ServiceId) => void;
+  onReset: () => void;
   onOpenSource: () => void;
   onSelectService: (svc: ServiceId) => void;
 }
@@ -32,6 +33,7 @@ export function NodeDeck({
   ready,
   onKill,
   onCrashLoop,
+  onReset,
   onOpenSource,
   onSelectService,
 }: NodeDeckProps) {
@@ -154,48 +156,76 @@ export function NodeDeck({
         </div>
 
         <div className="diag-card">
-          <div className="diag-label">如何恢复（实时步骤）</div>
-          <div className="steps-chain">
-            {meta.recoverySteps.map((step, idx) => {
-              const cls =
-                activeStepIndex === null
-                  ? serviceState?.verified
-                    ? 'done'
-                    : ''
-                  : idx < activeStepIndex
-                    ? 'done'
-                    : idx === activeStepIndex
-                      ? 'active'
-                      : '';
-              return (
-                <span key={step} style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
-                  <span className={`step-chip ${cls}`}>{step}</span>
-                  {idx < meta.recoverySteps.length - 1 && (
-                    <span className="step-arrow">→</span>
-                  )}
-                </span>
-              );
-            })}
+          <div className="diag-label">
+            {isFused ? '熔断状态说明' : '如何恢复（实时步骤）'}
           </div>
+          {isFused ? (
+            <div className="steps-chain" style={{ color: 'var(--danger)' }}>
+              <span className="step-chip fused-chip">5s 内连崩 &gt;5 次</span>
+              <span className="step-arrow">→</span>
+              <span className="step-chip fused-chip">init 关闭端点隔离</span>
+              <span className="step-arrow">→</span>
+              <span className="step-chip done">其余服务正常</span>
+            </div>
+          ) : (
+            <div className="steps-chain">
+              {meta.recoverySteps.map((step, idx) => {
+                const cls =
+                  activeStepIndex === null
+                    ? serviceState?.verified
+                      ? 'done'
+                      : ''
+                    : idx < activeStepIndex
+                      ? 'done'
+                      : idx === activeStepIndex
+                        ? 'active'
+                        : '';
+                return (
+                  <span key={step} style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                    <span className={`step-chip ${cls}`}>{step}</span>
+                    {idx < meta.recoverySteps.length - 1 && (
+                      <span className="step-arrow">→</span>
+                    )}
+                  </span>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         <div className="deck-actions">
-          <button
-            type="button"
-            className="btn-kill"
-            disabled={!ready || busy || isFused || pid === null}
-            onClick={() => {
-              setConfirmFuseFor(null);
-              onKill(selectedService);
-            }}
-          >
-            <span>⚡</span>
-            <span>
-              {selectedService === 'init'
-                ? '尝试终止 kill 1'
-                : `强制终止 kill ${pid ?? '?'}`}
-            </span>
-          </button>
+          {isFused ? (
+            <button
+              type="button"
+              className="btn-reset-fuse"
+              disabled={busy}
+              onClick={() => {
+                setConfirmFuseFor(null);
+                onReset();
+              }}
+              title="端点已被 init 永久关闭，点击冷重启干净副本恢复该服务"
+            >
+              <span>↺</span>
+              <span>已熔断 · 点击 RESET</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn-kill"
+              disabled={!ready || busy || pid === null}
+              onClick={() => {
+                setConfirmFuseFor(null);
+                onKill(selectedService);
+              }}
+            >
+              <span>⚡</span>
+              <span>
+                {selectedService === 'init'
+                  ? '尝试终止 kill 1'
+                  : `强制终止 kill ${pid ?? '?'}`}
+              </span>
+            </button>
+          )}
           <button
             type="button"
             className="btn-fuse"
@@ -204,12 +234,14 @@ export function NodeDeck({
             }
             onClick={handleFuseClick}
             title={
-              selectedService === 'init'
-                ? 'PID 1 受内核 kkill() 保护无法连杀'
-                : '5秒内连续崩溃超过5次触发 init 崩溃循环熔断'
+              isFused
+                ? '已触发 5 秒窗崩溃循环熔断'
+                : selectedService === 'init'
+                  ? 'PID 1 受内核 kkill() 保护无法连杀'
+                  : '5秒内连续崩溃超过5次触发 init 崩溃循环熔断'
             }
           >
-            连杀测试崩溃熔断
+            {isFused ? '已触发崩溃循环熔断' : '连杀测试崩溃熔断'}
           </button>
         </div>
       </div>

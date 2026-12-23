@@ -953,16 +953,7 @@ export function TopologyGraph({
             stroke="#D4D2C9"
             strokeWidth={1.2}
           />
-          <circle
-            cx={157}
-            cy={373}
-            r={4.2}
-            fill={
-              selectedService === 'virtio_diskd' && virtioSvc?.status !== 'fused'
-                ? '#EA580C'
-                : ledColor(virtioSvc?.status)
-            }
-          />
+          <circle cx={157} cy={373} r={4.2} fill={ledColor(virtioSvc?.status)} />
           <text
             x={169}
             y={378}

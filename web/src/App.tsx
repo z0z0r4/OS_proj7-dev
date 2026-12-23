@@ -421,6 +421,7 @@ export function App() {
                 ready={Boolean(snapshot?.ready)}
                 onKill={(svc) => void handleKillService(svc)}
                 onCrashLoop={(svc) => void handleCrashLoop(svc)}
+                onReset={() => void handleReset()}
                 onOpenSource={() => {
                   setSourceDrawerMode('service');
                   setSourceDrawerOpen(true);

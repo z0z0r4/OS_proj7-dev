@@ -613,6 +613,12 @@ textarea {
   font-weight: 700;
 }
 
+.step-chip.fused-chip {
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-weight: 600;
+}
+
 .step-arrow {
   color: var(--ink-muted);
 }
@@ -650,6 +656,32 @@ textarea {
 }
 
 .btn-kill:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.btn-reset-fuse {
+  border: 1px solid #3a3a35;
+  background: #1a1a18;
+  color: #ffffff;
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 7px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.btn-reset-fuse:hover:not(:disabled) {
+  background: #33332e;
+  border-color: var(--braun-orange);
+}
+
+.btn-reset-fuse:disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }
