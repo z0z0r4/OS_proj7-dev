@@ -207,7 +207,34 @@ child_kernel_bounds(void)
   if(execve("/envtest", argv, big_env) != -1)
     exit(12);
 
-  exit(0);
+  // 4. NULL argv must be rejected cleanly (must not read VA 0 .text).
+  if(exec("/envtest", 0) != -1)
+    exit(13);
+  if(execve("/envtest", 0, 0) != -1)
+    exit(14);
+
+  // 5. Invalid sys_sbrk mode must be rejected.
+  if(sys_sbrk(0, 99) != SBRK_ERROR)
+    exit(15);
+
+  // 6. MAXARG + 1 arguments must fail cleanly; exact MAXARG must succeed.
+  static char *over_argv[MAXARG + 2];
+  over_argv[0] = "envtest";
+  over_argv[1] = "--check-argc";
+  for(int i = 2; i < MAXARG + 1; i++)
+    over_argv[i] = "a";
+  over_argv[MAXARG + 1] = 0;
+  if(execve("/envtest", over_argv, 0) != -1)
+    exit(16);
+
+  static char *exact_argv[MAXARG + 1];
+  exact_argv[0] = "envtest";
+  exact_argv[1] = "--check-argc";
+  for(int i = 2; i < MAXARG; i++)
+    exact_argv[i] = "a";
+  exact_argv[MAXARG] = 0;
+  execve("/envtest", exact_argv, 0);
+  exit(17);
 }
 
 static void
@@ -384,6 +411,12 @@ main(int argc, char *argv[], char *envp[])
   if(argc >= 2 && strcmp(argv[1], "--marker") == 0){
     if(argc >= 3)
       printf("%s\n", argv[2]);
+    exit(0);
+  }
+
+  if(argc >= 2 && strcmp(argv[1], "--check-argc") == 0){
+    if(argc != MAXARG)
+      exit(1);
     exit(0);
   }
 

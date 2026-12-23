@@ -1981,6 +1981,145 @@ test_ipc_topology_tier_truncation(void)
   wait(&st);
   ASSERT_EQ(st, 0, "write-once user ceiling & service domain isolation");
 
+  // Verify that promoting a BLOCKED_REPLY child to tier > 0 blocks the parent
+  // from starting 2-hop/N-hop blocking IPC, wait(), or locking its own tier
+  // until the parent replies to that child.
+  int inv_raw = ipc_ep_create();
+  int inv_srv = ipc_cap_mint(inv_raw, CAP_R, 0);
+  int inv_cli = ipc_cap_mint(inv_raw, CAP_W, 0);
+  ipc_close(inv_raw);
+  int inv_child = fork();
+  ASSERT_EQ(inv_child >= 0, 1, "fork inverted-wait child");
+  if(inv_child == 0){
+    ipc_close(inv_srv);
+    struct ipc_request_msg hreq;
+    struct ipc_reply_msg hrep;
+    memset(&hreq, 0, sizeof(hreq));
+    memset(&hrep, 0, sizeof(hrep));
+    hreq.tag = 0x42;
+    TOPO_CHECK(ipc_call(inv_cli, &hreq, &hrep) == EIPC_OK && hrep.status == 7, 76);
+    ipc_close(inv_cli);
+    exit(0);
+  }
+  ipc_close(inv_cli);
+  struct ipc_request_msg ireq;
+  struct ipc_reply_msg irep;
+  memset(&ireq, 0, sizeof(ireq));
+  memset(&irep, 0, sizeof(irep));
+  ASSERT_EQ(ipc_recv(inv_srv, &ireq), EIPC_OK, "recv inverted-wait handshake");
+  ASSERT_EQ(proc_set_tier(inv_child, 20), 0, "promote BLOCKED_REPLY child to tier 20");
+  // While inv_child(20) is blocked on us, any blocking call, wait, or self-tier must fail.
+  struct ipc_request_msg ping_req;
+  struct ipc_reply_msg ping_rep;
+  memset(&ping_req, 0, sizeof(ping_req));
+  memset(&ping_rep, 0, sizeof(ping_rep));
+  ping_req.tag = VFS_OP_PING;
+  ASSERT_EQ(ipc_call(CAP_VFSD, &ping_req, &ping_rep), EIPC_TOPO, "blocking call rejected while holding tiered child");
+  ASSERT_EQ(wait(&st), -1, "wait() rejected while holding tiered child");
+  ASSERT_EQ(proc_set_tier(0, 10), -1, "self set_tier rejected while holding tiered child");
+  // Once we reply, out-degree restriction clears immediately.
+  irep.status = 7;
+  ASSERT_EQ(ipc_reply(ireq.rcvid, &irep), EIPC_OK, "reply clears inverted-wait guard");
+  ipc_close(inv_srv);
+  ASSERT_EQ(ipc_call(CAP_VFSD, &ping_req, &ping_rep), EIPC_OK, "blocking call succeeds after reply");
+  ASSERT_EQ(wait(&st), inv_child, "reap inverted-wait child");
+  ASSERT_EQ(st, 0, "inverted-wait child clean exit");
+
+  printf("OK\n");
+}
+
+static void
+test_audit_p1_regressions(void)
+{
+  printf("[15/15] testing fork/grant lock order and reply_recv validation... ");
+
+  // 1. Stress concurrent fork() against ipc_grant_cap() with forged rcvids on
+  //    a shared endpoint (regression for C-01 p->lock <-> ep->lock AB-BA deadlock).
+  int ep = ipc_ep_create();
+  ASSERT_EQ(ep >= 0, 1, "C-01 ep create");
+  int cli_w = ipc_cap_mint(ep, CAP_W, 0);
+  ASSERT_EQ(cli_w >= 0, 1, "C-01 mint CAP_W");
+
+  int spammer = fork();
+  ASSERT_EQ(spammer >= 0, 1, "C-01 fork spammer");
+  if(spammer == 0){
+    ipc_close(cli_w);
+    // Child only inherited CAP_W if any; create its own factory to spam ipc_grant_cap.
+    int lep = ipc_ep_create();
+    for(int round = 0; round < 16; round++){
+      for(uint64 idx = 0; idx < 64; idx++){
+        uint64 forged = (1ULL << 7) | idx;
+        (void)ipc_grant_cap(forged, lep, CAP_W, 0);
+      }
+    }
+    ipc_close(lep);
+    exit(0);
+  }
+
+  int spammer_reaped = 0;
+  for(int i = 0; i < 24; i++){
+    int p = fork();
+    ASSERT_EQ(p >= 0, 1, "C-01 fork worker");
+    if(p == 0){
+      ipc_close(cli_w);
+      exit(0);
+    }
+    // Also spam ipc_grant_cap on the shared ep while child forks/exits.
+    for(uint64 idx = 0; idx < 16; idx++)
+      (void)ipc_grant_cap((1ULL << 7) | idx, ep, CAP_W, 0);
+    for(;;){
+      int st = -1;
+      int w = wait(&st);
+      ASSERT_EQ(st, 0, "C-01 child exit");
+      if(w == p)
+        break;
+      ASSERT_EQ(w, spammer, "C-01 unexpected child pid");
+      spammer_reaped = 1;
+    }
+  }
+  if(!spammer_reaped){
+    int sst = -1;
+    ASSERT_EQ(wait(&sst), spammer, "C-01 reap spammer");
+    ASSERT_EQ(sst, 0, "C-01 spammer exit");
+  }
+
+  // 2. ipc_reply_recv(..., unext_req == 0) must fail BEFORE delivering reply
+  //    so the caller remains BLOCKED_REPLY and receives the real follow-up reply.
+  int rr_srv = ipc_cap_mint(ep, CAP_R, 0);
+  ASSERT_EQ(rr_srv >= 0, 1, "L-03 mint CAP_R");
+  int cpid = fork();
+  ASSERT_EQ(cpid >= 0, 1, "L-03 fork caller");
+  if(cpid == 0){
+    struct ipc_request_msg req;
+    struct ipc_reply_msg rep;
+    memset(&req, 0, sizeof(req));
+    memset(&rep, 0, sizeof(rep));
+    req.tag = 0x55;
+    int rc = ipc_call(cli_w, &req, &rep);
+    if(rc != EIPC_OK || rep.status != 0x1234)
+      exit(1);
+    exit(0);
+  }
+
+  struct ipc_request_msg req;
+  struct ipc_reply_msg bad_rep, good_rep;
+  memset(&req, 0, sizeof(req));
+  memset(&bad_rep, 0, sizeof(bad_rep));
+  memset(&good_rep, 0, sizeof(good_rep));
+  ASSERT_EQ(ipc_recv(rr_srv, &req), EIPC_OK, "L-03 recv caller");
+  bad_rep.status = 0xbad;
+  ASSERT_EQ(ipc_reply_recv(rr_srv, req.rcvid, &bad_rep, 0), EIPC_INVAL,
+            "L-03 reply_recv NULL unext_req rejected");
+  good_rep.status = 0x1234;
+  ASSERT_EQ(ipc_reply(req.rcvid, &good_rep), EIPC_OK,
+            "L-03 caller still waiting after failed reply_recv");
+  int cst = -1;
+  ASSERT_EQ(wait(&cst), cpid, "L-03 reap caller");
+  ASSERT_EQ(cst, 0, "L-03 caller saw good_rep only");
+
+  ipc_close(rr_srv);
+  ipc_close(cli_w);
+  ipc_close(ep);
   printf("OK\n");
 }
 
@@ -2002,6 +2141,7 @@ main(void)
   test_ipc_grant_cap_zero_temp_cap_r();
   test_aud02_restart_epoch_aba();
   test_ipc_topology_tier_truncation();
+  test_audit_p1_regressions();
   printf("=== ALL IPC TESTS PASSED! ===\n");
   exit(0);
 }
