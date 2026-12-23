@@ -32,4 +32,11 @@ mount fat32 /fat
 cat /fat/p.txt
 umount /fat
 cat /fat/lower.txt
+mkdir /ov
+mkdir /ov/sub
+mount ext2 /ov/sub
+mount fat32 /ov
+umount /ov/sub
+rm /ov/sub
+rm /ov
 echo MOUNT_LIFECYCLE_DONE

@@ -375,7 +375,7 @@ console_step_read(uint64 rcvid, uint32 len)
   }
   if(cresp.status == CONSOLE_AGAIN)
     return 0;
-  if(cresp.status < 0){
+  if(cresp.status < 0 || (uint32)cresp.status > ask){
     vfs_reply_status(rcvid, -1, 0);
     return 1;
   }
@@ -431,12 +431,40 @@ handle_hook_fork(const struct ipc_request_msg *req)
 
   int ppid = (int)req->data[0];
   int cpid = (int)req->data[1];
-
-  struct vfs_proc *child = find_or_alloc_proc(cpid);
-  if(child == 0)
+  if(cpid <= 0)
     return -1;
 
   struct vfs_proc *parent = find_proc(ppid);
+  struct vfs_proc *child = find_proc(cpid);
+  if(child != 0){
+    // Clean any stale slot left behind by an earlier PID collision so open
+    // file/pipe/dentry references never leak across fork.
+    for(int fd = 0; fd < NOFILE; fd++){
+      if(child->ofile[fd] >= 0){
+        vfile_close(child->ofile[fd]);
+        child->ofile[fd] = -1;
+      }
+    }
+    if(child->cwd != 0){
+      dput(child->cwd);
+      child->cwd = 0;
+    }
+  } else {
+    for(int i = 0; i < NPROC; i++){
+      if(!procs[i].used){
+        child = &procs[i];
+        child->used = 1;
+        child->pid = cpid;
+        for(int fd = 0; fd < NOFILE; fd++)
+          child->ofile[fd] = -1;
+        child->cwd = 0;
+        break;
+      }
+    }
+    if(child == 0)
+      return -1;
+  }
+
   if(parent != 0){
     for(int fd = 0; fd < NOFILE; fd++){
       short vf_idx = parent->ofile[fd];
@@ -444,16 +472,9 @@ handle_hook_fork(const struct ipc_request_msg *req)
       if(vf_idx >= 0)
         vfiles[vf_idx].refcnt++;
     }
-    if(parent->cwd != 0){
-      if(child->cwd != 0)
-        dput(child->cwd);
-      child->cwd = dget(parent->cwd);
-    }
+    child->cwd = (parent->cwd != 0) ? dget(parent->cwd) : vfs_root_dentry();
   } else {
-    for(int fd = 0; fd < NOFILE; fd++)
-      child->ofile[fd] = -1;
-    if(child->cwd == 0)
-      child->cwd = vfs_root_dentry();
+    child->cwd = vfs_root_dentry();
   }
 
   return 0;

@@ -1039,6 +1039,121 @@ test_delayed_restart_after_umount(void)
 }
 
 static void
+test_vfs_mount_getdents_and_concurrent_recovery(int *ext2_pid_io, int *blk_pid_io)
+{
+  printf("[8b] testing short getdents, overlapping mount/dotdot, and concurrent blk+ext2 crash... ");
+
+  // 1. M-12: getdents() with 1..16 byte buffer must return -1 (not false EOF 0),
+  //    while 0-byte buffer still returns 0.
+  int dfd = open("/", O_RDONLY);
+  if(dfd < 0)
+    fail("[8b] open / failed");
+  char tiny[16];
+  if(getdents(dfd, tiny, 0) != 0)
+    fail("[8b] getdents(0) did not return 0");
+  if(getdents(dfd, tiny, sizeof(tiny)) != -1)
+    fail("[8b] getdents(16) did not return -1");
+  close(dfd);
+
+  // 2. H-05: reject mounting over an ancestor whose subtree holds a mount,
+  //    and ensure '..' from a covered subtree descends into the mounted root.
+  if(mkdir("/ov") < 0 || mkdir("/ov/sub") < 0)
+    fail("[8b] mkdir /ov/sub failed");
+  if(mount("ext2", "/ov/sub", 2) < 0)
+    fail("[8b] mount ext2 on /ov/sub failed");
+  if(mount("fat32", "/ov", 3) >= 0)
+    fail("[8b] overlapping ancestor mount on /ov unexpectedly succeeded");
+  if(umount("/ov/sub") < 0)
+    fail("[8b] umount /ov/sub failed");
+
+  int p2c[2], c2p[2];
+  if(pipe(p2c) < 0 || pipe(c2p) < 0)
+    fail("[8b] pipe failed");
+  int pid = fork();
+  if(pid < 0)
+    fail("[8b] fork dotdot child failed");
+  if(pid == 0){
+    close(p2c[1]);
+    close(c2p[0]);
+    if(chdir("/ov/sub") < 0)
+      exit(1);
+    char ok = 'R';
+    if(write(c2p[1], &ok, 1) != 1)
+      exit(2);
+    char go = 0;
+    if(read(p2c[0], &go, 1) != 1)
+      exit(3);
+    int pfd = open("..", O_RDONLY);
+    if(pfd < 0)
+      exit(4);
+    struct stat pst;
+    if(fstat(pfd, &pst) < 0 || pst.dev != 2)
+      exit(5);
+    close(pfd);
+    exit(0);
+  }
+  close(p2c[0]);
+  close(c2p[1]);
+  char ready = 0;
+  if(read(c2p[0], &ready, 1) != 1 || ready != 'R')
+    fail("[8b] dotdot child did not reach /ov/sub");
+  if(mount("ext2", "/ov", 2) < 0)
+    fail("[8b] mount ext2 on /ov failed");
+  char go = 'G';
+  if(write(p2c[1], &go, 1) != 1)
+    fail("[8b] signal dotdot child failed");
+  close(p2c[1]);
+  close(c2p[0]);
+  int st = -1;
+  if(wait(&st) != pid || st != 0)
+    fail("[8b] '..' from covered subtree escaped into shadowed underlying dir");
+  if(umount("/ov") < 0 || unlink("/ov/sub") < 0 || unlink("/ov") < 0)
+    fail("[8b] cleanup /ov failed");
+
+  // 3. H-08: concurrent virtio_diskd + ext2d crash must still auto-recover
+  //    the active ext2 mount once virtio_diskd finishes restarting.
+  if(mkdir("/mnt") < 0)
+    fail("[8b] mkdir /mnt failed");
+  if(mount("ext2", "/mnt", 2) < 0)
+    fail("[8b] mount ext2 for concurrent crash failed");
+  write_and_verify("/mnt/conc_ok", "CONC_BLK_EXT2_OK_88");
+
+  int old_blk = must_findpid("virtio_diskd");
+  int old_ext2 = must_findpid("ext2d");
+  if(kill(old_blk) < 0 || kill(old_ext2) < 0)
+    fail("[8b] concurrent kill virtio_diskd + ext2d failed");
+
+  int new_blk = wait_restart("virtio_diskd", old_blk);
+  int new_ext2 = wait_restart("ext2d", old_ext2);
+  int recovered = 0;
+  for(int tries = 0; tries < 60; tries++){
+    int fd = open("/mnt/conc_ok", O_RDONLY);
+    if(fd >= 0){
+      char buf[32];
+      int n = read(fd, buf, sizeof(buf) - 1);
+      close(fd);
+      if(n == (int)strlen("CONC_BLK_EXT2_OK_88")){
+        buf[n] = '\0';
+        if(strcmp(buf, "CONC_BLK_EXT2_OK_88") == 0){
+          recovered = 1;
+          break;
+        }
+      }
+    }
+    pause(2);
+  }
+  if(!recovered)
+    fail("[8b] ext2 mount remained dead after concurrent virtio_diskd + ext2d crash");
+
+  if(unlink("/mnt/conc_ok") < 0 || umount("/mnt") < 0 || unlink("/mnt") < 0)
+    fail("[8b] cleanup after concurrent crash failed");
+
+  *ext2_pid_io = new_ext2;
+  *blk_pid_io = new_blk;
+  printf("OK\n");
+}
+
+static void
 verify_post_recovery_clean_state(int vfsd_pid, int ext2_pid, int fat32_pid,
                                  int consoled_pid, int uart_pid,
                                  int blk_pid, int xv6_pid)
@@ -1104,6 +1219,7 @@ main(int argc, char *argv[])
   ext2_pid = test_recovery_failure_rollback();
   ext2_pid = test_plan_build_failure_rollback();
   ext2_pid = test_delayed_restart_after_umount();
+  test_vfs_mount_getdents_and_concurrent_recovery(&ext2_pid, &blk_pid);
   verify_post_recovery_clean_state(vfsd_pid, ext2_pid, fat32_pid,
                                    consoled_pid, uart_pid, blk_pid, xv6_pid);
   printf("svcrecovertest: ALL_OK\n");

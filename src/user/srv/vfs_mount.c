@@ -44,8 +44,15 @@ vfs_gen_live(const struct mount *mnt, uint64 gen)
   if(mnt == 0 || mnt->state == MOUNT_FREE || gen == 0)
     return 0;
   if(recover_ctx.active && recover_ctx.mnt == mnt)
-    return mnt->state == MOUNTED && gen == recover_ctx.gen;
+    return (mnt->state == MOUNTED || mnt->state == MOUNTING) &&
+           gen == recover_ctx.gen;
   return !mnt->dead && gen == mnt->gen;
+}
+
+struct mount *
+vfs_recover_skip_mnt(void)
+{
+  return recover_ctx.active ? recover_ctx.mnt : 0;
 }
 
 static void
@@ -502,7 +509,7 @@ vfs_remount_root(void)
 {
   struct mount *root = &mtable[0];
   int cap = fs_cap_for(FS_XV6);
-  if(cap < 0)
+  if(cap < 0 || recover_ctx.active)
     return -1;
 
   struct ipc_request_msg req;
@@ -517,7 +524,8 @@ vfs_remount_root(void)
     return -1;
   }
   if(rep.status == FS_ERR_BUSY &&
-     root->state == MOUNTED && root->root != 0){
+     root->state == MOUNTED && root->root != 0 &&
+     root->root->d_mnt_gen == root->gen){
     root->dead = 0;
     return 0;
   }
@@ -526,37 +534,58 @@ vfs_remount_root(void)
     return -1;
   }
 
-  (void)d_shrink_mount(root, 0);
+  // Stage candidate generation in recover_ctx without mutating root->gen or
+  // root->root until both fs_attach() and d_alloc_root() succeed, so rollback
+  // cleanly unmounts xv6fsd and preserves old_root/old_gen for future retries.
+  enum mount_state old_state = root->state;
   struct dentry *old_root = root->root;
-  root->root = 0;
+  uint64 new_gen = ++mount_gen_seq;
+  if(new_gen == 0)
+    new_gen = ++mount_gen_seq;
 
-  root->state = MOUNTING;
-  root->fstype = FS_XV6;
-  root->dev = ROOTDEV;
-  root->dead = 0;
-  root->gen = ++mount_gen_seq;
+  if(old_state == MOUNT_FREE){
+    root->state = MOUNTING;
+    root->fstype = FS_XV6;
+    root->dev = ROOTDEV;
+    root->dead = 0;
+  }
+  recover_ctx.active = 1;
+  recover_ctx.mnt = root;
+  recover_ctx.gen = new_gen;
+
+  (void)d_shrink_mount(root, 0);
 
   struct vnode *new_root_vp = fs_attach(root, rep.data[0],
                                         (short)rep.data[1], (short)rep.data[2],
                                         (short)rep.data[3]);
-  if(new_root_vp == 0){
-    root->root = old_root;
-    root->state = (old_root != 0) ? MOUNTED : MOUNT_FREE;
-    root->dead = (old_root != 0) ? 1 : 0;
-    return -1;
+  struct dentry *new_root = 0;
+  if(new_root_vp != 0){
+    new_root = d_alloc_root(root, new_root_vp);
+    vput(new_root_vp);
   }
-
-  struct dentry *new_root = d_alloc_root(root, new_root_vp);
-  vput(new_root_vp);
   if(new_root == 0){
-    root->root = old_root;
-    root->state = (old_root != 0) ? MOUNTED : MOUNT_FREE;
-    root->dead = (old_root != 0) ? 1 : 0;
+    (void)fs_unmount_volume(root);
+    vfs_recover_clear();
+    if(old_state == MOUNT_FREE){
+      root->state = MOUNT_FREE;
+      root->fstype = FS_NONE;
+      root->dev = 0;
+      root->dead = 0;
+    } else {
+      root->root = old_root;
+      root->state = old_state;
+      root->dead = 1;
+    }
     return -1;
   }
 
   root->root = new_root;
+  root->fstype = FS_XV6;
+  root->dev = ROOTDEV;
+  root->gen = new_gen;
+  root->dead = 0;
   root->state = MOUNTED;
+  vfs_recover_clear();
 
   if(old_root != 0){
     for(int i = 0; i < NPROC; i++){
@@ -704,6 +733,12 @@ namex_dentry(int pid, char *path, int nameiparent, char *name,
         cur = mp;
       }
       struct dentry *par = dget(cur->d_parent);
+      while(par->d_mounted != 0 && par->d_mounted->state == MOUNTED &&
+            par->d_mounted->root != 0){
+        struct dentry *mroot = dget(par->d_mounted->root);
+        dput(par);
+        par = mroot;
+      }
       dput(cur);
       cur = par;
       continue;
@@ -948,6 +983,7 @@ vfs_do_mount(int pid, char *fstype_str, char *path, int dev)
      (mp->d_flags & (DFLAGS_ROOT | DFLAGS_UNBACKED)) != 0 ||
      mp == mp->d_mnt->root ||
      mp->d_mounted != 0 ||
+     d_subtree_has_mount(mp) ||
      mp->d_vnode == 0 ||
      mp->d_vnode->type != T_DIR){
     dput(mp);
@@ -1030,8 +1066,13 @@ vfs_do_umount(int pid, char *path)
   if(vfs_mount_busy(mnt))
     return -1;
 
-  mnt->state = MOUNT_UNMOUNTING;
+  // Reclaim all idle dentries while MOUNTED and confirm no unaccounted live
+  // pins remain before detaching the mountpoint or forgetting mnt->root.
   (void)d_shrink_mount(mnt, !mnt->dead);
+  if(vfs_mount_busy(mnt) || vfs_mount_has_extra_refs(mnt))
+    return -1;
+
+  mnt->state = MOUNT_UNMOUNTING;
 
   struct dentry *mp = mnt->mountpoint;
   mnt->mountpoint = 0;
