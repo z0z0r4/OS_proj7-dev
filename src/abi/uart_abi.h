@@ -1,6 +1,9 @@
 #ifndef _ABI_UART_ABI_H_
 #define _ABI_UART_ABI_H_
 
+// Process-local capability name for uartd endpoint
+#define CAP_NAME_UARTD     "uartd"
+
 // Raw 16550A byte-stream IPC protocol (consoled -> uartd)
 #define UART_OP_PING       1
 #define UART_OP_WRITE      2   // grant[0] (R): raw TX bytes

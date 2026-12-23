@@ -16,6 +16,10 @@
 #define EIPC_NOSPACE    (-5)        // Out of endpoints or capability slots
 #define EIPC_BUSY       (-6)        // Resource already bound or state busy
 #define EIPC_TOPO       (-7)        // Blocked by process dependency topology tier order
+#define EIPC_NOENT      (-8)        // Named capability not found in process table
+
+// Conventional process-local label for a daemon's own CAP_R slot
+#define CAP_NAME_SELF   "self"
 
 // Asynchronous notification tag bit (placed in ipc_msg.tag)
 #define IPC_TAG_NOTIFY  (1ULL << 63)
@@ -75,6 +79,7 @@ struct ipc_cap {
   uint32 rights;                    // Bitmask of CAP_R | CAP_W | CAP_N | CAP_GRANT_R | CAP_GRANT_W
   uint64 badge;                     // Unforgeable token stamped on outgoing msgs
   struct ipc_endpoint *ep;
+  char name[NCAPNAME];              // Process-local NUL-terminated label ("" if unnamed)
 };
 
 #endif // _KERNEL_IPC_H_

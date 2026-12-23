@@ -3,6 +3,11 @@
 
 #include "kernel/include/types.h"
 
+// Process-local capability names for filesystem backend endpoints
+#define CAP_NAME_XV6FSD   "xv6fsd"
+#define CAP_NAME_EXT2D    "ext2d"
+#define CAP_NAME_FAT32D   "fat32d"
+
 // Maximum single path-component name length accepted over FS IPC (bytes).
 // Covers xv6fs (DIRSIZ=14), ext2 (255), and FAT32 backends uniformly.
 #define FS_MAXNAME        255U
@@ -98,7 +103,7 @@ _Static_assert(sizeof(struct fs_dirent) == FS_DIRENT_HDR_SIZE,
 #define FS_OP_FORGET      14
 #define FS_OP_FSCK        15
 
-// Structured filesystem backend error codes (distinct from EIPC_* [-7..-1]).
+// Structured filesystem backend error codes (distinct from EIPC_* [-8..-1]).
 // Positive / zero status carries success or byte counts; negative values
 // identify concrete storage, lookup, capacity, or lifecycle failures.
 #define FS_OK              0

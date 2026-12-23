@@ -1,6 +1,9 @@
 #ifndef _ABI_BLK_ABI_H_
 #define _ABI_BLK_ABI_H_
 
+// Process-local capability name for virtio_diskd endpoint
+#define CAP_NAME_BLKD       "virtio_diskd"
+
 // Logical block and hardware sector sizes (bytes)
 #define BLK_BSIZE           1024U
 #define BLK_SECTOR_SIZE     512U

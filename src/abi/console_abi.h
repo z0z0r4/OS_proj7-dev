@@ -1,6 +1,9 @@
 #ifndef _ABI_CONSOLE_ABI_H_
 #define _ABI_CONSOLE_ABI_H_
 
+// Process-local capability name for consoled endpoint
+#define CAP_NAME_CONSOLED       "consoled"
+
 // Line-disciplined console IPC protocol (vfsd -> consoled)
 #define CONSOLE_OP_PING         1
 #define CONSOLE_OP_WRITE        2   // grant[0] (R): console output bytes
