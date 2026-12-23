@@ -60,6 +60,19 @@ vget(struct mount *mnt, uint64 inum)
     if(vp->ref == 0 && !vp->valid && empty == 0)
       empty = vp;
   }
+
+  // If vtable[NVNODE] is full, evict idle LRU dentries (skipping any mount
+  // currently in transactional recovery) until a vnode slot frees or LRU empties.
+  while(empty == 0 && d_evict_one_lru(vfs_recover_skip_mnt())){
+    if(!vfs_gen_live(mnt, gen))
+      return 0;
+    for(int i = 0; i < NVNODE; i++){
+      if(vtable[i].ref == 0 && !vtable[i].valid){
+        empty = &vtable[i];
+        break;
+      }
+    }
+  }
   if(empty == 0)
     return 0;
 
@@ -170,7 +183,25 @@ vfs_mount_busy(struct mount *mnt)
   return 0;
 }
 
-// ---- Backend FS RPC wrappers ----
+int
+vfs_mount_has_extra_refs(struct mount *mnt)
+{
+  if(mnt == 0)
+    return 0;
+  if(mnt->root != 0){
+    if(mnt->root->d_ref > 1)
+      return 1;
+    if(mnt->root->d_vnode != 0 && mnt->root->d_vnode->ref > 1)
+      return 1;
+  }
+  struct vnode *root_vp = (mnt->root != 0) ? mnt->root->d_vnode : 0;
+  for(int i = 0; i < NVNODE; i++){
+    struct vnode *vp = &vtable[i];
+    if(vp->ref > 0 && vp->mnt == mnt && vp->mnt_gen == mnt->gen && vp != root_vp)
+      return 1;
+  }
+  return 0;
+}
 
 static int
 fs_dispatch(struct vnode *vp, const struct ipc_request_msg *req,
@@ -235,7 +266,7 @@ fs_read(struct vnode *vp, void *dst, uint off, uint n)
     memset(&rep, 0, sizeof(rep));
     st = fs_dispatch(vp, &req, &rep, &g, 1);
   }
-  return (st < 0) ? -1 : st;
+  return (st < 0 || (uint)st > n) ? -1 : st;
 }
 
 int
@@ -262,8 +293,9 @@ fs_readdir(struct vnode *vp, void *dst, uint *off, uint n)
   g.flags = IPC_GRANT_W;
 
   int st = fs_call_vnode(vp, &req, &rep, &g, 1);
-  if(st >= 0)
-    *off = (uint)rep.data[0];
+  if(st < 0 || (uint)st > n)
+    return -1;
+  *off = (uint)rep.data[0];
   return st;
 }
 
@@ -293,7 +325,7 @@ fs_write(struct vnode *vp, const void *src, uint off, uint n)
     memset(&rep, 0, sizeof(rep));
     st = fs_dispatch(vp, &req, &rep, &g, 1);
   }
-  return (st < 0) ? -1 : st;
+  return (st < 0 || (uint)st > n) ? -1 : st;
 }
 
 int

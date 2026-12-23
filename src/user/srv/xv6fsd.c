@@ -1298,10 +1298,25 @@ xv6_op_forget(void *ctx, uint64 inum, uint64 nlookup)
   }
 }
 
+// Minimal rollback unmount (used only when vfs_remount_root() fails mid-mount
+// after FS_OP_MOUNT; normal user umount("/") remains blocked in vfsd).
+static int
+xv6_op_unmount(void *ctx)
+{
+  (void)ctx;
+  for(int i = 0; i < NINODE; i++){
+    if(itable[i].used && itable[i].vfs_refs > 0)
+      return FS_ERR_BUSY;
+  }
+  memset(itable, 0, sizeof(itable));
+  (void)bcache_invalidate(&bc);
+  return FS_OK;
+}
+
 static const struct fs_ops xv6_ops = {
   .teardown = xv6_op_teardown,
   .mount    = xv6_op_mount,
-  .unmount  = 0,
+  .unmount  = xv6_op_unmount,
   .lookup   = xv6_op_lookup,
   .create   = xv6_op_create,
   .mknod    = xv6_op_mknod,

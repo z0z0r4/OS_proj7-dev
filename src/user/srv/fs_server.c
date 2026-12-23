@@ -4,11 +4,16 @@
 //
 
 #include "kernel/include/types.h"
+#include "include/fs_param.h"
 #include "kernel/include/ipc.h"
 #include "abi/blk_abi.h"
 #include "abi/fs_abi.h"
 #include "user/lib/user.h"
 #include "user/srv/fs_server.h"
+
+_Static_assert(ROOTDEV == BLK_VOL_XV6, "ROOTDEV must match BLK_VOL_XV6");
+_Static_assert(EXT2DEV == BLK_VOL_EXT2, "EXT2DEV must match BLK_VOL_EXT2");
+_Static_assert(FAT32DEV == BLK_VOL_FAT32, "FAT32DEV must match BLK_VOL_FAT32");
 
 uint
 fs_dirent_pack(void *dst, uint64 ino, uint8 type,

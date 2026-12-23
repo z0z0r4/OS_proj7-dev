@@ -29,6 +29,10 @@
 
 _Static_assert(CAP_VFSD < NOIPC, "CAP_VFSD must fit in NOIPC");
 _Static_assert(MAXPATH >= FS_MAXNAME + 2, "MAXPATH must accommodate '/' + FS_MAXNAME");
+_Static_assert(VFS_OP_GETDENTS < PROC_HOOK_FORK,
+               "VFS_OP_* must not overlap PROC_HOOK_*");
+_Static_assert(PROC_HOOK_EXIT < EXEC_OP_OPEN,
+               "PROC_HOOK_* must not overlap EXEC_OP_*");
 
 enum fs_type {
   FS_NONE  = 0,
@@ -210,6 +214,7 @@ struct vnode *vdup(struct vnode *vp);
 void          vput(struct vnode *vp);
 void          vput_ext(struct vnode *vp, int send_forget);
 int           vfs_mount_busy(struct mount *mnt);
+int           vfs_mount_has_extra_refs(struct mount *mnt);
 
 int           fs_read(struct vnode *vp, void *dst, uint off, uint n);
 int           fs_readdir(struct vnode *vp, void *dst, uint *off, uint n);
@@ -242,11 +247,13 @@ void           d_drop(struct dentry *d);
 void           d_drop_ext(struct dentry *d, int send_forget);
 void           d_reparent(struct dentry *child, struct dentry *new_parent);
 int            d_shrink_mount(struct mount *mnt, int send_forget);
+int            d_evict_one_lru(struct mount *skip_mnt);
 int            d_subtree_has_mount(const struct dentry *root);
 
 // vfs_mount.c: Mount table & pathname resolution
 uint64         vfs_eff_gen(const struct mount *mnt);
 int            vfs_gen_live(const struct mount *mnt, uint64 gen);
+struct mount  *vfs_recover_skip_mnt(void);
 void           vfs_mark_mount_dead(struct mount *mnt);
 void           vfs_notify_fs_down(enum fs_type fstype);
 int            vfs_recover_mount(enum fs_type fstype);

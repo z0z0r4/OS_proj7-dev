@@ -179,6 +179,21 @@ d_evict_oldest_for_mount(struct mount *mnt, int send_forget)
   return 0;
 }
 
+int
+d_evict_one_lru(struct mount *skip_mnt)
+{
+  d_ensure_init();
+  for(struct dentry *d = dentry_lru_head.d_lru_prev;
+      d != &dentry_lru_head;
+      d = d->d_lru_prev){
+    if(skip_mnt != 0 && d->d_mnt == skip_mnt)
+      continue;
+    (void)d_kill_leaf_cascade(d, 1, 1);
+    return 1;
+  }
+  return 0;
+}
+
 static struct dentry *
 d_alloc_slot(void)
 {

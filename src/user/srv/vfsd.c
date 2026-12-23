@@ -169,11 +169,11 @@ handle_getdents(const struct ipc_request_msg *req)
     if(chunk > STAGE_SZ)
       chunk = STAGE_SZ;
     if(chunk <= FS_DIRENT_HDR_SIZE)
-      break;
+      return (total > 0) ? (int)total : -1;
 
     uint next_off = vf->off;
     int r = fs_readdir(vf->vp, vfs_stage, &next_off, chunk);
-    if(r < 0 || !vfile_inode_ok(vf))
+    if(r < 0 || (uint32)r > chunk || !vfile_inode_ok(vf))
       return (total > 0) ? (int)total : -1;
     if(r == 0){
       vf->off = next_off;
@@ -242,7 +242,7 @@ handle_read(const struct ipc_request_msg *req)
         chunk = STAGE_SZ;
 
       int r = fs_read(vf->vp, vfs_stage, vf->off, chunk);
-      if(r < 0 || !vfile_inode_ok(vf))
+      if(r < 0 || (uint32)r > chunk || !vfile_inode_ok(vf))
         return (total > 0) ? (int)total : -1;
       if(r == 0)
         break;
@@ -325,7 +325,7 @@ handle_write(const struct ipc_request_msg *req)
       cgrant.flags = IPC_GRANT_R;
 
       if(ipc_call_grant(vfs_console_cap, &creq, &cresp, &cgrant, 1) != EIPC_OK ||
-         cresp.status < 0)
+         cresp.status < 0 || (uint32)cresp.status > chunk)
         return (done > 0) ? (int)done : -1;
       done += (uint32)cresp.status;
       if((uint32)cresp.status < chunk)
@@ -345,11 +345,13 @@ handle_write(const struct ipc_request_msg *req)
       if(ipc_grant_read(req->rcvid, 0, vfs_stage, done, chunk) != EIPC_OK)
         return (done > 0) ? (int)done : -1;
       int w = fs_write(vf->vp, vfs_stage, vf->off, chunk);
+      if(w < 0 || (uint32)w > chunk)
+        return (done > 0) ? (int)done : -1;
       if(w > 0){
         vf->off += (uint)w;
         done += (uint32)w;
       }
-      if(w != (int)chunk)
+      if((uint32)w < chunk)
         return (done > 0) ? (int)done : -1;
     }
     return (int)done;
@@ -664,7 +666,7 @@ handle_exec_read(const struct ipc_request_msg *req)
 
   if(slot < 0 || slot >= NEXEC_SLOT ||
      !exec_slots[slot].used || exec_slots[slot].gen != gen ||
-     off > 0xffffffffULL || n > STAGE_SZ || off + n < off)
+     off > 0xffffffffULL || n > STAGE_SZ || off > 0xffffffffULL - n)
     return -1;
   if(n == 0)
     return 0;
@@ -672,7 +674,7 @@ handle_exec_read(const struct ipc_request_msg *req)
     return -1;
 
   int r = fs_read(exec_slots[slot].vp, vfs_stage, (uint)off, (uint)n);
-  if(r < 0)
+  if(r < 0 || (uint64)r > n)
     return -1;
   if(r > 0 && ipc_grant_write(req->rcvid, 0, 0, vfs_stage, (uint32)r) != EIPC_OK)
     return -1;
@@ -745,6 +747,9 @@ main(int argc, char *argv[])
         pump_console_waiters();
       continue;
     }
+
+    if(req.rcvid == 0)
+      continue;
 
     int status;
     uint64 d0 = 0;
