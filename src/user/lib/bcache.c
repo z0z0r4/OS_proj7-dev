@@ -197,12 +197,15 @@ bcache_get(struct bcache *bc, uint64 blockno)
   }
 
   // 2. Evict the least-recently-used unreferenced buffer.
+  // Invariant: any buffer with dirty == 1 stays valid == 1 so RAM retains
+  // the latest unflushed payload; if flushing the tail fails, skip it rather
+  // than head-of-line blocking eviction of clean buffers.
   for(b = bc->head.prev; b != &bc->head; b = b->prev){
     if(b->refcnt == 0){
       if(b->dirty){
         if(bcache_do_io(bc, b->blockno, b->data, 1) < 0){
-          b->valid = 0;
-          return 0;
+          b->valid = 1;
+          continue;
         }
         b->dirty = 0;
         bc->writes++;
@@ -250,7 +253,10 @@ bcache_write(struct bcache *bc, struct bbuf *b)
     return -1;
 
   if(bcache_do_io(bc, b->blockno, b->data, 1) < 0){
-    b->valid = 0;
+    // Preserve valid == 1 on dirty buffers (dirty => valid); invalidate only
+    // non-dirty direct-write buffers so subsequent reads reload from disk.
+    if(!b->dirty)
+      b->valid = 0;
     return -1;
   }
 
@@ -317,8 +323,8 @@ bcache_flush(struct bcache *bc)
       }
 
       if(rc < 0){
-        for(uint k = 0; k < run; k++)
-          bc->flush_list[i + k]->valid = 0;
+        // Keep dirty buffers valid so unflushed RAM state is never overwritten
+        // with stale disk contents; callers mark faulted and invalidate on reset.
         return -1;
       }
 
@@ -357,8 +363,12 @@ bcache_write_contig(struct bcache *bc, uint64 start_blk,
         struct bbuf *b = find_resident(bc, blk + k);
         if(b != 0){
           b->valid = 0;
-          if(!b->dirty && b->refcnt == 0)
+          b->dirty = 0;
+          if(b->refcnt == 0){
             hash_remove(bc, b);
+            list_unlink(b);
+            list_insert_tail(&bc->head, b);
+          }
         }
       }
       return -1;

@@ -25,6 +25,18 @@ unpin_range(struct xv6_log *lg, int from_idx, int invalidate)
   }
 }
 
+// WAL may only target metadata/data blocks >= 2 (never boot/superblock),
+// outside the on-disk log region [start, start + nlog), within fssize and INT_MAX.
+static int
+xv6_log_bno_valid(const struct xv6_log *lg, uint64 bno)
+{
+  if(bno < 2 || bno >= lg->fssize || bno > 0x7fffffffULL)
+    return 0;
+  if(bno >= lg->start && bno < lg->start + lg->nlog)
+    return 0;
+  return 1;
+}
+
 static int
 read_head(struct xv6_log *lg)
 {
@@ -41,7 +53,7 @@ read_head(struct xv6_log *lg)
 
   for(int i = 0; i < n; i++){
     int bno = lh->block[i];
-    if(bno < 0 || (uint)bno >= lg->fssize){
+    if(bno < 0 || !xv6_log_bno_valid(lg, (uint64)(uint)bno)){
       bcache_relse(lg->bc, buf);
       return -1;
     }
@@ -218,7 +230,7 @@ xv6_log_begin(struct xv6_log *lg)
 int
 xv6_log_write(struct xv6_log *lg, struct bbuf *b)
 {
-  if(lg == 0 || !lg->active || b == 0 || b->blockno >= lg->fssize){
+  if(lg == 0 || !lg->active || b == 0 || !xv6_log_bno_valid(lg, b->blockno)){
     if(lg)
       lg->err = 1;
     if(b)
@@ -265,7 +277,11 @@ xv6_log_end(struct xv6_log *lg)
       return -1;
     }
     if(write_head(lg) < 0){
+      // Release WAL pins first so bcache_invalidate() succeeds; mark recovery
+      // pending in case the commit header reached disk before the failure.
       unpin_range(lg, 0, 1);
+      lg->needs_recover = 1;
+      bcache_invalidate(lg->bc);
       lg->lh.n = 0;
       lg->active = 0;
       return -1;

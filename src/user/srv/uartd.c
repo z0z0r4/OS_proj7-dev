@@ -142,7 +142,9 @@ service_uart_hw(int ack_irq)
   pump_hw_tx();
 
   if(ack_irq){
+    io_fence();
     irq_ack(uart_irq, recv_cap);
+    io_fence();
     // Re-check LSR after ACK so edge-triggered LS7A UART never drops edges.
     if(drain_hw_rx())
       got_rx = 1;
@@ -167,7 +169,7 @@ handle_write(const struct ipc_request_msg *req)
     ipc_loop_reply(&srv_loop, req->rcvid, &rep);
     return;
   }
-  if((req->grant_flags[0] & IPC_GRANT_R) == 0){
+  if(n > 0x7fffffffU || (req->grant_flags[0] & IPC_GRANT_R) == 0){
     rep.status = -1;
     ipc_loop_reply(&srv_loop, req->rcvid, &rep);
     return;
@@ -175,6 +177,16 @@ handle_write(const struct ipc_request_msg *req)
   if(pending_tx_rcvid != 0){
     pump_hw_tx();
     resume_pending_tx();
+  }
+  if(pending_tx_rcvid != 0){
+    // If tx_buf is full, resume_pending_tx() ran 0 iterations; probe whether
+    // the stalled caller already died so a new writer is not stuck on EIPC_BUSY.
+    uchar probe = 0;
+    if(ipc_grant_read(pending_tx_rcvid, 0, &probe, 0, 0) == EIPC_DEAD){
+      pending_tx_rcvid = 0;
+      pending_tx_len = 0;
+      pending_tx_off = 0;
+    }
   }
   if(pending_tx_rcvid != 0){
     rep.status = EIPC_BUSY;
@@ -199,6 +211,11 @@ handle_read_poll(const struct ipc_request_msg *req)
   drain_hw_rx();
 
   uint32 max_len = req->grant_len[0];
+  if(max_len > 0x7fffffffU){
+    rep.status = -1;
+    ipc_loop_reply(&srv_loop, req->rcvid, &rep);
+    return;
+  }
   if(max_len == 0 || rx_r == rx_w){
     rep.status = 0;
     ipc_loop_reply(&srv_loop, req->rcvid, &rep);
@@ -262,6 +279,7 @@ init_uart_hw(void)
     return -1;
 
   reg_write(IER, IER_RX_ENABLE);
+  io_fence();
   drain_hw_rx();
   if(rx_r != rx_w && console_notify_cap >= 0)
     ipc_notify(console_notify_cap, CONSOLE_NOTIFY_UART_RX);

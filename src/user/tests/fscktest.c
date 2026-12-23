@@ -434,10 +434,20 @@ test_fat32_auto_mount_fsck(void)
   verify_file_text("/fat/auto_marker.txt", "FAT32_AUTO_MARK_58");
   create_text_file("/fat/post_auto.txt", "FAT32_POST_AUTO_OK");
   verify_file_text("/fat/post_auto.txt", "FAT32_POST_AUTO_OK");
+  // Verify FAT32 handles 0xE5 leading-byte filename via LFN without marking
+  // the slot deleted, and multi-slot LFN allocation past deleted slots stays clean.
+  const char *e5_path = "/fat/\xe5" "e5lead.txt";
+  create_text_file(e5_path, "FAT32_E5_LFN_OK_91");
+  verify_file_text(e5_path, "FAT32_E5_LFN_OK_91");
+  if(unlink(e5_path) < 0)
+    fail("unlink fat32 0xE5-leading file failed");
+
   if(unlink("/fat/post_auto.txt") < 0 ||
      unlink("/fat/auto_marker.txt") < 0 ||
      umount("/fat") < 0)
     fail("cleanup fat32 auto-fsck marker failed");
+  if(fsck("fat32", FAT32DEV) != 0)
+    fail("fat32 fsck after 0xE5 LFN roundtrip was not clean");
   printf("[5/5] fat32 recovery dirty-bit automatic fsck: OK\n");
 }
 

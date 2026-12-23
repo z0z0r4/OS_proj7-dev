@@ -116,16 +116,35 @@ xi_invalidate_all(void)
   }
 }
 
+static void xv6_ireclaim(void);
+static int xv6_reclaiming;
+
+static int
+xv6_recover_pending_if_needed(void)
+{
+  if(!xlog.needs_recover)
+    return 0;
+  if(xv6_log_recover_pending(&xlog) < 0)
+    return -1;
+  xi_invalidate_all();
+  if(!xv6_reclaiming){
+    xv6_reclaiming = 1;
+    xv6_ireclaim();
+    xv6_reclaiming = 0;
+  }
+  return 0;
+}
+
 static int
 xi_ensure_valid(struct xv6_inode *xi)
 {
   if(xi == 0 || !xi->used)
     return -1;
-  if(xlog.needs_recover){
-    if(xv6_log_recover_pending(&xlog) < 0)
-      return -1;
-    xi_invalidate_all();
-  }
+  if(xv6_recover_pending_if_needed() < 0)
+    return -1;
+  // Unpinned slots may have been cleared/reclaimed during recovery.
+  if(!xi->used)
+    return -1;
   if(xi->valid)
     return 0;
 
@@ -203,11 +222,8 @@ xi_load(uint inum, int pin, struct xv6_inode **out)
 {
   if(inum == 0 || inum >= sb.ninodes)
     return FS_ERR_IO;
-  if(xlog.needs_recover){
-    if(xv6_log_recover_pending(&xlog) < 0)
-      return FS_ERR_IO;
-    xi_invalidate_all();
-  }
+  if(xv6_recover_pending_if_needed() < 0)
+    return FS_ERR_IO;
 
   struct xv6_inode *xi = xi_find(inum);
   if(xi != 0){
@@ -583,24 +599,37 @@ xv6_check_dir_empty(struct xv6_inode *dp)
 // ---- Superblock validation & orphan reclaim on mount ----
 
 static int
+ranges_overlap(uint64 a0, uint64 alen, uint64 b0, uint64 blen)
+{
+  return a0 < b0 + blen && b0 < a0 + alen;
+}
+
+static int
 validate_superblock(const struct superblock *sbp)
 {
   if(sbp->magic != FSMAGIC)
     return -1;
-  if(sbp->size < 4 || sbp->size > vol_blocks)
+  if(sbp->size < 4 || sbp->size > 0x7fffffffU || sbp->size > vol_blocks)
     return -1;
-  if(sbp->ninodes <= ROOTINO)
+  if(sbp->ninodes <= ROOTINO || sbp->ninodes > 65536U)
     return -1;
-  if(sbp->nlog < 2 || sbp->logstart >= sbp->size ||
+  if(sbp->nlog < 2 || sbp->logstart < 2 || sbp->logstart >= sbp->size ||
      sbp->nlog > sbp->size - sbp->logstart)
     return -1;
 
-  uint ninode_blocks = (sbp->ninodes + IPB - 1) / IPB;
-  if(sbp->inodestart >= sbp->size || ninode_blocks > sbp->size - sbp->inodestart)
+  uint64 ninode_blocks = ((uint64)sbp->ninodes + IPB - 1) / IPB;
+  if(sbp->inodestart < 2 || sbp->inodestart >= sbp->size ||
+     ninode_blocks > (uint64)sbp->size - sbp->inodestart)
     return -1;
 
-  uint nbmap_blocks = (sbp->size + BPB - 1) / BPB;
-  if(sbp->bmapstart >= sbp->size || nbmap_blocks > sbp->size - sbp->bmapstart)
+  uint64 nbmap_blocks = ((uint64)sbp->size + BPB - 1) / BPB;
+  if(sbp->bmapstart < 2 || sbp->bmapstart >= sbp->size ||
+     nbmap_blocks > (uint64)sbp->size - sbp->bmapstart)
+    return -1;
+
+  if(ranges_overlap(sbp->logstart, sbp->nlog, sbp->inodestart, ninode_blocks) ||
+     ranges_overlap(sbp->logstart, sbp->nlog, sbp->bmapstart, nbmap_blocks) ||
+     ranges_overlap(sbp->inodestart, ninode_blocks, sbp->bmapstart, nbmap_blocks))
     return -1;
 
   return 0;
@@ -610,6 +639,10 @@ static void
 xv6_ireclaim(void)
 {
   for(uint inum = 1; inum < sb.ninodes; inum++){
+    // Never reclaim an unlinked-while-open inode still pinned by vfsd.
+    struct xv6_inode *live = xi_find(inum);
+    if(live != 0 && live->vfs_refs > 0)
+      continue;
     struct bbuf *bp = bcache_read(&bc, IBLOCK(inum, sb));
     if(bp == 0)
       return;
@@ -1152,16 +1185,20 @@ xv6_op_write(void *ctx, uint64 rcvid, uint64 inum, uint off, uint n)
   int prc = xi_find_pinned(inum, &xi);
   if(prc != FS_OK)
     return prc;
+  if(xi->type == T_DIR)
+    return FS_ERR_ISDIR;
+  if(xi->type != T_FILE)
+    return FS_ERR_INVAL;
 
   if(n == 0)
     return 0;
   if(off > xi->size || off + n < off || off + n > MAXFILE * BSIZE)
     return FS_ERR_INVAL;
 
-  // Single-threaded xv6fsd has no concurrent overlapping transactions, so a
-  // single write transaction can safely match 16 KiB bulk write chunks while
-  // staying well within LOGBLOCKS (worst-case 20 blocks <= 60).
-  uint max_tx = (LOGBLOCKS > 4) ? (uint)(((LOGBLOCKS - 4) / 2) * BSIZE) : (uint)BSIZE;
+  // Single-threaded xv6fsd has no concurrent overlapping transactions; bound
+  // each write transaction by both compile-time LOGBLOCKS and on-disk sb.nlog.
+  uint eff_log = min_u((uint)LOGBLOCKS, (sb.nlog > 1) ? (sb.nlog - 1) : 1);
+  uint max_tx = (eff_log > 4) ? (uint)(((eff_log - 4) / 2) * BSIZE) : (uint)BSIZE;
   if(max_tx > 16384U)
     max_tx = 16384U;
   uint done = 0;
@@ -1180,6 +1217,7 @@ xv6_op_write(void *ctx, uint64 rcvid, uint64 inum, uint off, uint n)
     uint tot = 0;
     uint cur_off = off + done;
     int copy_err = 0;
+    int tx_abort = 0;
 
     while(tot < n1){
       uint m = min_u(n1 - tot, BSIZE - (cur_off % BSIZE));
@@ -1196,12 +1234,15 @@ xv6_op_write(void *ctx, uint64 rcvid, uint64 inum, uint off, uint n)
       int brc = xv6_bmap(xi, cur_off / BSIZE, 1, &addr);
       if(brc != FS_OK){
         last_err = brc;
+        if(brc != FS_ERR_NOSPC)
+          tx_abort = 1;
         break;
       }
 
       struct bbuf *bp = full_blk ? bcache_get(&bc, addr) : bcache_read(&bc, addr);
       if(bp == 0){
         last_err = FS_ERR_IO;
+        tx_abort = 1;
         break;
       }
       memmove(bp->data + (cur_off % BSIZE), io_buf, m);
@@ -1210,6 +1251,7 @@ xv6_op_write(void *ctx, uint64 rcvid, uint64 inum, uint off, uint n)
       if(xv6_log_write(&xlog, bp) < 0){
         bcache_relse(&bc, bp);
         last_err = FS_ERR_IO;
+        tx_abort = 1;
         break;
       }
       bcache_relse(&bc, bp);
@@ -1217,7 +1259,7 @@ xv6_op_write(void *ctx, uint64 rcvid, uint64 inum, uint off, uint n)
       cur_off += m;
     }
 
-    if(tot == 0){
+    if(tot == 0 || tx_abort){
       xlog.err = 1;
       xv6_tx_end();
       break;
@@ -1268,6 +1310,10 @@ xv6_op_trunc(void *ctx, uint64 inum)
   int prc = xi_find_pinned(inum, &xi);
   if(prc != FS_OK)
     return prc;
+  if(xi->type == T_DIR)
+    return FS_ERR_ISDIR;
+  if(xi->type != T_FILE)
+    return FS_ERR_INVAL;
 
   if(xv6_log_begin(&xlog) < 0)
     return FS_ERR_IO;

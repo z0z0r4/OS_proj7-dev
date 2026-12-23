@@ -27,13 +27,15 @@
 #define BLK_IRQ_NOTIFY_BIT   (1ULL << 1)
 
 // VirtQueue parameters (64 descriptors fit easily in one 4 KiB page;
-// MAX_INFLIGHT=8 + MAX_WAITERS=80 > NPROC ensures waiter queue never overflows).
+// MAX_WAITERS is a power of 2 >= NPROC so unsigned ring wraparound stays exact).
 #define VQ_NUM               64
 #define MAX_INFLIGHT         8
 #define PAGES_PER_SLOT       2   // 2 * 4 KiB = 8 KiB == BLK_MAX_IO_BLOCKS * BLK_BSIZE
-#define MAX_WAITERS          80
+#define MAX_WAITERS          128
 
 _Static_assert(MAX_WAITERS >= NPROC, "MAX_WAITERS must accommodate NPROC");
+_Static_assert((MAX_WAITERS & (MAX_WAITERS - 1)) == 0,
+               "MAX_WAITERS must be a power of two");
 
 // VirtIO MMIO v2 register offsets
 #define VMMIO_MAGIC_VALUE         0x000
@@ -79,8 +81,11 @@ _Static_assert(MAX_WAITERS >= NPROC, "MAX_WAITERS must accommodate NPROC");
 #define PCI_VENDOR_ID             0x00
 #define PCI_DEVICE_ID             0x02
 #define PCI_COMMAND               0x04
+#define PCI_STATUS                0x06
 #define PCI_BAR0                  0x10
 #define PCI_CAPABILITY_LIST       0x34
+
+#define PCI_STATUS_CAP_LIST       0x10
 
 #define PCI_CMD_IO                0x1
 #define PCI_CMD_MEMORY            0x2
@@ -151,7 +156,7 @@ struct vpci_common_cfg {
 // All control headers & status bytes fit inside one pinned 4 KiB page.
 struct blk_meta_page {
   struct virtio_blk_req reqs[MAX_INFLIGHT];
-  uchar status[MAX_INFLIGHT];
+  volatile uchar status[MAX_INFLIGHT];
 };
 
 struct inflight_slot {
@@ -191,12 +196,13 @@ static volatile uint16 *pci_notify;
 static volatile uint8  *pci_isr;
 static volatile uint32 *pci_devcfg;
 static uint32 pci_notify_mult;
+static uint64 pci_notify_limit;
 
 // Pinned DMA memory regions (each ring is 1 single page; iobuf pool spans
 // multiple pages that are virtually contiguous but NOT physically contiguous).
 static struct virtq_desc  *vq_desc;
 static struct virtq_avail *vq_avail;
-static struct virtq_used  *vq_used;
+static volatile struct virtq_used *vq_used;
 static struct blk_meta_page *meta_page;
 static uchar  *iobuf_va;
 
@@ -412,7 +418,10 @@ vt_notify_queue0(void)
     pci_common->queue_select = 0;
     io_fence();
     uint16 off = pci_common->queue_notify_off;
-    *(volatile uint16 *)((uint64)pci_notify + (uint64)off * pci_notify_mult) = 0;
+    uint64 noff = (uint64)off * (uint64)pci_notify_mult;
+    if(noff + sizeof(uint16) > pci_notify_limit)
+      return;
+    *(volatile uint16 *)((uint64)pci_notify + noff) = 0;
   } else {
     mmio_w32(VMMIO_QUEUE_NOTIFY, 0);
   }
@@ -434,11 +443,11 @@ vt_intr_ack(void)
 // ---- PCI transport initialization ----
 
 static uint64
-pci_map_bar_cap(uint8 bar, uint32 off)
+pci_map_bar_cap(uint8 bar, uint32 off, uint64 size)
 {
   if(bar >= 6 || bar_pa[bar] == 0 || bar_sz[bar] == 0)
     return 0;
-  if(off >= bar_sz[bar])
+  if(size == 0 || size > bar_sz[bar] || (uint64)off > bar_sz[bar] - size)
     return 0;
   if(bar_va[bar] == 0){
     uint64 va = dvmmap(bar_pa[bar], bar_sz[bar]);
@@ -447,6 +456,18 @@ pci_map_bar_cap(uint8 bar, uint32 off)
     bar_va[bar] = va;
   }
   return bar_va[bar] + off;
+}
+
+static int
+pci_bar_overlaps(int upto, uint64 base, uint64 sz)
+{
+  for(int j = 0; j < upto; j++){
+    if(bar_sz[j] == 0)
+      continue;
+    if(base < bar_pa[j] + bar_sz[j] && bar_pa[j] < base + sz)
+      return 1;
+  }
+  return 0;
 }
 
 static int
@@ -509,14 +530,15 @@ init_pci_transport(const struct dev_info *info)
       uint64 map_sz = align_up(sz, PGSIZE);
       uint64 existing = ((uint64)oldhi << 32) | (old & ~0xfU);
       uint64 addr;
-      if(existing >= win_base && existing + map_sz <= win_limit &&
-         (existing & (map_sz - 1)) == 0){
+      if(existing >= win_base && existing + map_sz >= existing &&
+         existing + map_sz <= win_limit && (existing & (map_sz - 1)) == 0 &&
+         !pci_bar_overlaps(i, existing, map_sz)){
         addr = existing;
         if(addr + map_sz > next_mmio)
           next_mmio = addr + map_sz;
       } else {
         addr = align_up(next_mmio, map_sz);
-        if(addr + map_sz > win_limit)
+        if(addr < next_mmio || addr + map_sz < addr || addr + map_sz > win_limit)
           return -1;
         next_mmio = addr + map_sz;
         pci_w32(pci_devno, off, (uint32)addr);
@@ -533,14 +555,15 @@ init_pci_transport(const struct dev_info *info)
       uint64 map_sz = align_up(sz, PGSIZE);
       uint64 existing = old & ~0xfU;
       uint64 addr;
-      if(existing >= win_base && existing + map_sz <= win_limit &&
-         (existing & (map_sz - 1)) == 0){
+      if(existing >= win_base && existing + map_sz >= existing &&
+         existing + map_sz <= win_limit && (existing & (map_sz - 1)) == 0 &&
+         !pci_bar_overlaps(i, existing, map_sz)){
         addr = existing;
         if(addr + map_sz > next_mmio)
           next_mmio = addr + map_sz;
       } else {
         addr = align_up(next_mmio, map_sz);
-        if(addr + map_sz > win_limit)
+        if(addr < next_mmio || addr + map_sz < addr || addr + map_sz > win_limit)
           return -1;
         next_mmio = addr + map_sz;
         pci_w32(pci_devno, off, (uint32)addr);
@@ -550,24 +573,33 @@ init_pci_transport(const struct dev_info *info)
     }
   }
 
-  // Parse VirtIO PCI capabilities and map only the referenced BARs.
-  uint8 cap = pci_r8(pci_devno, PCI_CAPABILITY_LIST);
-  while(cap){
+  // Parse VirtIO PCI capabilities with bounded traversal and BAR size checks.
+  if((pci_r16(pci_devno, PCI_STATUS) & PCI_STATUS_CAP_LIST) == 0)
+    return -1;
+  uint cap = (uint)(pci_r8(pci_devno, PCI_CAPABILITY_LIST) & ~3U);
+  for(int steps = 0; cap != 0 && steps < 48; steps++){
+    if(cap < 0x40 || cap + 2 > 256)
+      break;
     uint8 id = pci_r8(pci_devno, cap);
-    uint8 next = pci_r8(pci_devno, cap + 1);
-    if(id == PCI_CAP_ID_VNDR){
+    uint next = (uint)(pci_r8(pci_devno, cap + 1) & ~3U);
+    if(id == PCI_CAP_ID_VNDR && cap + 16 <= 256){
       uint8 cfg_type = pci_r8(pci_devno, cap + 3);
       uint8 bar = pci_r8(pci_devno, cap + 4);
       uint32 offset = pci_r32(pci_devno, cap + 8);
       if(cfg_type == VPCI_CAP_COMMON_CFG){
-        pci_common = (volatile struct vpci_common_cfg *)pci_map_bar_cap(bar, offset);
-      } else if(cfg_type == VPCI_CAP_NOTIFY_CFG){
-        pci_notify = (volatile uint16 *)pci_map_bar_cap(bar, offset);
-        pci_notify_mult = pci_r32(pci_devno, cap + 16);
+        pci_common = (volatile struct vpci_common_cfg *)
+          pci_map_bar_cap(bar, offset, sizeof(struct vpci_common_cfg));
+      } else if(cfg_type == VPCI_CAP_NOTIFY_CFG && cap + 20 <= 256){
+        uint64 nva = pci_map_bar_cap(bar, offset, sizeof(uint16));
+        if(nva != 0){
+          pci_notify = (volatile uint16 *)nva;
+          pci_notify_mult = pci_r32(pci_devno, cap + 16);
+          pci_notify_limit = bar_sz[bar] - offset;
+        }
       } else if(cfg_type == VPCI_CAP_ISR_CFG){
-        pci_isr = (volatile uint8 *)pci_map_bar_cap(bar, offset);
+        pci_isr = (volatile uint8 *)pci_map_bar_cap(bar, offset, sizeof(uint8));
       } else if(cfg_type == VPCI_CAP_DEVICE_CFG){
-        pci_devcfg = (volatile uint32 *)pci_map_bar_cap(bar, offset);
+        pci_devcfg = (volatile uint32 *)pci_map_bar_cap(bar, offset, sizeof(uint64));
       }
     }
     cap = next;
@@ -628,14 +660,15 @@ static void
 free_chain(int head)
 {
   int i = head;
-  while(1){
+  for(int steps = 0; steps < VQ_NUM; steps++){
+    if(i < 0 || i >= VQ_NUM)
+      break;
     uint16 flags = vq_desc[i].flags;
     uint16 nxt = vq_desc[i].next;
     free_desc(i);
-    if(flags & VRING_DESC_F_NEXT)
-      i = nxt;
-    else
+    if((flags & VRING_DESC_F_NEXT) == 0)
       break;
+    i = (int)nxt;
   }
 }
 
@@ -704,7 +737,7 @@ submit_slot(int s, uint64 rcvid, int is_write, uint64 blockno, uint64 nblocks)
   hdr->sector = blockno * (BLK_BSIZE / BLK_SECTOR_SIZE);
 
   uint64 hdr_off = (uint64)((uchar *)hdr - (uchar *)meta_page);
-  uint64 st_off = (uint64)(&meta_page->status[s] - (uchar *)meta_page);
+  uint64 st_off = (uint64)((uchar *)&meta_page->status[s] - (uchar *)meta_page);
   meta_page->status[s] = 0xff;
 
   vq_desc[idx[0]].addr = meta_pa + hdr_off;
@@ -862,7 +895,7 @@ init_blk_hw(void)
   va = pmem_alloc(1, &used_pa);
   if(va == MAP_FAILED)
     return -1;
-  vq_used = (struct virtq_used *)va;
+  vq_used = (volatile struct virtq_used *)va;
 
   va = pmem_alloc(1, &meta_pa);
   if(va == MAP_FAILED)
