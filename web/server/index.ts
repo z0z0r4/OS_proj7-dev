@@ -126,6 +126,14 @@ export function createConsoleServer(opts?: {
   session.on('service_event', (ev) => broadcast({ type: 'service_event', ...ev }));
 
   async function runBenchVolume(volume: VolumeId): Promise<BenchResult> {
+    const snap = session.getSnapshot();
+    const volSvc = volume === 'xv6' ? 'xv6fsd' : volume === 'ext2' ? 'ext2d' : 'fat32d';
+    const fused = (['vfsd', 'virtio_diskd', volSvc] as ServiceId[]).filter(
+      (s) => snap.services[s].status === 'fused'
+    );
+    if (fused.length > 0) {
+      throw new Error(`${fused.join(', ')} 处于熔断关闭态，请先点击 RESET 恢复后再运行 vfsbench`);
+    }
     if (volume !== 'xv6') {
       await fsBridge.mountVolume(volume);
     }
@@ -248,6 +256,10 @@ export function createConsoleServer(opts?: {
 
         if (method === 'POST' && pathname === '/api/service/kill') {
           const body = await readJsonBody<{ service?: string }>(req);
+          if (body.service === 'sh') {
+            const result = await session.killShell();
+            return sendJson(res, 200, { result, snapshot: session.getSnapshot() });
+          }
           if (!body.service || !isServiceId(body.service)) {
             return sendJson(res, 400, { error: 'Invalid service name' });
           }

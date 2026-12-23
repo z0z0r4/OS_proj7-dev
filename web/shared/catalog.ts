@@ -357,6 +357,48 @@ export const TOPO_SOURCE_LINK: SourceLink = {
   note: 'caller_tier >= recv_tier 直接返回 EIPC_TOPO，从内核机制彻底消除服务间同步循环死锁',
 };
 
+export const SH_SOURCES: SourceLink[] = [
+  {
+    label: 'sh.c · 用户态 Shell 主循环',
+    path: 'src/user/bin/sh.c',
+    highlightStart: 132,
+    highlightEnd: 155,
+    note: '普通用户进程仅持有经 init 剥离后的命名 CAP_VFSD 能力，无任何硬件或监管权限',
+  },
+  {
+    label: 'init.c · 剥离主控端点拉起 sh',
+    path: 'src/user/srv/init.c',
+    highlightStart: 735,
+    highlightEnd: 762,
+    note: 'fork() 后在 execve("/sh") 前调用 close_all_except_list() 仅保留 vfs_cli_cap',
+  },
+];
+
+export const KERNEL_SOURCES = (arch: Arch): SourceLink[] => [
+  TOPO_SOURCE_LINK,
+  {
+    label: `hal.c (${ARCH_PROFILES[arch].shortLabel}) · 硬件 DMA 静默`,
+    path: ARCH_PROFILES[arch].halFile,
+    highlightStart: ARCH_PROFILES[arch].halQuiesceLine,
+    highlightEnd: ARCH_PROFILES[arch].halQuiesceLine + 20,
+    note: ARCH_PROFILES[arch].dmaQuiesceDetail,
+  },
+  {
+    label: 'devmap.c · 受控 MMIO 设备映射',
+    path: 'src/kernel/dev/devmap.c',
+    highlightStart: 1,
+    highlightEnd: 85,
+    note: '仅允许经 init 显式 dev_grant() 授权的驱动进程通过 dvmmap() 映射指定外设 MMIO 页',
+  },
+  {
+    label: 'proc.c · 进程退出硬件资源自动清理',
+    path: 'src/kernel/core/proc.c',
+    highlightStart: 668,
+    highlightEnd: 696,
+    note: 'kexit() 原子关闭能力、撤销 IRQ 委托、静默 DMA 并释放 pmem / MMIO 映射',
+  },
+];
+
 export interface BenchmarkBaselineRow {
   id: 'boot' | 'xv6fs' | 'ext2' | 'fat32' | 'usertests';
   label: string;

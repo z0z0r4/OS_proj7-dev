@@ -74,6 +74,9 @@ export interface SessionSnapshot {
   busyLabel: string | null;
   bootMs: number | null;
   shPid: number | null;
+  shPrevPid: number | null;
+  shRecoveryMs: number | null;
+  shVerified: boolean;
   services: Record<ServiceId, ServiceState>;
   volumes: Record<VolumeId, VolumeState>;
   bootedAt: number;
@@ -88,7 +91,7 @@ export interface FsEntry {
 }
 
 export interface KillResult {
-  service: ServiceId;
+  service: ServiceId | 'sh';
   outcome: 'restarted' | 'protected' | 'fused' | 'error';
   oldPid: number | null;
   newPid: number | null;
@@ -160,7 +163,7 @@ export type ServerWsMessage =
   | {
       type: 'service_event';
       event: 'restarted' | 'fused' | 'protected' | 'sh_started';
-      service: ServiceId;
+      service: ServiceId | 'sh';
       oldPid: number | null;
       newPid: number | null;
       recoveryMs: number | null;

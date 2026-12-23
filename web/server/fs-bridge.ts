@@ -94,8 +94,8 @@ export class FsBridge {
 
   async writeFile(filePath: string, content: string): Promise<{ path: string; bytes: number }> {
     const safe = validateGuestPath(filePath);
-    if (content.length > 4096) {
-      throw new Error('在线编辑内容上限为 4096 字节');
+    if (content.length > 8192) {
+      throw new Error('在线编辑内容上限为 8192 字节');
     }
     await this.session.writeFileViaCat(safe, content);
     return { path: safe, bytes: Buffer.byteLength(content, 'utf8') };

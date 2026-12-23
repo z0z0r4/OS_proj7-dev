@@ -72,7 +72,11 @@ describe.skipIf(!LIVE)('live dual-arch QEMU bridge', () => {
         expect(kInit.outcome).toBe('protected');
         expect(session.getSnapshot().services.init.pid).toBe(1);
 
-        // 5. Kill consoled, uartd, xv6fsd, then vfsd -> ensure shell & PIDs stay in sync
+        // 5. Kill sh, consoled, uartd, xv6fsd, then vfsd -> ensure shell & PIDs stay in sync
+        const kSh = await session.killShell();
+        expect(kSh.outcome).toBe('restarted');
+        expect(kSh.newPid).not.toBe(kSh.oldPid);
+
         const kCons = await session.killService('consoled');
         expect(kCons.outcome).toBe('restarted');
         expect(kCons.newPid).not.toBe(kCons.oldPid);

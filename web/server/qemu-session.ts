@@ -150,6 +150,9 @@ export class QemuSession extends EventEmitter {
   private services = makeInitialServices();
   private volumes = makeInitialVolumes();
   private shPid: number | null = null;
+  private shPrevPid: number | null = null;
+  private shRecoveryMs: number | null = null;
+  private shVerified = false;
   private ready = false;
   private bootMs: number | null = null;
   private bootedAt = Date.now();
@@ -181,6 +184,9 @@ export class QemuSession extends EventEmitter {
       busyLabel: this.busyLabel,
       bootMs: this.bootMs,
       shPid: this.shPid,
+      shPrevPid: this.shPrevPid,
+      shRecoveryMs: this.shRecoveryMs,
+      shVerified: this.shVerified,
       services: structuredClone(this.services),
       volumes: structuredClone(this.volumes),
       bootedAt: this.bootedAt,
@@ -499,6 +505,9 @@ export class QemuSession extends EventEmitter {
     this.services = makeInitialServices();
     this.volumes = makeInitialVolumes();
     this.shPid = null;
+    this.shPrevPid = null;
+    this.shRecoveryMs = null;
+    this.shVerified = false;
     this.ready = false;
     this.bootMs = null;
     this.bootedAt = Date.now();
@@ -926,6 +935,67 @@ export class QemuSession extends EventEmitter {
     // Wait briefly for sh's `$ ` prompt (which may arrive before or after init's
     // async restart notice) and let any immediate auto-remount settle.
     await sleep(100);
+  }
+
+  async killShell(): Promise<KillResult> {
+    return this.enqueue('终止 sh (用户态 Shell)', async () => {
+      await this.silentProcdumpProbe();
+      const oldPid = this.shPid;
+      if (oldPid === null) {
+        return {
+          service: 'sh',
+          outcome: 'error',
+          oldPid: null,
+          newPid: null,
+          recoveryMs: null,
+          message: '当前无活动交互 Shell，请点击 RESET 恢复',
+          raw: '',
+        };
+      }
+
+      const t0 = performance.now();
+      const startOff = this.rawLog.length;
+      this.emitPulse(['sh-vfsd'], 'dead', 'kill sh');
+
+      const waitSh = this.waitForEvent(
+        (ev) => ev.kind === 'sh_started',
+        8000,
+        'Timed out waiting for init: starting sh after killing sh'
+      ).then(() => {
+        const idx = this.rawLog.lastIndexOf('init: starting sh');
+        return idx >= startOff ? idx : startOff;
+      });
+
+      await this.writeChunked(`kill ${oldPid}\n`);
+      const shOff = await waitSh;
+      await this.waitForPromptSince(shOff, 6000, 90);
+      const recoveryMs = Math.max(1, Math.round(performance.now() - t0));
+      await this.silentProcdumpProbe();
+
+      this.shPrevPid = oldPid;
+      this.shRecoveryMs = recoveryMs;
+      this.shVerified = true;
+      this.emitPulse(['init-vfsd', 'sh-vfsd'], 'init', `init → sh #${this.shPid ?? '?'}`);
+      this.emit('service_event', {
+        event: 'restarted',
+        service: 'sh',
+        oldPid,
+        newPid: this.shPid,
+        recoveryMs,
+        raw: `init: starting sh (pid ${this.shPid ?? '?'})`,
+      });
+      this.emitSnapshot();
+
+      return {
+        service: 'sh',
+        outcome: 'restarted',
+        oldPid,
+        newPid: this.shPid,
+        recoveryMs,
+        message: `sh PID ${oldPid} → ${this.shPid ?? '?'}（${recoveryMs} ms 由 init 重建）`,
+        raw: this.rawLog.slice(startOff),
+      };
+    });
   }
 
   async killService(service: ServiceId): Promise<KillResult> {
