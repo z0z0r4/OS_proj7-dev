@@ -65,19 +65,18 @@
 
 ### 1. 环境准备
 
-本地开发可通过自检脚本核对双架构交叉工具链与 QEMU（`>= 7.2`，LoongArch64 推荐 `>= 8.2`），或直接使用预装全部依赖的 [`Dockerfile`](Dockerfile)：
+本地开发可通过自检脚本核对双架构交叉工具链与 QEMU（`>= 7.2`，LoongArch64 推荐 `>= 8.2`），如需运行实机 Web 控制台还需 Node.js `>= 20`；或直接使用预装全部依赖的 [`Dockerfile`](Dockerfile)：
 
 ```bash
-# 本地环境检查
+# 本地环境检查与实机 Web 控制台启动
 bash tests/check_env.sh
+make web                                                      # 本地启动 Web 控制台（http://127.0.0.1:4173，支持 RV64 ↔ LA64 切换）
 
 # 或使用 Docker 开箱即用环境（Windows / macOS / Linux 通用，已预构建双架构镜像与 Web 控制台）
 docker build -t xv6-microkernel .
 docker run --rm -it xv6-microkernel                           # 进入交互开发终端
 docker run --rm -p 4173:4173 xv6-microkernel make web         # 启动实机 Web 控制台，浏览器打开 http://localhost:4173
 ```
-
-> 本地已安装 Node.js `>= 20` 时，也可在仓库根目录直接执行 `make web` 启动实机 Web 控制台（默认 `http://127.0.0.1:4173`，支持界面右上角 `RV64 ↔ LA64` 一键切换实机架构）。
 
 ### 2. 双架构构建与交互运行
 
