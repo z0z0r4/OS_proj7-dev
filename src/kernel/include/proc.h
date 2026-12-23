@@ -179,6 +179,7 @@ struct proc {
   struct proc *parent;         // Parent process
 
   // these are private to the process, so p->lock need not be held.
+  int slot;                    // Fixed index in proc[NPROC] (ASID = slot + 1)
   uint64 kstack;               // Virtual address of kernel stack
   uint64 sz;                   // Size of process memory (bytes)
   uint64 mm_gen;               // Monotonic address-space generation for ASID TLB sync

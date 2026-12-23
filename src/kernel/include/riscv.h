@@ -321,6 +321,15 @@ intr_off()
   w_sstatus(r_sstatus() & ~SSTATUS_SIE);
 }
 
+// disable device interrupts and return whether they were previously enabled
+static inline int
+intr_save_off()
+{
+  uint64 old;
+  asm volatile("csrrci %0, sstatus, %1" : "=r"(old) : "i"(SSTATUS_SIE) : "memory");
+  return (old & SSTATUS_SIE) != 0;
+}
+
 // are device interrupts enabled?
 static inline int
 intr_get()

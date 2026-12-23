@@ -81,15 +81,14 @@ holding(struct spinlock *lk)
 void
 push_off(void)
 {
-  int old = intr_get();
+  // Atomically read IE and disable interrupts to prevent an involuntary
+  // context switch while using mycpu().
+  int old = intr_save_off();
+  struct cpu *c = mycpu();
 
-  // disable interrupts to prevent an involuntary context
-  // switch while using mycpu().
-  intr_off();
-
-  if(mycpu()->noff == 0)
-    mycpu()->intena = old;
-  mycpu()->noff += 1;
+  if(c->noff == 0)
+    c->intena = old;
+  c->noff += 1;
 }
 
 void

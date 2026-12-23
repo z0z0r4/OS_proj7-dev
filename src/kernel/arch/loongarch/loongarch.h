@@ -308,6 +308,15 @@ intr_off()
   w_csr_crmd(r_csr_crmd() & ~CSR_CRMD_IE);
 }
 
+static inline int
+intr_save_off()
+{
+  uint32 old = 0;
+  uint32 mask = CSR_CRMD_IE;
+  asm volatile("csrxchg %0, %1, 0x0" : "+r"(old) : "r"(mask) : "memory");
+  return (old & CSR_CRMD_IE) != 0;
+}
+
 static inline void
 cpu_idle()
 {

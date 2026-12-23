@@ -74,7 +74,8 @@ procinit(void)
   for(p = proc; p < &proc[NPROC]; p++) {
       initlock(&p->lock, "proc");
       p->state = UNUSED;
-      p->kstack = KSTACK((int) (p - proc));
+      p->slot = (int)(p - proc);
+      p->kstack = KSTACK(p->slot);
   }
 }
 
@@ -177,6 +178,7 @@ found:
     release(&p->lock);
     return 0;
   }
+  trapframe_init_kernel(p);
 
   // An empty user page table with a fresh monotonic address-space generation.
   p->mm_gen = uvm_alloc_mm_gen();
@@ -529,6 +531,7 @@ do_fork(int svc_flags)
 
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);
+  trapframe_init_kernel(np);
 
   // Cause fork to return 0 in the child.
   np->trapframe->a0 = 0;
@@ -972,7 +975,7 @@ forkret(void)
 #ifndef ARCH_LOONGARCH
   extern char userret[];
 #else
-  extern void usertrapret(void);
+  extern void usertrapret(struct proc *);
 #endif
   static int first = 1;
   struct proc *p = myproc();
@@ -996,9 +999,9 @@ forkret(void)
 
   // return to user space, mimicing usertrap()'s return.
 #ifdef ARCH_LOONGARCH
-  usertrapret();
+  usertrapret(p);
 #else
-  uint32 asid = prepare_return();
+  uint32 asid = prepare_return(p);
   uint64 satp = asid ? MAKE_SATP_ASID(p->pagetable, asid)
                      : MAKE_SATP_K(p->pagetable);
   uint64 trampoline_userret = TRAMPOLINE + (userret - trampoline);

@@ -16,7 +16,7 @@ void kernelvec();
 void uservec();
 void handle_tlbr();
 void handle_merr();
-void usertrapret(void);
+void usertrapret(struct proc *);
 void userret(uint64, uint64, uint64);
 
 extern int devintr();
@@ -104,7 +104,9 @@ usertrap(void)
 
   w_csr_eentry((uint64)kernelvec);
 
-  struct proc *p = myproc();
+  // Hardware cleared CRMD.IE on trap entry, so mycpu() is safe here.
+  // cache p to save ecall overhead from myproc
+  struct proc *p = mycpu()->proc;
   
   p->trapframe->era = r_csr_era();
   ecode = (r_csr_estat() & CSR_ESTAT_ECODE) >> 16;
@@ -117,7 +119,7 @@ usertrap(void)
 
     intr_on();
 
-    syscall();
+    syscall(p);
   } else if((which_dev = devintr()) != 0){
   } else if(ecode == LA_ECODE_PME &&
             (cow_alloc_proc(p, r_csr_badv()) != 0 ||
@@ -142,21 +144,25 @@ usertrap(void)
   if(which_dev == 2)
     yield();
 
-  usertrapret();
+  usertrapret(p);
 }
 
 void
-usertrapret(void)
+trapframe_init_kernel(struct proc *p)
 {
-  struct proc *p = myproc();
+  p->trapframe->kernel_pgdl = (uint64)kernel_pagetable;
+  p->trapframe->kernel_sp = p->kstack + PGSIZE;
+  p->trapframe->kernel_trap = (uint64)usertrap;
+}
 
+void
+usertrapret(struct proc *p)
+{
   intr_off();
 
   w_csr_eentry((uint64)uservec);
 
-  p->trapframe->kernel_pgdl = (uint64)kernel_pagetable;
-  p->trapframe->kernel_sp = p->kstack + PGSIZE; // process's kernel stack
-  p->trapframe->kernel_trap = (uint64)usertrap;
+  // kernel_pgdl/kernel_sp/kernel_trap are set in trapframe_init_kernel().
   p->trapframe->kernel_hartid = r_tp();         // hartid for cpuid()
 
   uint32 x = r_csr_prmd();

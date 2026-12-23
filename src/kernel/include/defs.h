@@ -119,14 +119,15 @@ int             argstr(int, char*, int);
 void            argaddr(int, uint64 *);
 int             fetchstr(uint64, char*, int);
 int             fetchaddr(uint64, uint64*);
-void            syscall();
+void            syscall(struct proc*);
 
 // trap.c
 extern uint     ticks;
 void            trapinit(void);
 void            trapinithart(void);
 extern struct spinlock tickslock;
-uint32          prepare_return(void);
+void            trapframe_init_kernel(struct proc*);
+uint32          prepare_return(struct proc*);
 
 // vm.c / uvm.c
 void            kvminit(void);

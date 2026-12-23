@@ -36,7 +36,7 @@ uvm_invalidate_proc_slot(struct proc *p)
 {
   if(p == 0)
     return;
-  int slot = (int)(p - proc);
+  int slot = p->slot;
   if(slot < 0 || slot >= NPROC)
     return;
   __atomic_store_n(&tlb_slot_gen[slot], 0ULL, __ATOMIC_RELEASE);
@@ -62,7 +62,7 @@ uvm_prepare_user_asid(struct proc *p)
 {
   if(p == 0 || p->pagetable == 0 || p->mm_gen == 0)
     return 0;
-  int slot = (int)(p - proc);
+  int slot = p->slot;
   if(slot < 0 || slot >= NPROC)
     return 0;
 
@@ -106,7 +106,7 @@ uvm_tlb_flush_local_proc(struct proc *p, uint64 va)
   struct proc *cur = cpus[cpuid()].proc;
   if(cur == p){
     if(hal_asid_enabled())
-      hal_tlb_flush_va_asid(va, (uint32)((p - proc) + 1));
+      hal_tlb_flush_va_asid(va, (uint32)(p->slot + 1));
     else
       hal_tlb_flush_va(va);
   }
@@ -122,7 +122,7 @@ uvm_tlb_flush_local_all_proc(struct proc *p)
   struct proc *cur = cpus[cpuid()].proc;
   if(cur == p){
     if(hal_asid_enabled())
-      hal_tlb_flush_asid((uint32)((p - proc) + 1));
+      hal_tlb_flush_asid((uint32)(p->slot + 1));
     else
       hal_tlb_flush_all();
   }
@@ -138,7 +138,7 @@ uvm_tlb_invalidate_page_proc(struct proc *p, uint64 va)
     uvm_tlb_flush_local_proc(p, va);
     return;
   }
-  int slot = (int)(p - proc);
+  int slot = p->slot;
   if(slot < 0 || slot >= NPROC)
     return;
 
@@ -169,9 +169,10 @@ uvm_tlb_invalidate_all_proc(struct proc *p)
     pop_off();
     return;
   }
-  int slot = (int)(p - proc);
-  if(slot >= 0 && slot < NPROC)
-    __atomic_store_n(&tlb_stale_cpus[slot], TLB_ALL_CPUS, __ATOMIC_RELEASE);
+  int slot = p->slot;
+  if(slot < 0 || slot >= NPROC)
+    return;
+  __atomic_store_n(&tlb_stale_cpus[slot], TLB_ALL_CPUS, __ATOMIC_RELEASE);
 }
 
 // Look up a user virtual address below DEV_MMIO_BASE and return its physical
@@ -439,7 +440,7 @@ cow_alloc_inner(struct proc *p, pagetable_t pagetable, uint64 va)
     *pte = (*pte | VM_PTE_WRITE_BITS) & ~PTE_COW;
     if(p != 0){
       if(is_exec)
-        __atomic_store_n(&icache_synced_cpus[p - proc], 0U, __ATOMIC_RELEASE);
+        __atomic_store_n(&icache_synced_cpus[p->slot], 0U, __ATOMIC_RELEASE);
       uvm_tlb_invalidate_page_proc(p, va);
     } else {
       hal_tlb_flush_va(va);
@@ -456,7 +457,7 @@ cow_alloc_inner(struct proc *p, pagetable_t pagetable, uint64 va)
   *pte = PA2PTE(mem) | flags;
   if(p != 0){
     if(is_exec)
-      __atomic_store_n(&icache_synced_cpus[p - proc], 0U, __ATOMIC_RELEASE);
+      __atomic_store_n(&icache_synced_cpus[p->slot], 0U, __ATOMIC_RELEASE);
     uvm_tlb_invalidate_page_proc(p, va);
   } else {
     hal_tlb_flush_va(va);
