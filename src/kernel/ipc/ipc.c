@@ -302,6 +302,19 @@ bind_reply_caller_locked(struct proc *srv, struct proc *caller)
   return (gen << IPC_RCVID_PROC_BITS) | (uint64)cidx;
 }
 
+// Clear an inverted BLOCKED_REPLY tracking mark when caller leaves BLOCKED_REPLY.
+// Caller must hold caller->lock.
+static void
+clear_inverted_wait_locked(struct proc *caller)
+{
+  if(caller->ipc_inverted_wait){
+    struct proc *replier = caller->ipc_replier;
+    caller->ipc_inverted_wait = 0;
+    if(replier != 0)
+      __atomic_fetch_sub(&replier->ipc_inverted_waiters, 1, __ATOMIC_ACQ_REL);
+  }
+}
+
 // Cancel one specific pending caller identified by rcvid on server srv.
 static void
 cancel_reply_rcvid(struct proc *srv, uint64 rcvid, int err)
@@ -316,6 +329,7 @@ cancel_reply_rcvid(struct proc *srv, uint64 rcvid, int err)
   if(caller->state == BLOCKED_REPLY &&
      caller->ipc_replier == srv &&
      caller->ipc_caller_gen == gen){
+    clear_inverted_wait_locked(caller);
     caller->ipc_replier = 0;
     caller->ipc_caller_gen = 0;
     caller->ipc_ret = err;
@@ -340,6 +354,7 @@ cancel_all_pending_callers(struct proc *srv, int err)
       continue;
     lock_two_procs(srv, caller);
     if(caller->state == BLOCKED_REPLY && caller->ipc_replier == srv){
+      clear_inverted_wait_locked(caller);
       caller->ipc_replier = 0;
       caller->ipc_caller_gen = 0;
       caller->ipc_ret = err;
@@ -523,15 +538,19 @@ ipc_ep_detach_ksource(struct ipc_endpoint *ep, uint64 ep_gen)
 }
 
 void
-ipc_ep_notify(struct ipc_endpoint *ep, uint64 bits)
+ipc_ep_notify(struct ipc_endpoint *ep, uint64 ep_gen, uint64 bits)
 {
+  if(ep == 0 || ep_gen == 0)
+    return;
   acquire(&ep->lock);
-  if(ep->receiver != 0)
+  if(ep->receiver != 0 && ep->receiver_epoch == ep_gen)
     ep_notify_locked(ep, bits);
   release(&ep->lock);
 }
 
 // Enforce strict process-bound DAG dependency topology order on blocking IPC:
+// - A parent holding a newly tiered child in BLOCKED_REPLY (inverted edge) has
+//   out-degree 0 until it replies, preventing N-hop cycles.
 // - Untiered processes (topo_tier == PROC_TIER_FREE) may freely communicate among
 //   themselves and call down into tiered services.
 // - Tiered processes (topo_tier > PROC_TIER_FREE) may ONLY block on strictly
@@ -541,6 +560,8 @@ ipc_ep_notify(struct ipc_endpoint *ep, uint64 bits)
 static int
 ipc_check_topo_locked(struct proc *self, struct ipc_endpoint *ep)
 {
+  if(__atomic_load_n(&self->ipc_inverted_waiters, __ATOMIC_ACQUIRE) > 0)
+    return EIPC_TOPO;
   int caller_tier = __atomic_load_n(&self->topo_tier, __ATOMIC_RELAXED);
   if(caller_tier == PROC_TIER_FREE)
     return EIPC_OK;
@@ -774,6 +795,8 @@ ipc_proc_init(struct proc *p)
   p->ipc_kgrant = 0;
   p->ipc_grant_in_use = 0;
   p->ipc_cap_grant_rem = 0;
+  p->ipc_inverted_wait = 0;
+  __atomic_store_n(&p->ipc_inverted_waiters, 0, __ATOMIC_RELEASE);
 }
 
 void
@@ -824,11 +847,9 @@ ep_reset_receiver_image(struct proc *p, struct ipc_endpoint *ep)
   if(!detach_irq)
     return;
 
+  // Old-epoch IRQ deliveries are already rejected by ep_gen in ipc_ep_notify(),
+  // so do not clear notify_pending a second time and drop valid new-epoch CAP_N bits.
   irq_unbind_ep(ep, old_epoch);
-  acquire(&ep->lock);
-  if(ep->receiver == p)
-    ep->notify_pending = 0;
-  release(&ep->lock);
 }
 
 // Clear IPC state bound to p's current user image (in-flight BLOCKED_REPLY
@@ -902,6 +923,7 @@ ipc_proc_kill(struct proc *p, int pid)
 
       lock_two_procs(p, srv);
       if(p->pid == pid && !p->ipc_nonintr && p->state == BLOCKED_REPLY && p->ipc_replier == srv){
+        clear_inverted_wait_locked(p);
         p->ipc_replier = 0;
         p->ipc_caller_gen = 0;
         p->ipc_ret = EIPC_INTR;
@@ -1285,6 +1307,7 @@ do_ipc_reply_inner(struct proc *self, uint64 rcvid, uint64 ureply_addr,
   if(caller->state == BLOCKED_REPLY &&
      caller->ipc_replier == self &&
      caller->ipc_caller_gen == gen){
+    clear_inverted_wait_locked(caller);
     caller->ipc_reply_buf = kreply;
     caller->ipc_ret = EIPC_OK;
     caller->ipc_replier = 0;
@@ -1757,6 +1780,9 @@ sys_ipc_reply_recv(void)
   argaddr(1, &rcvid);
   argaddr(2, &ureply);
   argaddr(3, &unext_req);
+
+  if(unext_req == 0)
+    return EIPC_INVAL;
 
   struct proc *self = myproc();
   struct ipc_endpoint *ep = 0;

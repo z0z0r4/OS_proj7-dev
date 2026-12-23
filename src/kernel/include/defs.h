@@ -181,7 +181,7 @@ int             ipc_cap_resolve(struct proc *, int, uint32, struct ipc_endpoint 
 int             ipc_ep_epoch_alive(struct ipc_endpoint *, uint64);
 int             ipc_ep_attach_ksource(struct ipc_endpoint *, uint64);
 void            ipc_ep_detach_ksource(struct ipc_endpoint *, uint64);
-void            ipc_ep_notify(struct ipc_endpoint *, uint64);
+void            ipc_ep_notify(struct ipc_endpoint *, uint64, uint64);
 int             ipc_kcall(struct ipc_endpoint *, uint64, uint64, const struct ipc_request_msg *, struct ipc_reply_msg *);
 int             ipc_kcall_teardown(struct ipc_endpoint *, uint64, uint64, const struct ipc_request_msg *, struct ipc_reply_msg *);
 int             ipc_kcall_grant(struct ipc_endpoint *, uint64, uint64, const struct ipc_request_msg *, struct ipc_reply_msg *, void *, uint32, uint16);

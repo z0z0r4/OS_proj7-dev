@@ -533,14 +533,15 @@ do_fork(int svc_flags)
   // Cause fork to return 0 in the child.
   np->trapframe->a0 = 0;
 
-  ipc_proc_fork(p, np);
-
   safestrcpy(np->name, p->name, sizeof(p->name));
 
   pid = np->pid;
 
-  // Release np->lock while np is still USED (unschedulable) before synchronous hook.
+  // Release np->lock while np is still USED (unschedulable) before copying IPC
+  // caps (preserves ep->lock -> p->lock order) and invoking synchronous hooks.
   release(&np->lock);
+
+  ipc_proc_fork(p, np);
 
   if(proc_notify_fork(p->pid, pid) < 0){
     ipc_proc_close_caps(np);
@@ -601,6 +602,9 @@ kproc_set_tier(int pid, int tier)
   if(pid == 0 || pid == self->pid){
     if(self == initproc)
       return -1;
+    // Do not lock self's tier while holding a tiered child in BLOCKED_REPLY.
+    if(__atomic_load_n(&self->ipc_inverted_waiters, __ATOMIC_ACQUIRE) > 0)
+      return -1;
     acquire(&self->lock);
     int cur = __atomic_load_n(&self->topo_tier, __ATOMIC_RELAXED);
     if(cur != PROC_TIER_FREE){
@@ -628,6 +632,11 @@ kproc_set_tier(int pid, int tier)
         return -1;
       }
       __atomic_store_n(&p->topo_tier, tier, __ATOMIC_RELEASE);
+      // Track live inverted edge (tiered child -> parent) until parent replies.
+      if(!p->ipc_inverted_wait){
+        p->ipc_inverted_wait = 1;
+        __atomic_fetch_add(&self->ipc_inverted_waiters, 1, __ATOMIC_ACQ_REL);
+      }
       release(&p->lock);
       release(&wait_lock);
       return 0;
@@ -774,9 +783,10 @@ kwait(uint64 addr)
       }
     }
 
-    // No point waiting if we don't have any children, or if p elevated its
-    // topology tier downstream of a live child (blocking upward would violate DAG).
-    if(!havekids || upward_live || killed(p)){
+    // No point waiting if we don't have any children, hold a tiered child in
+    // BLOCKED_REPLY, or elevated our tier downstream of a live child.
+    if(!havekids || upward_live || killed(p) ||
+       __atomic_load_n(&p->ipc_inverted_waiters, __ATOMIC_ACQUIRE) > 0){
       release(&wait_lock);
       return -1;
     }
@@ -829,7 +839,10 @@ scheduler(void)
 
     struct proc *hp = c->next_proc;
     c->next_proc = 0;
-    int sup_ready = (initproc != 0 && hp != initproc &&
+    int init_idx = (initproc != 0) ? (int)(initproc - proc) : -1;
+    int init_just_ran = (init_idx >= 0 &&
+                         c->last_idx == ((init_idx + 1 < NPROC) ? (init_idx + 1) : 0));
+    int sup_ready = (initproc != 0 && hp != initproc && !init_just_ran &&
                      READ_ONCE(initproc->state) == RUNNABLE);
     if(!sup_ready && hp != 0 && streak < SCHED_HANDOFF_MAX){
       if(READ_ONCE(hp->state) == RUNNABLE){
@@ -854,7 +867,7 @@ scheduler(void)
     int found = 0;
     int start = c->last_idx;
     if(sup_ready){
-      start = 0;
+      start = init_idx;
     } else if(hp != 0){
       int hidx = (int)(hp - proc);
       start = (hidx + 1 < NPROC) ? (hidx + 1) : 0;
@@ -977,6 +990,9 @@ forkret(void)
       panic("exec");
     }
   }
+
+  if(killed(p))
+    kexit(-1);
 
   // return to user space, mimicing usertrap()'s return.
 #ifdef ARCH_LOONGARCH
@@ -1128,7 +1144,7 @@ kfindpid(const char *name)
 
   for(p = proc; p < &proc[NPROC]; p++){
     acquire(&p->lock);
-    if(p->state != UNUSED && p->state != ZOMBIE &&
+    if(p->state != UNUSED && p->state != USED && p->state != ZOMBIE &&
        strncmp(p->name, name, sizeof(p->name)) == 0){
       int pid = p->pid;
       release(&p->lock);
