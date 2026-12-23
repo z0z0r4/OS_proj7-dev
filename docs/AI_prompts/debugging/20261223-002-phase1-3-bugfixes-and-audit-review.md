@@ -7,7 +7,7 @@
 
 ## 任务说明
 
-基于审计与改造方案 `docs/audit/c9ecda5_audit_and_refactor_plan.md`，在不执行 Phase 4–6 大规模重构的前提下，对 Phase 1–3 全部缺陷与额外指出的 6 处代码点开展独立源码核查与误判辨别，修正报告中的误判及方案陷阱（如 `uvm.c:317` LoongArch 奇偶页配对 TLB 语义、`growproc()` 上游 MIT xv6 `lazy_copy` 契约、`do_ipc_send()` PR #80 自调用错误码、`hal_dev_quiesce_dma()` 禁止内核解引用动态 BAR、`xv6_ireclaim()` 运行期保护 `vfs_refs > 0`、`init`/`vfsd` 可选 FS `-1` 参数解析等），同步更新 `docs/architecture/README.md` 全部过时描述，并通过双架构回归后按模块拆分为独立原子 PR 提交。
+基于审计与改造方案 `docs/audit/c9ecda5_audit_and_refactor_plan.md`，在不执行 Phase 4–6 大规模重构的前提下，对 Phase 1–3 全部缺陷与额外指出的 6 处代码点开展独立源码核查与误判辨别，修正报告中的误判及方案陷阱（如 `uvm.c:317` LoongArch 奇偶页配对 TLB 语义、`growproc()` 上游 MIT xv6 `lazy_copy` 契约、`do_ipc_send()` PR #80 自调用错误码、`hal_dev_quiesce_dma()` 禁止内核解引用动态 BAR、`xv6_ireclaim()` 运行期保护 `vfs_refs > 0`、`init`/`vfsd` 可选 FS 能力按需具名注入等），同步更新 `docs/architecture/README.md` 全部过时描述，并通过双架构回归后按模块拆分为独立原子 PR 提交。
 
 ## Prompt
 

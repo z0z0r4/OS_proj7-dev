@@ -699,17 +699,16 @@ handle_exec_close(const struct ipc_request_msg *req)
 }
 
 int
-main(int argc, char *argv[])
+main(void)
 {
-  if(argc < 6)
-    exit(1);
-
-  vfs_recv_cap = atoi(argv[1]);
-  vfs_console_cap = atoi(argv[2]);
+  vfs_recv_cap = ipc_cap_find(CAP_NAME_SELF);
+  vfs_console_cap = ipc_cap_find(CAP_NAME_CONSOLED);
   vfs_fs_caps[FS_NONE] = -1;
-  vfs_fs_caps[FS_XV6] = atoi(argv[3]);
-  vfs_fs_caps[FS_EXT2] = atoi(argv[4]);
-  vfs_fs_caps[FS_FAT32] = atoi(argv[5]);
+  vfs_fs_caps[FS_XV6] = ipc_cap_find(CAP_NAME_XV6FSD);
+  vfs_fs_caps[FS_EXT2] = ipc_cap_find(CAP_NAME_EXT2D);
+  vfs_fs_caps[FS_FAT32] = ipc_cap_find(CAP_NAME_FAT32D);
+  if(vfs_recv_cap < 0 || vfs_console_cap < 0 || vfs_fs_caps[FS_XV6] < 0)
+    exit(1);
 
   dcache_init();
 

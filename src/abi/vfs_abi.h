@@ -1,13 +1,13 @@
 #ifndef _ABI_VFS_ABI_H_
 #define _ABI_VFS_ABI_H_
 
-// Well-known capability slot inherited by user processes for central vfsd
-#define CAP_VFSD              15
+// Process-local capability name inherited by user processes for central vfsd
+#define CAP_NAME_VFSD         "vfsd"
 
 // Max filesystem type name buffer size (including NUL) for VFS_OP_MOUNT / VFS_OP_FSCK
 #define VFS_MAX_FSTYPE        16U
 
-// POSIX FD & namespace opcodes (client -> vfsd via CAP_VFSD)
+// POSIX FD & namespace opcodes (client -> vfsd via CAP_NAME_VFSD)
 #define VFS_OP_OPEN           1
 #define VFS_OP_READ           2
 #define VFS_OP_WRITE          3
