@@ -39,6 +39,9 @@ int uptime(void);
 int ipc_ep_create(void);
 int ipc_cap_mint(int cap, uint32 rights, uint64 badge);
 int ipc_close(int cap);
+int ipc_cap_set_name(int cap, const char *name);
+int ipc_cap_get_name(int cap, char *buf, int len);
+int ipc_cap_find(const char *name);
 int ipc_send(int cap, const struct ipc_request_msg *msg);
 int ipc_recv(int cap, struct ipc_request_msg *msg);
 int ipc_call(int cap, const struct ipc_request_msg *req, struct ipc_reply_msg *resp);
@@ -108,6 +111,7 @@ int proc_get_tier(void);
 
 // ulib.c & env.c
 extern char **environ;
+int vfs_cap(void);
 char* getenv(const char*);
 int setenv(const char*, const char*, int);
 int unsetenv(const char*);

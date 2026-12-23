@@ -18,6 +18,7 @@
 
 // Microkernel IPC, IRQ, device-mapping, and boot-archive limits
 #define NOIPC          16                  // max IPC capabilities per process
+#define NCAPNAME       32                  // max IPC capability name length (including NUL)
 #define NIPC_EP        64                  // max active IPC endpoints system-wide
 #define NIRQ           64                  // system-wide IRQ routing table slots
 #define NDEVMAP         8                  // max concurrent user-space MMIO mappings per process

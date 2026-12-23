@@ -70,6 +70,7 @@ static int svc_eps[SVC_COUNT];
 static int svc_pids[SVC_COUNT];
 static uint svc_last_restart[SVC_COUNT];
 static int svc_crash_streak[SVC_COUNT];
+static int vfs_cli_cap = -1;
 static int sh_pid = -1;
 static uint sh_last_spawn;
 static uint64 vfs_client_epoch;
@@ -264,42 +265,20 @@ ping_service(int master_ep, uint64 ping_op)
   return rc;
 }
 
-static int
-place_cap_at_slot(int grant_cap, uint32 rights, uint64 badge, int target_slot)
-{
-  int tmp[NOIPC];
-  int ntmp = 0;
-  int landed = -1;
-
-  for(int i = 0; i < NOIPC; i++){
-    int c = ipc_cap_mint(grant_cap, rights, badge);
-    if(c < 0)
-      break;
-    if(c == target_slot){
-      landed = c;
-      break;
-    }
-    tmp[ntmp++] = c;
-  }
-
-  for(int i = 0; i < ntmp; i++)
-    ipc_close(tmp[i]);
-
-  return landed;
-}
-
-// Spawn a PFLAG_SERVICE process running path, delivering capabilities via
+// Spawn a PFLAG_SERVICE process running path, delivering named capabilities via
 // ipc_grant_cap() over a private 1-shot bootstrap endpoint so init NEVER holds
 // CAP_R on any service endpoint across fork_svc() -> do_fork() -> proc_notify_fork().
-#define SVC_MAX_KEEP   8
-#define SVC_MAX_ARGS   8
-#define SVC_INT_BUFSZ 12
-_Static_assert(SVC_MAX_KEEP <= 8, "packed_slots holds at most 8 cap slots");
+#define SVC_MAX_KEEP   (NOIPC - 1)
+#define SVC_MAX_EXTRA  8
+#define SVC_INT_BUFSZ  12
+_Static_assert(SVC_MAX_KEEP <= IPC_MSG_WORDS * 8,
+               "ipc_reply_msg.data holds all packed cap slots");
 
 struct svc_cap_spec {
-  int    src_cap;
-  uint32 rights;
-  uint64 badge;
+  const char *name;
+  int         src_cap;
+  uint32      rights;
+  uint64      badge;
 };
 
 static int
@@ -309,7 +288,7 @@ spawn_service(const char *path, const char *name, int tier,
               const int *extra_args, int nextra)
 {
   if(ncaps < 0 || ncaps > SVC_MAX_KEEP ||
-     nextra < 0 || ncaps + nextra > SVC_MAX_ARGS)
+     nextra < 0 || nextra > SVC_MAX_EXTRA)
     return -1;
 
   int boot_raw = ipc_ep_create();
@@ -343,19 +322,22 @@ spawn_service(const char *path, const char *name, int tier,
       exit(1);
     ipc_close(boot_cli);
 
-    char bufs[SVC_MAX_ARGS][SVC_INT_BUFSZ];
-    char *sargv[SVC_MAX_ARGS + 2];
-    sargv[0] = (char *)name;
     for(int i = 0; i < ncaps; i++){
-      int slot = (int)((resp.data[0] >> (i * 8)) & 0xffU);
-      fmt_int(slot, bufs[i]);
+      int slot = (int)((resp.data[i / 8] >> ((i % 8) * 8)) & 0xffU);
+      if(caps[i].name != 0 && caps[i].name[0] != '\0'){
+        if(ipc_cap_set_name(slot, caps[i].name) != EIPC_OK)
+          exit(1);
+      }
+    }
+
+    char bufs[SVC_MAX_EXTRA][SVC_INT_BUFSZ];
+    char *sargv[SVC_MAX_EXTRA + 2];
+    sargv[0] = (char *)name;
+    for(int i = 0; i < nextra; i++){
+      fmt_int(extra_args[i], bufs[i]);
       sargv[i + 1] = bufs[i];
     }
-    for(int i = 0; i < nextra; i++){
-      fmt_int(extra_args[i], bufs[ncaps + i]);
-      sargv[ncaps + i + 1] = bufs[ncaps + i];
-    }
-    sargv[ncaps + nextra + 1] = 0;
+    sargv[nextra + 1] = 0;
     exec(path, sargv);
     exit(1);
   }
@@ -384,7 +366,6 @@ spawn_service(const char *path, const char *name, int tier,
     return -1;
   }
 
-  uint64 packed_slots = 0;
   int ok = 1;
   for(int i = 0; i < ncaps; i++){
     int slot = ipc_grant_cap(req.rcvid, caps[i].src_cap,
@@ -393,11 +374,10 @@ spawn_service(const char *path, const char *name, int tier,
       ok = 0;
       break;
     }
-    packed_slots |= ((uint64)(slot & 0xff) << (i * 8));
+    resp.data[i / 8] |= ((uint64)(slot & 0xff) << ((i % 8) * 8));
   }
 
   resp.status = ok ? 0 : -1;
-  resp.data[0] = packed_slots;
   ipc_reply(req.rcvid, &resp);
   ipc_close(boot_srv);
   if(!ok){
@@ -414,8 +394,8 @@ launch_uartd(void)
     return -1;
 
   struct svc_cap_spec caps[2] = {
-    { svc_eps[SVC_UART],    CAP_R, 0 },
-    { svc_eps[SVC_CONSOLE], CAP_N, 0 },
+    { CAP_NAME_SELF,     svc_eps[SVC_UART],    CAP_R, 0 },
+    { CAP_NAME_CONSOLED, svc_eps[SVC_CONSOLE], CAP_N, 0 },
   };
   int pid = spawn_service("/boot/uartd", "uartd", svc_tiers[SVC_UART],
                           DEV_ID_UART0, uart_irq, caps, 2, 0, 0);
@@ -437,9 +417,9 @@ launch_consoled(void)
     return -1;
 
   struct svc_cap_spec caps[3] = {
-    { svc_eps[SVC_CONSOLE], CAP_R, 0 },
-    { svc_eps[SVC_UART],    CAP_W, 0 },
-    { svc_eps[SVC_VFS],     CAP_N, 0 },
+    { CAP_NAME_SELF,  svc_eps[SVC_CONSOLE], CAP_R, 0 },
+    { CAP_NAME_UARTD, svc_eps[SVC_UART],    CAP_W, 0 },
+    { CAP_NAME_VFSD,  svc_eps[SVC_VFS],     CAP_N, 0 },
   };
   int pid = spawn_service("/boot/consoled", "consoled", svc_tiers[SVC_CONSOLE],
                           0, 0, caps, 3, 0, 0);
@@ -461,7 +441,7 @@ launch_virtio_diskd(void)
     return -1;
 
   struct svc_cap_spec caps[1] = {
-    { svc_eps[SVC_BLK], CAP_R, 0 },
+    { CAP_NAME_SELF, svc_eps[SVC_BLK], CAP_R, 0 },
   };
   int extra[1] = { DEV_ID_BLK0 };
   int pid = spawn_service("/boot/virtio_diskd", "virtio_diskd",
@@ -485,8 +465,8 @@ launch_fsd(enum svc_id id, const char *path, const char *name, uint64 vol_badge)
     return -1;
 
   struct svc_cap_spec caps[2] = {
-    { svc_eps[id],      CAP_R, 0 },
-    { svc_eps[SVC_BLK], CAP_W, vol_badge },
+    { CAP_NAME_SELF, svc_eps[id],      CAP_R, 0 },
+    { CAP_NAME_BLKD, svc_eps[SVC_BLK], CAP_W, vol_badge },
   };
   int pid = spawn_service(path, name, svc_tiers[id], 0, 0, caps, 2, 0, 0);
   if(pid < 0)
@@ -513,11 +493,11 @@ launch_vfsd(void)
     return -1;
 
   struct svc_cap_spec caps[5] = {
-    { svc_eps[SVC_VFS],     CAP_R, 0 },
-    { svc_eps[SVC_CONSOLE], CAP_W, 0 },
-    { svc_eps[SVC_XV6FS],   CAP_W, vfs_epoch },
-    { svc_eps[SVC_EXT2],    CAP_W, vfs_epoch },
-    { svc_eps[SVC_FAT32],   CAP_W, vfs_epoch },
+    { CAP_NAME_SELF,     svc_eps[SVC_VFS],     CAP_R, 0 },
+    { CAP_NAME_CONSOLED, svc_eps[SVC_CONSOLE], CAP_W, 0 },
+    { CAP_NAME_XV6FSD,   svc_eps[SVC_XV6FS],   CAP_W, vfs_epoch },
+    { CAP_NAME_EXT2D,    svc_eps[SVC_EXT2],    CAP_W, vfs_epoch },
+    { CAP_NAME_FAT32D,   svc_eps[SVC_FAT32],   CAP_W, vfs_epoch },
   };
   int pid = spawn_service("/boot/vfsd", "vfsd", svc_tiers[SVC_VFS],
                           0, 0, caps, 5, 0, 0);
@@ -720,9 +700,12 @@ bootstrap_core_services(void)
       return -1;
   }
 
-  // Place CAP_VFSD at fixed slot 15 for init and forked user processes.
-  int vfs_cli = place_cap_at_slot(svc_eps[SVC_VFS], CAP_W, 0, CAP_VFSD);
-  if(vfs_cli != CAP_VFSD || call_service_ping(CAP_VFSD, VFS_OP_PING) < 0)
+  // Mint and label the user-facing vfsd client capability at any free slot;
+  // ulib resolves CAP_NAME_VFSD dynamically via ipc_cap_find().
+  vfs_cli_cap = ipc_cap_mint(svc_eps[SVC_VFS], CAP_W, 0);
+  if(vfs_cli_cap < 0 ||
+     ipc_cap_set_name(vfs_cli_cap, CAP_NAME_VFSD) != EIPC_OK ||
+     call_service_ping(vfs_cli_cap, VFS_OP_PING) < 0)
     return -1;
 
   return 0;
@@ -761,8 +744,8 @@ main(void)
         }
         if(pid == 0){
           // Strip supervisor master endpoints before exec so sh and ordinary
-          // user processes inherit only CAP_VFSD.
-          int keep_vfs[1] = { CAP_VFSD };
+          // user processes inherit only the named CAP_NAME_VFSD capability.
+          int keep_vfs[1] = { vfs_cli_cap };
           close_all_except_list(keep_vfs, 1);
           char *sh_envp[] = { "PATH=.:/", 0 };
           execve("/sh", argv, sh_envp);

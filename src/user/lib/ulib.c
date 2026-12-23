@@ -16,6 +16,60 @@ char **environ;
 // Invalidated whenever ulib mutates fd 0 via open/close/dup/pipe.
 static int stdin_kind;
 
+// Per-image cached capability slot for CAP_NAME_VFSD (-1 = unresolved).
+static int cached_vfs_cap = -1;
+
+int
+vfs_cap(void)
+{
+  int c = cached_vfs_cap;
+  if(c >= 0)
+    return c;
+  c = ipc_cap_find(CAP_NAME_VFSD);
+  if(c >= 0)
+    cached_vfs_cap = c;
+  return c;
+}
+
+static int
+ulib_vfs_call(const struct ipc_request_msg *req, struct ipc_reply_msg *resp)
+{
+  int c = vfs_cap();
+  if(c < 0)
+    return EIPC_NOENT;
+  int rc = ipc_call(c, req, resp);
+  if(rc == EIPC_INVAL || rc == EIPC_PERM){
+    int nc = ipc_cap_find(CAP_NAME_VFSD);
+    if(nc < 0){
+      cached_vfs_cap = -1;
+    } else if(nc != c){
+      cached_vfs_cap = nc;
+      rc = ipc_call(nc, req, resp);
+    }
+  }
+  return rc;
+}
+
+static int
+ulib_vfs_call_grant(const struct ipc_request_msg *req, struct ipc_reply_msg *resp,
+                    const struct ipc_grant *grants, int ngrants)
+{
+  int c = vfs_cap();
+  if(c < 0)
+    return EIPC_NOENT;
+  int rc = ipc_call_grant(c, req, resp, grants, ngrants);
+  if(rc == EIPC_INVAL || rc == EIPC_PERM){
+    int nc = ipc_cap_find(CAP_NAME_VFSD);
+    if(nc < 0){
+      cached_vfs_cap = -1;
+    } else if(nc != c){
+      cached_vfs_cap = nc;
+      rc = ipc_call_grant(nc, req, resp, grants, ngrants);
+    }
+  }
+  return rc;
+}
+
 int
 exec(const char *path, char **argv)
 {
@@ -38,7 +92,7 @@ open(const char *path, int omode)
   grant.len = MAXPATH;
   grant.flags = IPC_GRANT_R;
 
-  if(ipc_call_grant(CAP_VFSD, &req, &resp, &grant, 1) != EIPC_OK)
+  if(ulib_vfs_call_grant(&req, &resp, &grant, 1) != EIPC_OK)
     return -1;
   if(resp.status == 0)
     stdin_kind = 0;
@@ -62,7 +116,7 @@ read(int fd, void *buf, int n)
   req.data[1] = (uint64)n;
 
   if(n == 0){
-    if(ipc_call(CAP_VFSD, &req, &resp) != EIPC_OK)
+    if(ulib_vfs_call(&req, &resp) != EIPC_OK)
       return -1;
     return resp.status;
   }
@@ -71,7 +125,7 @@ read(int fd, void *buf, int n)
   grant.len = (uint32)n;
   grant.flags = IPC_GRANT_W;
 
-  if(ipc_call_grant(CAP_VFSD, &req, &resp, &grant, 1) != EIPC_OK)
+  if(ulib_vfs_call_grant(&req, &resp, &grant, 1) != EIPC_OK)
     return -1;
   return resp.status;
 }
@@ -93,7 +147,7 @@ getdents(int fd, void *buf, int n)
   req.data[1] = (uint64)n;
 
   if(n == 0){
-    if(ipc_call(CAP_VFSD, &req, &resp) != EIPC_OK)
+    if(ulib_vfs_call(&req, &resp) != EIPC_OK)
       return -1;
     return resp.status;
   }
@@ -102,7 +156,7 @@ getdents(int fd, void *buf, int n)
   grant.len = (uint32)n;
   grant.flags = IPC_GRANT_W;
 
-  if(ipc_call_grant(CAP_VFSD, &req, &resp, &grant, 1) != EIPC_OK)
+  if(ulib_vfs_call_grant(&req, &resp, &grant, 1) != EIPC_OK)
     return -1;
   return resp.status;
 }
@@ -124,7 +178,7 @@ write(int fd, const void *buf, int n)
   req.data[1] = (uint64)n;
 
   if(n == 0){
-    if(ipc_call(CAP_VFSD, &req, &resp) != EIPC_OK)
+    if(ulib_vfs_call(&req, &resp) != EIPC_OK)
       return -1;
     return resp.status;
   }
@@ -133,7 +187,7 @@ write(int fd, const void *buf, int n)
   grant.len = (uint32)n;
   grant.flags = IPC_GRANT_R;
 
-  if(ipc_call_grant(CAP_VFSD, &req, &resp, &grant, 1) != EIPC_OK)
+  if(ulib_vfs_call_grant(&req, &resp, &grant, 1) != EIPC_OK)
     return -1;
   return resp.status;
 }
@@ -151,7 +205,7 @@ close(int fd)
   req.tag = VFS_OP_CLOSE;
   req.data[0] = (uint64)fd;
 
-  if(ipc_call(CAP_VFSD, &req, &resp) != EIPC_OK)
+  if(ulib_vfs_call(&req, &resp) != EIPC_OK)
     return -1;
   if(fd == 0)
     stdin_kind = 0;
@@ -171,7 +225,7 @@ dup(int fd)
   req.tag = VFS_OP_DUP;
   req.data[0] = (uint64)fd;
 
-  if(ipc_call(CAP_VFSD, &req, &resp) != EIPC_OK)
+  if(ulib_vfs_call(&req, &resp) != EIPC_OK)
     return -1;
   if(resp.status == 0)
     stdin_kind = 0;
@@ -197,7 +251,7 @@ fstat(int fd, struct stat *st)
   grant.len = sizeof(struct stat);
   grant.flags = IPC_GRANT_W;
 
-  if(ipc_call_grant(CAP_VFSD, &req, &resp, &grant, 1) != EIPC_OK)
+  if(ulib_vfs_call_grant(&req, &resp, &grant, 1) != EIPC_OK)
     return -1;
   return resp.status;
 }
@@ -217,7 +271,7 @@ pipe(int *p)
   grant.len = 2 * sizeof(int);
   grant.flags = IPC_GRANT_W;
 
-  if(ipc_call_grant(CAP_VFSD, &req, &resp, &grant, 1) != EIPC_OK)
+  if(ulib_vfs_call_grant(&req, &resp, &grant, 1) != EIPC_OK)
     return -1;
   if(resp.status == 0 && (p[0] == 0 || p[1] == 0))
     stdin_kind = 0;
@@ -241,7 +295,7 @@ vfs_path1_call(uint64 tag, const char *path, uint64 d0, uint64 d1)
   grant.len = MAXPATH;
   grant.flags = IPC_GRANT_R;
 
-  if(ipc_call_grant(CAP_VFSD, &req, &resp, &grant, 1) != EIPC_OK)
+  if(ulib_vfs_call_grant(&req, &resp, &grant, 1) != EIPC_OK)
     return -1;
   return resp.status;
 }
@@ -294,7 +348,7 @@ link(const char *old, const char *new)
   grants[1].len = MAXPATH;
   grants[1].flags = IPC_GRANT_R;
 
-  if(ipc_call_grant(CAP_VFSD, &req, &resp, grants, 2) != EIPC_OK)
+  if(ulib_vfs_call_grant(&req, &resp, grants, 2) != EIPC_OK)
     return -1;
   return resp.status;
 }
@@ -318,7 +372,7 @@ mount(const char *fstype, const char *path, int dev)
   grants[1].len = MAXPATH;
   grants[1].flags = IPC_GRANT_R;
 
-  if(ipc_call_grant(CAP_VFSD, &req, &resp, grants, 2) != EIPC_OK)
+  if(ulib_vfs_call_grant(&req, &resp, grants, 2) != EIPC_OK)
     return -1;
   return resp.status;
 }
@@ -342,7 +396,7 @@ fsck(const char *fstype, int dev)
   grant.len = VFS_MAX_FSTYPE;
   grant.flags = IPC_GRANT_R;
 
-  if(ipc_call_grant(CAP_VFSD, &req, &resp, &grant, 1) != EIPC_OK)
+  if(ulib_vfs_call_grant(&req, &resp, &grant, 1) != EIPC_OK)
     return -1;
   return resp.status;
 }
@@ -483,7 +537,7 @@ stat(const char *n, struct stat *st)
   grants[1].len = sizeof(struct stat);
   grants[1].flags = IPC_GRANT_W;
 
-  if(ipc_call_grant(CAP_VFSD, &req, &resp, grants, 2) != EIPC_OK)
+  if(ulib_vfs_call_grant(&req, &resp, grants, 2) != EIPC_OK)
     return -1;
   return resp.status;
 }

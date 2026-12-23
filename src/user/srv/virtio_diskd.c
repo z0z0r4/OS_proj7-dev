@@ -1005,11 +1005,13 @@ handle_io_req(const struct ipc_request_msg *req)
 int
 main(int argc, char *argv[])
 {
-  if(argc < 3)
+  if(argc < 2)
     exit(1);
 
-  recv_cap = atoi(argv[1]);
-  dev_id = atoi(argv[2]);
+  recv_cap = ipc_cap_find(CAP_NAME_SELF);
+  if(recv_cap < 0)
+    exit(1);
+  dev_id = atoi(argv[1]);
 
   if(init_blk_hw() < 0)
     exit(1);

@@ -27,7 +27,6 @@
 #define DFLAGS_UNBACKED        0x01
 #define DFLAGS_ROOT            0x02
 
-_Static_assert(CAP_VFSD < NOIPC, "CAP_VFSD must fit in NOIPC");
 _Static_assert(MAXPATH >= FS_MAXNAME + 2, "MAXPATH must accommodate '/' + FS_MAXNAME");
 
 enum fs_type {
