@@ -69,7 +69,9 @@ usertrap(void)
   // since we're now in the kernel.
   w_stvec((uint64)kernelvec);  //DOC: kernelvec
 
-  struct proc *p = myproc();
+  // Hardware cleared sstatus.SIE on trap entry, so mycpu() is safe here.
+  // cache p to save ecall overhead from myproc
+  struct proc *p = mycpu()->proc;
   
   // save user program counter.
   p->trapframe->epc = r_sepc();
@@ -88,7 +90,7 @@ usertrap(void)
     // so enable only now that we're done with those registers.
     intr_on();
 
-    syscall();
+    syscall(p);
   } else if((which_dev = devintr()) != 0){
     // ok
   } else if(r_scause() == 12 &&
@@ -116,7 +118,7 @@ usertrap(void)
   if(which_dev == 2)
     yield();
 
-  uint32 asid = prepare_return();
+  uint32 asid = prepare_return(p);
 
   // the user page table to switch to, for trampoline.S
   uint64 satp = asid ? MAKE_SATP_ASID(p->pagetable, asid)
@@ -127,37 +129,36 @@ usertrap(void)
 }
 
 //
+// initialize invariant kernel fields in p->trapframe for uservec.
+//
+void
+trapframe_init_kernel(struct proc *p)
+{
+  p->trapframe->kernel_satp = MAKE_SATP_K(kernel_pagetable);
+  p->trapframe->kernel_sp = p->kstack + PGSIZE;
+  p->trapframe->kernel_trap = (uint64)usertrap;
+}
+
+//
 // set up trapframe and control registers for a return to user space
 //
 uint32
-prepare_return(void)
+prepare_return(struct proc *p)
 {
-  struct proc *p = myproc();
-
   // we're about to switch the destination of traps from
-  // kerneltrap() to usertrap(). because a trap from kernel
-  // code to usertrap would be a disaster, turn off interrupts.
-  intr_off();
+  // kerneltrap() to usertrap(). Disable interrupts in S-mode
+  // and configure SPP=User, SPIE=1 in one sstatus RMW.
+  unsigned long x = r_sstatus();
+  x &= ~(SSTATUS_SIE | SSTATUS_SPP);
+  x |= SSTATUS_SPIE;
+  w_sstatus(x);
 
   // send syscalls, interrupts, and exceptions to uservec in trampoline.S
   uint64 trampoline_uservec = TRAMPOLINE + (uservec - trampoline);
   w_stvec(trampoline_uservec);
 
-  // set up trapframe values that uservec will need when
-  // the process next traps into the kernel.
-  p->trapframe->kernel_satp = MAKE_SATP_K(kernel_pagetable);
-  p->trapframe->kernel_sp = p->kstack + PGSIZE; // process's kernel stack
-  p->trapframe->kernel_trap = (uint64)usertrap;
+  // kernel_satp/kernel_sp/kernel_trap are set in trapframe_init_kernel().
   p->trapframe->kernel_hartid = r_tp();         // hartid for cpuid()
-
-  // set up the registers that trampoline.S's sret will use
-  // to get to user space.
-  
-  // set S Previous Privilege mode to User.
-  unsigned long x = r_sstatus();
-  x &= ~SSTATUS_SPP; // clear SPP to 0 for user mode
-  x |= SSTATUS_SPIE; // enable interrupts in user mode
-  w_sstatus(x);
 
   // set S Exception Program Counter to the saved user pc.
   w_sepc(p->trapframe->epc);
