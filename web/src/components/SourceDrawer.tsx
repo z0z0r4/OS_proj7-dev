@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 // Lightweight read-only slide-over drawer displaying live repo src/ source code.
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { SourceLink } from '../../shared/catalog';
 import type { SourceResponse } from '../../shared/protocol';
 import { consoleApi } from '../lib/api';
@@ -18,6 +18,13 @@ export function SourceDrawer({ open, title, links, onClose }: SourceDrawerProps)
   const [data, setData] = useState<SourceResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const firstHlRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!loading && data && firstHlRef.current) {
+      firstHlRef.current.scrollIntoView({ block: 'center', behavior: 'instant' });
+    }
+  }, [loading, data]);
 
   useEffect(() => {
     setActiveIdx(0);
@@ -119,9 +126,12 @@ export function SourceDrawer({ open, title, links, onClose }: SourceDrawerProps)
                 data.highlightEnd !== undefined &&
                 row.line >= data.highlightStart &&
                 row.line <= data.highlightEnd;
+              const isFirstHl =
+                data.highlightStart !== undefined && row.line === data.highlightStart;
               return (
                 <div
                   key={row.line}
+                  ref={isFirstHl ? firstHlRef : undefined}
                   className={`source-line ${hl ? 'highlighted' : ''}`}
                 >
                   <span className="source-ln">{row.line}</span>

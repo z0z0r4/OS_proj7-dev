@@ -39,7 +39,7 @@ const EDGE_PATHS: Record<string, string> = {
   'fat32d-virtio': 'M 594 300 L 594 351',
   'consoled-uartd': 'M 744 300 L 744 351',
   'uartd-consoled': 'M 804 351 L 804 301',
-  'virtio-kernel': 'M 242 418 L 242 465',
+  'virtio-kernel': 'M 218 418 L 218 465',
   'uartd-kernel': 'M 779 418 L 779 465',
 };
 
@@ -451,9 +451,9 @@ export function TopologyGraph({
         {/* Privilege boundary dashed line */}
         <line
           x1={10}
-          y1={445}
+          y1={450}
           x2={910}
-          y2={445}
+          y2={450}
           stroke="#8A887F"
           strokeWidth={1.3}
           strokeDasharray="5 4"
@@ -541,16 +541,16 @@ export function TopologyGraph({
         )}
         {pillBadge(804, 326, 86, 'CAP_N RX ↑', 'emerald')}
         {pillBadge(
-          242,
-          436,
-          168,
+          218,
+          432,
+          172,
           'dvmmap · pmem · DMA 静默 ✓',
           highlightedEdges.has('virtio-kernel') ? 'orange' : 'neutral'
         )}
         {pillBadge(
           779,
-          436,
-          132,
+          432,
+          134,
           'dvmmap · UART0_IRQ',
           highlightedEdges.has('uartd-kernel') ? 'orange' : 'neutral'
         )}
@@ -558,9 +558,9 @@ export function TopologyGraph({
         {/* Privilege boundary centered pill */}
         <g>
           <rect
-            x={334}
-            y={434}
-            width={284}
+            x={322}
+            y={439}
+            width={340}
             height={22}
             rx={11}
             fill="#F7F6F2"
@@ -568,8 +568,8 @@ export function TopologyGraph({
             strokeWidth={1.1}
           />
           <text
-            x={476}
-            y={448.5}
+            x={492}
+            y={453.5}
             textAnchor="middle"
             fontSize={10.5}
             fontWeight={700}

@@ -26,12 +26,15 @@ interface TerminalPaneProps {
 }
 
 // Colorize complete notable lines without holding partial interactive echo bytes.
-function decorateTerminalChunk(chunk: string): string {
+function decorateTerminalChunk(chunk: string, atLineStart: boolean): string {
   if (!chunk.includes('\n')) return chunk;
   const parts = chunk.split('\n');
   const decorated = parts.map((line, idx) => {
     // Do not touch trailing partial line fragment
     if (idx === parts.length - 1) return line;
+    // Allow init: supervision notices printed right after `$ ` prompt to highlight,
+    // while avoiding mid-word split coloring on arbitrary continuations.
+    if (idx === 0 && !atLineStart && !/^init:\s+/.test(line)) return line;
     if (/init:\s+restarted\s+/.test(line)) {
       return `\x1b[48;2;72;38;18m\x1b[38;2;253;186;116m${line}\x1b[0m`;
     }
@@ -74,6 +77,7 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(
     const containerRef = useRef<HTMLDivElement | null>(null);
     const termRef = useRef<Terminal | null>(null);
     const fitRef = useRef<FitAddon | null>(null);
+    const atLineStartRef = useRef(true);
     const stdinCallbackRef = useRef(onUserStdin);
     stdinCallbackRef.current = onUserStdin;
 
@@ -138,12 +142,17 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(
 
     useImperativeHandle(ref, () => ({
       write(chunk: string) {
-        termRef.current?.write(decorateTerminalChunk(chunk));
+        const out = decorateTerminalChunk(chunk, atLineStartRef.current);
+        if (chunk.length > 0) {
+          atLineStartRef.current = chunk.endsWith('\n');
+        }
+        termRef.current?.write(out);
       },
       reset(banner?: string) {
         const term = termRef.current;
         if (!term) return;
         term.reset();
+        atLineStartRef.current = true;
         if (banner) {
           term.writeln(`\x1b[38;2;140;138;130m${banner}\x1b[0m`);
         }
