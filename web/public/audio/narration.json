@@ -1,13 +1,13 @@
 {
   "version": 1,
-  "totalDurationSec": 160,
+  "totalDurationSec": 146,
   "cues": [
     {
       "id": "cue_01",
       "index": 1,
       "title": "冷启动与纯机制分层架构",
       "audioFile": "cue_01.mp3",
-      "durationSec": 20,
+      "durationSec": 22,
       "view": "topology",
       "focusService": "vfsd",
       "subtitle": "欢迎来到 HN-xv6 双架构纯机制微内核实机控制台。系统在 0.16 至 0.18 秒内冷启动完成，内核 .text 精简 15% 且文件系统与驱动 0 残留；8 个独立用户态进程按 4 层 DAG 隔离，内核强制以 EIPC_TOPO 单向截断根除循环死锁。"
@@ -27,7 +27,7 @@
       "index": 3,
       "title": "文件系统服务隔离自愈（ext2d）",
       "audioFile": "cue_03.mp3",
-      "durationSec": 24,
+      "durationSec": 23,
       "view": "topology",
       "focusService": "ext2d",
       "subtitle": "下面直接强杀 ext2d 服务进程。唯一 CAP_R 关闭即时隔离故障，我们先读取 FAT32 分区证明无关卷零中断；随后回读 /mnt，init 已原位拉起新 PID 的 ext2d，vfsd 自动重挂并经 s_state 脏位自愈，数据一字不差。"
@@ -37,7 +37,7 @@
       "index": 4,
       "title": "块驱动硬件 DMA 静默自愈（virtio_diskd）",
       "audioFile": "cue_04.mp3",
-      "durationSec": 26,
+      "durationSec": 19,
       "view": "topology",
       "focusService": "virtio_diskd",
       "subtitle": "三个文件系统通过带分区 Badge 的 blk_abi 同步调用块驱动 virtio_diskd。强制终止块驱动后，内核先通过双架构 HAL 硬件静默 DMA 并回读确认停机，再安全回收固定物理页与中断；重启经 PING 门控上线，三卷读写透明恢复。"
@@ -47,7 +47,7 @@
       "index": 5,
       "title": "核心边界与 PID 1 防杀（init / vfsd）",
       "audioFile": "cue_05.mp3",
-      "durationSec": 26,
+      "durationSec": 21,
       "view": "topology",
       "focusService": "vfsd",
       "subtitle": "我们继续验证系统边界：首先执行 kill 1，内核 kkill() 显式拒绝终止监管进程 /boot/init；接着终止有状态核心服务 vfsd，内核自动解绑旧钩子，init 递增 Epoch Badge 重启 vfsd、回收旧会话孤儿块并重新拉起交互 Shell。"
@@ -57,7 +57,7 @@
       "index": 6,
       "title": "实机性能反超基线（vfsbench）",
       "audioFile": "cue_06.mp3",
-      "durationSec": 26,
+      "durationSec": 20,
       "view": "benchmark",
       "focusService": "vfsd",
       "subtitle": "切换至 03 性能视图并在当前实机运行 ext2 顺序读写基准 vfsbench。得益于 COW 虚存、本地核 IPC 直移交、独立 128 块 bcache 与 16 KiB 批量 I/O，双架构端到端性能较重构前宏内核基线实现 2.3 至 5.5 倍反超。"
@@ -67,7 +67,7 @@
       "index": 7,
       "title": "平滑交接至自由探索",
       "audioFile": "cue_07.mp3",
-      "durationSec": 16,
+      "durationSec": 19,
       "view": "topology",
       "focusService": "virtio_diskd",
       "subtitle": "自动放映演示结束，控制台已切换为自由探索模式。欢迎任意点选 8 个服务进程实机强杀、体验 5 秒窗连杀崩溃熔断、点击「查看源码」核对真实内核实现，或在右侧终端直接键入命令自由探索。"

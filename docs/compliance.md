@@ -60,7 +60,7 @@
 | `tests/check_env.sh`、`full_usertests.sh`、`run_all.sh`、`tests/runner/run_qemu_case.py`、其余 `tests/*/run.sh` 与 `tests/*/cmds.sh` | 源自 `xv6-vfs-hal`，经本队双架构改造 | `BSD-2-Clause` | 由根 [LICENSE](../LICENSE) 与本文档统一覆盖 |
 | `Makefile`、`Dockerfile` | 源自 `xv6-vfs-hal`，经本队重构双架构隔离构建 | `BSD-2-Clause` | 由根 [LICENSE](../LICENSE) 与本文档统一覆盖 |
 | `.github/scripts/check_repo.py`、`.github/workflows/*`、`.github/actions/*`、`AGENTS.md`、`.agents/*` | 本队（`OS_proj7-dev`）原创 | `BSD-2-Clause` / `CC-BY-SA-4.0` | 由根 [LICENSE](../LICENSE) 与本文档统一覆盖 |
-| `web/`（`server/`、`shared/`、`src/`、`public/audio/narration.json`、`scripts/gen_narration_audio.sh`） | 本队（`OS_proj7-dev`）原创 | `BSD-2-Clause` | 独立双架构实机 Web 控制台（零内核污染），由文件头 SPDX 标注、根 [LICENSE](../LICENSE) 与本文档覆盖 |
+| `web/`（`server/`、`shared/`、`src/`、`public/audio/narration.json`、`public/audio/cue_01..07.mp3`、`scripts/gen_narration_audio.sh`） | 本队（`OS_proj7-dev`）原创（离线讲解音频由团队自撰写台词并合成） | `BSD-2-Clause` / `CC-BY-SA-4.0` | 独立双架构实机 Web 控制台（零内核污染），由文件头 SPDX 标注、根 [LICENSE](../LICENSE) 与本文档覆盖 |
 
 ### 3.3 Web 控制台运行时与开发期第三方 npm 依赖（`web/package.json`）
 

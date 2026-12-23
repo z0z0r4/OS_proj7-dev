@@ -31,14 +31,14 @@ export interface TheaterHostCallbacks {
 
 export const FALLBACK_NARRATION: NarrationManifest = {
   version: 1,
-  totalDurationSec: 160,
+  totalDurationSec: 146,
   cues: [
     {
       id: 'cue_01',
       index: 1,
       title: '冷启动与纯机制分层架构',
       audioFile: 'cue_01.mp3',
-      durationSec: 20,
+      durationSec: 22,
       view: 'topology',
       focusService: 'vfsd',
       subtitle:
@@ -62,7 +62,7 @@ export const FALLBACK_NARRATION: NarrationManifest = {
       index: 3,
       title: '文件系统服务隔离自愈（ext2d）',
       audioFile: 'cue_03.mp3',
-      durationSec: 24,
+      durationSec: 23,
       view: 'topology',
       focusService: 'ext2d',
       subtitle:
@@ -74,7 +74,7 @@ export const FALLBACK_NARRATION: NarrationManifest = {
       index: 4,
       title: '块驱动硬件 DMA 静默自愈（virtio_diskd）',
       audioFile: 'cue_04.mp3',
-      durationSec: 26,
+      durationSec: 19,
       view: 'topology',
       focusService: 'virtio_diskd',
       subtitle:
@@ -86,7 +86,7 @@ export const FALLBACK_NARRATION: NarrationManifest = {
       index: 5,
       title: '核心边界与 PID 1 防杀（init / vfsd）',
       audioFile: 'cue_05.mp3',
-      durationSec: 26,
+      durationSec: 21,
       view: 'topology',
       focusService: 'vfsd',
       subtitle:
@@ -98,7 +98,7 @@ export const FALLBACK_NARRATION: NarrationManifest = {
       index: 6,
       title: '实机性能反超基线（vfsbench）',
       audioFile: 'cue_06.mp3',
-      durationSec: 26,
+      durationSec: 20,
       view: 'benchmark',
       focusService: 'vfsd',
       subtitle:
@@ -110,7 +110,7 @@ export const FALLBACK_NARRATION: NarrationManifest = {
       index: 7,
       title: '平滑交接至自由探索',
       audioFile: 'cue_07.mp3',
-      durationSec: 16,
+      durationSec: 19,
       view: 'topology',
       focusService: 'virtio_diskd',
       subtitle:
