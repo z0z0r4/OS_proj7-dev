@@ -700,6 +700,14 @@ handle_exec_close(const struct ipc_request_msg *req)
   return 0;
 }
 
+static int
+parse_opt_cap(const char *s)
+{
+  if(s == 0 || (s[0] == '-' && s[1] == '1' && s[2] == '\0'))
+    return -1;
+  return atoi(s);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -710,8 +718,8 @@ main(int argc, char *argv[])
   vfs_console_cap = atoi(argv[2]);
   vfs_fs_caps[FS_NONE] = -1;
   vfs_fs_caps[FS_XV6] = atoi(argv[3]);
-  vfs_fs_caps[FS_EXT2] = atoi(argv[4]);
-  vfs_fs_caps[FS_FAT32] = atoi(argv[5]);
+  vfs_fs_caps[FS_EXT2] = parse_opt_cap(argv[4]);
+  vfs_fs_caps[FS_FAT32] = parse_opt_cap(argv[5]);
 
   dcache_init();
 

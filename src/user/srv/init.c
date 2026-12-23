@@ -128,14 +128,21 @@ note_child_exit(int wpid)
   }
 }
 
+static int init_stdio_ok;
+
 static void
 fmt_int(int val, char *buf)
 {
   char tmp[12];
   int n = 0;
-  if(val <= 0){
-    buf[0] = '0';
-    buf[1] = '\0';
+  int pos = 0;
+  if(val < 0){
+    buf[pos++] = '-';
+    val = -val;
+  }
+  if(val == 0){
+    buf[pos++] = '0';
+    buf[pos] = '\0';
     return;
   }
   while(val > 0){
@@ -143,8 +150,8 @@ fmt_int(int val, char *buf)
     val /= 10;
   }
   for(int i = 0; i < n; i++)
-    buf[i] = tmp[n - 1 - i];
-  buf[n] = '\0';
+    buf[pos++] = tmp[n - 1 - i];
+  buf[pos] = '\0';
 }
 
 static int
@@ -228,16 +235,25 @@ console_alive(void)
 static void
 reopen_init_stdio(void)
 {
+  init_stdio_ok = 0;
   close(0);
   close(1);
   close(2);
-  if(open("console", O_RDWR) < 0){
+  int fd0 = open("console", O_RDWR);
+  if(fd0 < 0){
     mknod("console", CONSOLE, 0);
-    if(open("console", O_RDWR) < 0)
+    fd0 = open("console", O_RDWR);
+    if(fd0 < 0)
       return;
   }
-  dup(0);  // stdout
-  dup(0);  // stderr
+  if(fd0 != 0){
+    close(fd0);
+    return;
+  }
+  int fd1 = dup(0);  // stdout
+  int fd2 = dup(0);  // stderr
+  if(fd1 == 1 && fd2 == 2)
+    init_stdio_ok = 1;
 }
 
 static int
@@ -337,9 +353,14 @@ spawn_service(const char *path, const char *name, int tier,
     struct ipc_request_msg req;
     struct ipc_reply_msg resp;
     memset(&req, 0, sizeof(req));
+    int grant_count = 0;
+    for(int i = 0; i < ncaps; i++){
+      if(caps[i].src_cap >= 0)
+        grant_count++;
+    }
     memset(&resp, 0, sizeof(resp));
     req.tag = 1;
-    if(ipc_call_caps(boot_cli, &req, &resp, ncaps) != EIPC_OK || resp.status != 0)
+    if(ipc_call_caps(boot_cli, &req, &resp, grant_count) != EIPC_OK || resp.status != 0)
       exit(1);
     ipc_close(boot_cli);
 
@@ -347,7 +368,8 @@ spawn_service(const char *path, const char *name, int tier,
     char *sargv[SVC_MAX_ARGS + 2];
     sargv[0] = (char *)name;
     for(int i = 0; i < ncaps; i++){
-      int slot = (int)((resp.data[0] >> (i * 8)) & 0xffU);
+      uint8 raw = (uint8)((resp.data[0] >> (i * 8)) & 0xffU);
+      int slot = (raw == 0xffU) ? -1 : (int)raw;
       fmt_int(slot, bufs[i]);
       sargv[i + 1] = bufs[i];
     }
@@ -387,6 +409,10 @@ spawn_service(const char *path, const char *name, int tier,
   uint64 packed_slots = 0;
   int ok = 1;
   for(int i = 0; i < ncaps; i++){
+    if(caps[i].src_cap < 0){
+      packed_slots |= (0xffULL << (i * 8));
+      continue;
+    }
     int slot = ipc_grant_cap(req.rcvid, caps[i].src_cap,
                              caps[i].rights, caps[i].badge);
     if(slot < 0){
@@ -503,9 +529,10 @@ launch_fsd(enum svc_id id, const char *path, const char *name, uint64 vol_badge)
 static int
 launch_vfsd(void)
 {
+  // Only console and root xv6fs are hard dependencies; optional ext2/fat32
+  // endpoints may be -1 if circuit-broken and are passed to vfsd as "-1".
   if(svc_eps[SVC_VFS] < 0 || svc_eps[SVC_CONSOLE] < 0 ||
-     svc_eps[SVC_XV6FS] < 0 || svc_eps[SVC_EXT2] < 0 ||
-     svc_eps[SVC_FAT32] < 0)
+     svc_eps[SVC_XV6FS] < 0)
     return -1;
 
   uint64 vfs_epoch = ++vfs_client_epoch;
@@ -589,8 +616,7 @@ service_deps_open(enum svc_id id)
   case SVC_FAT32:
     return svc_eps[SVC_BLK] >= 0;
   case SVC_VFS:
-    return svc_eps[SVC_CONSOLE] >= 0 && svc_eps[SVC_XV6FS] >= 0 &&
-           svc_eps[SVC_EXT2] >= 0 && svc_eps[SVC_FAT32] >= 0;
+    return svc_eps[SVC_CONSOLE] >= 0 && svc_eps[SVC_XV6FS] >= 0;
   default:
     return 0;
   }
@@ -642,6 +668,12 @@ recover_one_service(enum svc_id id)
     return;
   }
 
+  // Wait for lower-layer dependencies before consuming crash_streak or
+  // sleeping so a healthy upper service is never circuit-broken while its
+  // lower dependency recovers.
+  if(!service_deps_ready(id))
+    return;
+
   uint now = uptime();
   if(svc_crash_streak[id] > 0 &&
      (now - svc_last_restart[id]) < SVC_RAPID_WINDOW_TICKS){
@@ -679,13 +711,25 @@ recover_one_service(enum svc_id id)
     return;
   }
 
+  if(id == SVC_BLK && svc_pids[SVC_VFS] > 0){
+    // Re-trigger recovery for any mount whose FS daemon restarted while
+    // virtio_diskd was still down; idempotent for already-healthy mounts.
+    if(svc_pids[SVC_XV6FS] > 0)
+      notify_vfs(VFS_NOTIFY_ROOT_RESTART);
+    if(svc_pids[SVC_EXT2] > 0)
+      notify_vfs(VFS_NOTIFY_EXT2_RESTART);
+    if(svc_pids[SVC_FAT32] > 0)
+      notify_vfs(VFS_NOTIFY_FAT32_RESTART);
+  }
   if(id == SVC_XV6FS && svc_pids[SVC_VFS] > 0)
     notify_vfs(VFS_NOTIFY_ROOT_RESTART);
   if(id == SVC_EXT2 && svc_pids[SVC_VFS] > 0)
     notify_vfs(VFS_NOTIFY_EXT2_RESTART);
   if(id == SVC_FAT32 && svc_pids[SVC_VFS] > 0)
     notify_vfs(VFS_NOTIFY_FAT32_RESTART);
-  if(id == SVC_VFS)
+  if(id == SVC_VFS ||
+     (!init_stdio_ok && console_alive() &&
+      (id == SVC_XV6FS || id == SVC_CONSOLE || id == SVC_UART)))
     reopen_init_stdio();
 
   // Log only after restart + PING succeeds so restarting uartd/consoled
@@ -751,6 +795,8 @@ main(void)
       if(sh_last_spawn > 0 && (now - sh_last_spawn) < 2)
         sleep_and_reap(2);
       if(console_alive() && !has_pending_services()){
+        if(!init_stdio_ok)
+          reopen_init_stdio();
         if(console_alive())
           printf("init: starting sh\n");
         sh_last_spawn = uptime();
