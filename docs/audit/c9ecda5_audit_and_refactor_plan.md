@@ -355,3 +355,23 @@
 | **Tier 1（VFS/`init`）** | `make test-parallel SUITES="microkernel mount_lifecycle semantics remount_io mount_storm fsck"` | Phase 3 / Phase 6 |
 | **Tier 2（终验）** | `make verify-all && bash tests/full_usertests.sh riscv && bash tests/full_usertests.sh loongarch` | Phase 3 里程碑及 Phase 6 全部完成后 |
 
+---
+
+## 五、Phase 1–3 逐项复核与误判/方案修正记录
+
+在基于 `239b20b` 逐行复核并落地 Phase 1–3 期间，发现原审计报告中存在若干误判、遗漏及修复方案陷阱，现客观更正如下（供后续 Phase 4–6 参考）：
+
+### 5.1 误判或与既有契约冲突的条目
+
+1. **`M-07`（`growproc()` 负数下溢返回成功）— 误判**：`growproc()` 中 `if(dec <= sz)` 已阻止无符号下溢，而对 `sbrk(-(sz + 1))` 返回旧 `sz` 是上游 MIT `xv6-riscv` rev5 的显式契约（由 `src/user/tests/usertests.c` `lazy_copy` 直接断言）。故保留 `growproc()` 契约，仅修 `sys_sbrk()` 校验 `t == SBRK_EAGER || t == SBRK_LAZY`。
+2. **`L-03` 前半（`do_ipc_send()` 调整自调用与拓扑检查顺序）— 误判**：PR #80（`f50f994`）与 `ipctest.c [14/15]` 明确规定分层自调用（`15 -> 15`）返回 `EIPC_TOPO`、未分层自调用（`0 -> 0`）返回 `EIPC_BUSY`。故保留 `do_ipc_send()` 检查顺序，仅修 `sys_ipc_reply_recv()` 在派发 reply 前校验 `unext_req != 0`。
+3. **`M-04`（LoongArch `hal_dev_quiesce_dma()` 探测 VirtIO PCI BAR）— 驳回**：用户态 `virtio_diskd` 拥有 PCI ECAM 写权限；若其在 BAR 尺寸探测（`0xffffffff`）或清 `PCI_COMMAND_MEMORY` 时崩溃，内核解引用动态 BAR MMIO 将触发机器异常（违背 `xv6-dual-arch-pitfalls` 规范与微内核边界）。实装改为严格留在静态 ECAM 配置空间，扩展扫描 multi-function（`fn 0..7`）与全部 VirtIO 设备（`0x1af4`）并清 `PCI_COMMAND_MASTER`。
+4. **`src/kernel/mm/uvm.c:317`（`if((start_a & PGSIZE) != 0)`）— 并非对齐掩码笔误，但属跨架构泄漏**：`start_a = PGROUNDUP(oldsz)` 已页对齐，改为 `& (PGSIZE - 1)` 将恒为假并破坏 LoongArch64 奇偶双页 TLB（`tlbrefill.S`）失效；其真正缺陷是无注释地把 LoongArch 奇偶页优化泄漏到公共 `uvm.c`，且会令 RISC-V `M-01` 漏掉偶数页与多页映射的 `SFENCE.VMA`。实装抽象为双架构 `hal_tlb_notify_alloc(p, start_a, newsz)` 宏并补齐注释。
+
+### 5.2 修复方案陷阱与报告遗漏补全
+
+- **Phase 1**：`H-01` 原 1 行方案（`start = init_idx`）会反向导致时间片耗尽的 `initproc` 饿死其他进程，已改为叠加 `c->last_idx != init_idx + 1` 判定；`M-05` 原 4 行回退方案无法拦截 3 节点环路，已改为在 `struct proc` 追踪 `ipc_inverted_wait` / 原子 `ipc_inverted_waiters`（持倒置等待边时出度归零，数学封闭 N 跳环路）；`M-03` 将隔离页池置于 `pmem.c` 单实例静态表（512 B 而非 `proc[]` 36 KiB）且逐页弹出释放（零内核栈数组开销）。
+- **Phase 2**：`H-09` 补修 `bcache_write_contig()` 错误路径同样存在的 `valid=0 && dirty=1` 分裂态；`H-10` `xv6_log_end()` 写提交头失败必须先 `unpin_range()` 再 `bcache_invalidate()`；`M-08` 补修 `xv6fs_log.c:221`（`xv6_log_write()` 同样漏校 `bno < 2` 与日志区），且运行时 `xv6_ireclaim()` 必须跳过 `vfs_refs > 0` 的活态 unlinked-open inode；`C-03`/`H-11a` 补修 `ext2d.c:1091/2318/2324` 漏网 32 位回绕、`ext2_readdir_to_grant()` `*off` 截断回绕、目录扫描 `max_dir_blks` 上限与 `EXT2_ROOT_INO` `nlink >= 1` 保护；`C-04`/`H-11b`/`M-09` 补齐 `fat32_alloc_dir_slots()` 跨簇边界后继簇首槽补 `0x00`、`fat32_lfn_feed()` `w <= 0xff` 无损解码以支撑 `0xE5` 首字节 LFN 闭环，并用零额外 BSS 完成 `..` 校验；`H-12` 补修 `virtio_diskd.c:636` `free_chain()` 越界索引、PCI `VPCI_CAP_NOTIFY_CFG` `cap + 20 <= 256` 边界，以及 `consoled.c` 遇 `EIPC_BUSY` 退避重试。
+- **Phase 3**：`C-02`（`vfs_mount.c:537`）采用 `recover_ctx` 暂存 `new_gen` 时，同步放宽 `vfs_gen_live()` 在 `recover_ctx.active` 下允许 `MOUNTING`（避免冷启动回滚漏发 `FS_OP_FORGET`），并确认 `L529` `d_shrink_mount(root, 0)` 在 `FS_OP_MOUNT` 返回 0 后执行本身无害；`M-11` 原基于 `argv` 的计划忽略了 `fmt_int()` / `spawn_service()` `uint8` / `vfsd.c` `atoi("-1") -> 0` 陷阱，在合并 PR #82 进程局部具名能力检索（`6f29c21`）后进一步简化为 `launch_vfsd()` 仅在可选 `SVC_EXT2` / `SVC_FAT32` 存活时注入 `CAP_NAME_EXT2D` / `CAP_NAME_FAT32D`，缺席时 `vfsd` 通过 `ipc_cap_find()` 自然得到 `EIPC_NOENT (< 0)`；`M-12` `vfs_do_umount()` 改为卸载前先 `d_shrink_mount` + 校验无残留 `vtable`/root 引用，避免破坏性清理后再试图回滚。
+- **文档同步**：核实 `docs/architecture/README.md` 除报告列出的 4 处外，还存在另外 4 处过时描述（非根卷自动恢复已落地、已移除的 `close_gen`/`VFS_EAGAIN`、根目录 FD 失效范围及 `microkernel` 套件组成与服务拓扑层级号），已一并同步。
+
