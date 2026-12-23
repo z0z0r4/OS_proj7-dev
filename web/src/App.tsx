@@ -19,6 +19,10 @@ import type {
   SessionSnapshot,
   VolumeId,
 } from '../shared/protocol';
+import {
+  AudioNarrationBar,
+  type ConsoleMode,
+} from './components/AudioNarrationBar';
 import { BenchmarkView } from './components/BenchmarkView';
 import { NodeDeck } from './components/NodeDeck';
 import { SourceDrawer } from './components/SourceDrawer';
@@ -60,6 +64,12 @@ export function App() {
   >({});
   const [runningInvariant, setRunningInvariant] =
     useState<InvariantTestId | null>(null);
+  const [consoleMode, setConsoleMode] = useState<ConsoleMode>('explore');
+  const [interruptSeq, setInterruptSeq] = useState(0);
+
+  const interruptTheater = useCallback(() => {
+    setInterruptSeq((n) => n + 1);
+  }, []);
 
   const termRef = useRef<TerminalPaneHandle | null>(null);
   const wsRef = useRef<ReturnType<typeof connectConsoleWs> | null>(null);
@@ -155,6 +165,7 @@ export function App() {
   const profile = ARCH_PROFILES[arch];
 
   const handleSwitchArch = async (nextArch: Arch) => {
+    interruptTheater();
     if (nextArch === arch && snapshot?.ready) return;
     try {
       showToast(
@@ -168,6 +179,7 @@ export function App() {
   };
 
   const handleReset = async () => {
+    interruptTheater();
     try {
       showToast('info', '正在冷重启干净的临时磁盘副本...');
       await consoleApi.resetSession();
@@ -177,6 +189,7 @@ export function App() {
   };
 
   const handleKillService = async (svc: ServiceId) => {
+    interruptTheater();
     try {
       const { result } = await consoleApi.killService(svc);
       if (result.outcome === 'error') {
@@ -188,6 +201,7 @@ export function App() {
   };
 
   const handleCrashLoop = async (svc: ServiceId) => {
+    interruptTheater();
     try {
       showToast('warn', `正在对 ${svc} 执行 5 秒窗连杀熔断测试...`);
       const { result } = await consoleApi.crashLoopService(svc);
@@ -297,21 +311,30 @@ export function App() {
           <button
             type="button"
             className={`view-tab ${activeTab === 'topology' ? 'active' : ''}`}
-            onClick={() => setActiveTab('topology')}
+            onClick={() => {
+              interruptTheater();
+              setActiveTab('topology');
+            }}
           >
             01 分层拓扑与 IPC 自愈
           </button>
           <button
             type="button"
             className={`view-tab ${activeTab === 'volumes' ? 'active' : ''}`}
-            onClick={() => setActiveTab('volumes')}
+            onClick={() => {
+              interruptTheater();
+              setActiveTab('volumes');
+            }}
           >
             02 三卷文件系统
           </button>
           <button
             type="button"
             className={`view-tab ${activeTab === 'benchmark' ? 'active' : ''}`}
-            onClick={() => setActiveTab('benchmark')}
+            onClick={() => {
+              interruptTheater();
+              setActiveTab('benchmark');
+            }}
           >
             03 双架构性能基准
           </button>
@@ -378,10 +401,12 @@ export function App() {
                 selectedService={selectedService}
                 activePulses={pulses}
                 onSelectService={(svc) => {
+                  interruptTheater();
                   setSelectedService(svc);
                   setSourceDrawerMode('service');
                 }}
                 onOpenTopoSource={() => {
+                  interruptTheater();
                   setSourceDrawerMode('topo');
                   setSourceDrawerOpen(true);
                 }}
@@ -417,6 +442,7 @@ export function App() {
               snapshot={snapshot}
               onKillService={handleKillService}
               onToast={showToast}
+              onUserInteraction={interruptTheater}
             />
           )}
 
@@ -427,8 +453,14 @@ export function App() {
               liveBench={liveBench}
               invariantResults={invariantResults}
               runningInvariant={runningInvariant}
-              onRunBench={handleRunBench}
-              onRunInvariant={handleRunInvariant}
+              onRunBench={(target) => {
+                interruptTheater();
+                return handleRunBench(target);
+              }}
+              onRunInvariant={(test) => {
+                interruptTheater();
+                return handleRunInvariant(test);
+              }}
             />
           )}
         </section>
@@ -438,29 +470,43 @@ export function App() {
           snapshot={snapshot}
           arch={arch}
           wsConnected={wsConnected}
-          onUserStdin={(data) => wsRef.current?.send({ type: 'stdin', data })}
-          onQuickMountAll={() => void handleQuickMountAll()}
-          onQuickFsck={() => void handleQuickFsck()}
-          onQuickSvcRecover={() => void handleQuickSvcRecover()}
-          onCtrlP={() => wsRef.current?.send({ type: 'ctrl_p' })}
+          onUserStdin={(data) => {
+            interruptTheater();
+            wsRef.current?.send({ type: 'stdin', data });
+          }}
+          onQuickMountAll={() => {
+            interruptTheater();
+            void handleQuickMountAll();
+          }}
+          onQuickFsck={() => {
+            interruptTheater();
+            void handleQuickFsck();
+          }}
+          onQuickSvcRecover={() => {
+            interruptTheater();
+            void handleQuickSvcRecover();
+          }}
+          onCtrlP={() => {
+            interruptTheater();
+            wsRef.current?.send({ type: 'ctrl_p' });
+          }}
           onReset={() => void handleReset()}
         />
       </main>
 
-      {/* ====== Bottom Status / Narration Bar Placeholder (Stage 4 upgrades to full Theater) ====== */}
-      <footer className="bottom-bar">
-        <div className="audio-controls">
-          <span className="timecode">
-            {profile.shortLabel} · {profile.mmu} · {profile.blkBus} · {profile.irqCtrl} · {profile.memory}
-          </span>
-        </div>
-        <div className="subtitle-track">
-          <span className="subtitle-tag">[实机在线]</span>
-          {snapshot?.busy
-            ? snapshot.busyLabel ?? '正在执行实机命令...'
-            : '点击任意拓扑节点注入故障或查看源码，或在右侧 MOD.B 终端直接输入命令'}
-        </div>
-      </footer>
+      <AudioNarrationBar
+        ready={Boolean(snapshot?.ready)}
+        mode={consoleMode}
+        interruptSignal={interruptSeq}
+        onModeChange={setConsoleMode}
+        host={{
+          setActiveTab,
+          setSelectedService,
+          onBenchResult: (r) =>
+            setLiveBench((prev) => ({ ...prev, [`${r.arch}:${r.volume}`]: r })),
+          onToast: showToast,
+        }}
+      />
     </div>
   );
 }

@@ -60,6 +60,19 @@
 | `tests/check_env.sh`、`full_usertests.sh`、`run_all.sh`、`tests/runner/run_qemu_case.py`、其余 `tests/*/run.sh` 与 `tests/*/cmds.sh` | 源自 `xv6-vfs-hal`，经本队双架构改造 | `BSD-2-Clause` | 由根 [LICENSE](../LICENSE) 与本文档统一覆盖 |
 | `Makefile`、`Dockerfile` | 源自 `xv6-vfs-hal`，经本队重构双架构隔离构建 | `BSD-2-Clause` | 由根 [LICENSE](../LICENSE) 与本文档统一覆盖 |
 | `.github/scripts/check_repo.py`、`.github/workflows/*`、`.github/actions/*`、`AGENTS.md`、`.agents/*` | 本队（`OS_proj7-dev`）原创 | `BSD-2-Clause` / `CC-BY-SA-4.0` | 由根 [LICENSE](../LICENSE) 与本文档统一覆盖 |
+| `web/`（`server/`、`shared/`、`src/`、`public/audio/narration.json`、`scripts/gen_narration_audio.sh`） | 本队（`OS_proj7-dev`）原创 | `BSD-2-Clause` | 独立双架构实机 Web 控制台（零内核污染），由文件头 SPDX 标注、根 [LICENSE](../LICENSE) 与本文档覆盖 |
+
+### 3.3 Web 控制台运行时与开发期第三方 npm 依赖（`web/package.json`）
+
+`web/` 仅作为宿主机侧展示与交互桥接工具运行于 Node.js 与浏览器中，不参与内核或客机用户态镜像编译链接；其直接依赖均为宽松开源协议：
+
+| npm 包名 | 用途 | 许可证 |
+| :--- | :--- | :---: |
+| `react`、`react-dom` | 前端组件与状态渲染 | `MIT` |
+| `@xterm/xterm`、`@xterm/addon-fit` | `MOD.B` 真实 QEMU 串口伪终端渲染 | `MIT` |
+| `ws` | 服务端与浏览器 WebSocket 实时终端与事件通道 | `MIT` |
+| `vite`、`@vitejs/plugin-react`、`tsx`、`vitest`、`concurrently` | 开发构建与服务端单测工具链（仅 devDependencies） | `MIT` |
+| `typescript` | TypeScript 类型检查与编译（仅 devDependencies） | `Apache-2.0` |
 
 ---
 

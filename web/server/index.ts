@@ -196,6 +196,25 @@ export function createConsoleServer(opts?: {
           });
         }
 
+        if (method === 'GET' && pathname === '/api/narration') {
+          const manifestPath = path.join(publicDir, 'audio', 'narration.json');
+          if (!fs.existsSync(manifestPath)) {
+            return sendJson(res, 404, { error: 'narration.json not found' });
+          }
+          const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+            version: number;
+            totalDurationSec: number;
+            cues: Array<Record<string, unknown> & { audioFile?: string }>;
+          };
+          const cues = manifest.cues.map((cue) => ({
+            ...cue,
+            audioAvailable:
+              typeof cue.audioFile === 'string' &&
+              fs.existsSync(path.join(publicDir, 'audio', cue.audioFile)),
+          }));
+          return sendJson(res, 200, { ...manifest, cues });
+        }
+
         if (method === 'POST' && pathname === '/api/session/arch') {
           const body = await readJsonBody<{ arch?: Arch }>(req);
           if (body.arch !== 'riscv' && body.arch !== 'loongarch') {
