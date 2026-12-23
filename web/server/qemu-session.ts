@@ -161,6 +161,10 @@ export class QemuSession extends EventEmitter {
   private eventWaiters: PendingWaiter[] = [];
   private outputWaiters: Array<() => void> = [];
   private pendingKillStart = new Map<ServiceId, number>();
+  private probeCollector: {
+    services: Map<ServiceId, { pid: number; procState: string }>;
+    shPid: number | null;
+  } | null = null;
   private generation = 0;
 
   constructor(repoRoot: string) {
@@ -189,6 +193,33 @@ export class QemuSession extends EventEmitter {
 
   getArch(): Arch {
     return this.arch;
+  }
+
+  /**
+   * Wait until init's SVC_RAPID_WINDOW_TICKS (50 ticks ≈ 5s) rapid-restart window
+   * has expired for the specified services so tests like svcrecovertest (which
+   * intentionally consume 5/5 ext2d restarts before their internal pause(55)) do
+   * not inherit prior crash streaks and trip the crash-loop circuit breaker.
+   */
+  async waitCrashWindowCooldown(
+    services: ServiceId[] = ['ext2d', 'fat32d', 'xv6fsd', 'virtio_diskd', 'consoled', 'uartd'],
+    windowMs = 5600
+  ): Promise<number> {
+    let latest = 0;
+    for (const id of services) {
+      const ts = this.services[id].lastEventAt;
+      if (ts && ts > latest) latest = ts;
+    }
+    if (latest === 0) return 0;
+    const remaining = windowMs - (Date.now() - latest);
+    if (remaining <= 0) return 0;
+    return this.enqueue(`等待 init 5s 崩溃窗冷却 (${Math.ceil(remaining / 1000)}s)...`, async () => {
+      const stillLeft = windowMs - (Date.now() - latest);
+      if (stillLeft > 0) {
+        await sleep(stillLeft);
+      }
+      return Math.max(0, stillLeft);
+    });
   }
 
   private emitSnapshot(): void {
@@ -287,6 +318,16 @@ export class QemuSession extends EventEmitter {
 
     switch (ev.kind) {
       case 'procdump_row': {
+        if (this.probeCollector) {
+          if (ev.name === 'sh') {
+            this.probeCollector.shPid = ev.pid;
+          } else if (isServiceId(ev.name)) {
+            this.probeCollector.services.set(ev.name, {
+              pid: ev.pid,
+              procState: ev.procState,
+            });
+          }
+        }
         if (ev.name === 'sh') {
           this.shPid = ev.pid;
           snapshotDirty = true;
@@ -294,7 +335,7 @@ export class QemuSession extends EventEmitter {
           const svc = this.services[ev.name];
           svc.pid = ev.pid;
           svc.procState = ev.procState;
-          if (svc.status === 'booting') {
+          if (svc.status === 'booting' || svc.status === 'recovering') {
             svc.status = 'healthy';
           }
           snapshotDirty = true;
@@ -541,34 +582,78 @@ export class QemuSession extends EventEmitter {
     }
   }
 
-  private async silentProcdumpProbe(): Promise<void> {
-    if (!this.proc?.stdin || this.proc.killed) return;
+  private async silentProcdumpProbe(): Promise<boolean> {
+    if (!this.proc?.stdin || this.proc.killed || this.proc.stdin.destroyed) {
+      return false;
+    }
+    // If consoled or uartd has already been fused, Ctrl-P cannot reach procdump().
+    if (
+      this.services.consoled.status === 'fused' ||
+      this.services.uartd.status === 'fused'
+    ) {
+      return false;
+    }
+
     const beforeLen = this.rawLog.length;
+    const collector = {
+      services: new Map<ServiceId, { pid: number; procState: string }>(),
+      shPid: null as number | null,
+    };
+    this.probeCollector = collector;
     this.suppressTerminal = true;
     try {
       this.proc.stdin.write('\x10');
-      const deadline = Date.now() + 900;
+      const deadline = Date.now() + 750;
       let lastLen = beforeLen;
       let quietSince: number | null = null;
       while (Date.now() < deadline) {
-        await this.waitForOutputTick(40);
+        await this.waitForOutputTick(35);
         if (this.rawLog.length !== lastLen) {
           lastLen = this.rawLog.length;
           quietSince = null;
           continue;
         }
-        const hasCore =
-          this.services.init.pid !== null &&
-          this.services.vfsd.pid !== null &&
-          this.shPid !== null;
+        const hasInit = collector.services.has('init');
         if (lastLen > beforeLen) {
           if (quietSince === null) quietSince = Date.now();
-          if ((hasCore && Date.now() - quietSince >= 80) || Date.now() - quietSince >= 220) {
+          if (
+            (hasInit && Date.now() - quietSince >= 75) ||
+            Date.now() - quietSince >= 200
+          ) {
             break;
           }
         }
       }
+
+      if (!collector.services.has('init')) {
+        return false;
+      }
+
+      // Reconcile every service against the authoritative kernel proc[] dump.
+      for (const id of ALL_SERVICES) {
+        const seen = collector.services.get(id);
+        const svc = this.services[id];
+        if (seen) {
+          svc.pid = seen.pid;
+          svc.procState = seen.procState;
+          if (id === 'init') {
+            svc.status = svc.verified ? 'protected' : 'healthy';
+          } else {
+            svc.status = 'healthy';
+          }
+        } else {
+          svc.pid = null;
+          svc.procState = 'closed';
+          svc.status = 'fused';
+        }
+      }
+      if (collector.shPid !== null) {
+        this.shPid = collector.shPid;
+      }
+      this.emitSnapshot();
+      return true;
     } finally {
+      this.probeCollector = null;
       this.suppressTerminal = false;
     }
   }
@@ -691,7 +776,13 @@ export class QemuSession extends EventEmitter {
 
   async execCommand(
     command: string,
-    opts?: { timeoutMs?: number; label?: string; quietMs?: number }
+    opts?: {
+      timeoutMs?: number;
+      label?: string;
+      quietMs?: number;
+      syncProcsAfter?: boolean;
+      resetNonRootMountsAfter?: boolean;
+    }
   ): Promise<ExecCommandResult> {
     const cleanCmd = command.replace(/[\r\n]+/g, ' ').trim();
     if (!cleanCmd) {
@@ -711,6 +802,21 @@ export class QemuSession extends EventEmitter {
         opts?.quietMs ?? 90
       );
       const wallMs = Math.round(performance.now() - t0);
+
+      if (opts?.resetNonRootMountsAfter) {
+        this.volumes.ext2.mounted = false;
+        this.volumes.fat32.mounted = false;
+        this.emitSnapshot();
+      }
+      if (
+        opts?.syncProcsAfter ||
+        raw.includes('init: restarted ') ||
+        raw.includes('crash loop detected') ||
+        raw.includes('init: starting sh')
+      ) {
+        await this.silentProcdumpProbe();
+      }
+
       return {
         raw,
         body: extractCommandBody(raw, cleanCmd),
@@ -784,8 +890,50 @@ export class QemuSession extends EventEmitter {
     }
   }
 
+  private async waitForConsoleShellSettle(
+    service: ServiceId,
+    startOff: number,
+    shStartedPromise: Promise<number | null>
+  ): Promise<void> {
+    if (service === 'vfsd') {
+      // Killing vfsd always invalidates the existing sh FD table, so init always
+      // prints `init: starting sh` followed by a fresh `$ ` prompt.
+      const shOff = await shStartedPromise;
+      await this.waitForPromptSince(shOff ?? startOff, 8000, 90);
+      await this.silentProcdumpProbe();
+      return;
+    }
+
+    if (service === 'consoled' || service === 'uartd') {
+      // Killing consoled/uartd usually causes sh's blocked read(0) to return EOF
+      // and init to respawn sh (`init: starting sh\n$ `), though occasionally sh
+      // survives if restart finishes before sh loops back to read(0). Handle both.
+      const shOff = await Promise.race([
+        shStartedPromise,
+        sleep(450).then(() => null),
+      ]);
+      if (shOff !== null) {
+        await this.waitForPromptSince(shOff, 6000, 90);
+      } else {
+        // Ensure any trailing prompt byte has drained cleanly
+        await sleep(120);
+      }
+      await this.silentProcdumpProbe();
+      return;
+    }
+
+    // Regular backend services (xv6fsd, ext2d, fat32d, virtio_diskd):
+    // Wait briefly for sh's `$ ` prompt (which may arrive before or after init's
+    // async restart notice) and let any immediate auto-remount settle.
+    await sleep(100);
+  }
+
   async killService(service: ServiceId): Promise<KillResult> {
     return this.enqueue(`终止 ${service}`, async () => {
+      // Reconcile PIDs directly from kernel proc[] before killing so prior tests
+      // or manual terminal commands can never cause a stale-PID kill.
+      await this.silentProcdumpProbe();
+
       const svc = this.services[service];
       if (service === 'init') {
         const startOff = this.rawLog.length;
@@ -848,6 +996,20 @@ export class QemuSession extends EventEmitter {
         this.emitRecoveryStep(service, 1, 4, '回收 IRQ & MMIO');
       }
 
+      const shStartedPromise: Promise<number | null> =
+        service === 'vfsd' || service === 'consoled' || service === 'uartd'
+          ? this.waitForEvent(
+              (ev) => ev.kind === 'sh_started',
+              service === 'vfsd' ? 10000 : 3000,
+              `Timed out waiting for init: starting sh after ${service} restart`
+            )
+              .then(() => {
+                const idx = this.rawLog.lastIndexOf('init: starting sh');
+                return idx >= startOff ? idx : startOff;
+              })
+              .catch(() => null)
+          : Promise.resolve(null);
+
       const waitRestartOrFuse = this.waitForEvent(
         (ev) =>
           (ev.kind === 'service_restarted' && ev.service === service) ||
@@ -856,52 +1018,53 @@ export class QemuSession extends EventEmitter {
         `Timed out waiting for ${service} recovery`
       );
 
-      const waitShIfVfs =
-        service === 'vfsd'
-          ? this.waitForEvent(
-              (ev) => ev.kind === 'sh_started',
-              10000,
-              'Timed out waiting for init: starting sh after vfsd restart'
-            )
-          : null;
+      try {
+        await this.writeChunked(`kill ${targetPid}\n`);
+        const ev = await waitRestartOrFuse;
 
-      await this.writeChunked(`kill ${targetPid}\n`);
-      const ev = await waitRestartOrFuse;
+        if (ev.kind === 'service_fused') {
+          await sleep(100);
+          return {
+            service,
+            outcome: 'fused',
+            oldPid: targetPid,
+            newPid: null,
+            recoveryMs: null,
+            message: `${service} 触发崩溃循环熔断，监管端点已关闭`,
+            raw: this.rawLog.slice(startOff),
+          };
+        }
 
-      if (ev.kind === 'service_fused') {
+        this.emitRecoveryStep(service, 2, 4, 'init 原位重启');
+        await this.waitForConsoleShellSettle(service, startOff, shStartedPromise);
+        this.emitRecoveryStep(
+          service,
+          3,
+          4,
+          service === 'vfsd' ? '拉起新 sh' : 'PING 上线就绪'
+        );
+
+        const updated = this.services[service];
         return {
           service,
-          outcome: 'fused',
+          outcome: 'restarted',
           oldPid: targetPid,
-          newPid: null,
-          recoveryMs: null,
-          message: `${service} 触发崩溃循环熔断，监管端点已关闭`,
+          newPid: updated.pid,
+          recoveryMs: updated.lastRecoveryMs,
+          message: `${service} PID ${targetPid} → ${updated.pid}（${updated.lastRecoveryMs ?? 0} ms 自愈）`,
           raw: this.rawLog.slice(startOff),
         };
+      } catch (err) {
+        // Never leave a service stuck in `recovering` if anything timed out.
+        this.pendingKillStart.delete(service);
+        const synced = await this.silentProcdumpProbe();
+        if (!synced && this.services[service].status === 'recovering') {
+          this.services[service].status =
+            this.services[service].pid !== null ? 'healthy' : 'fused';
+          this.emitSnapshot();
+        }
+        throw err;
       }
-
-      this.emitRecoveryStep(service, 2, 4, 'init 原位重启');
-      if (waitShIfVfs) {
-        await waitShIfVfs;
-        await this.waitForPromptSince(startOff, 6000, 90);
-        await this.silentProcdumpProbe();
-        this.emitRecoveryStep(service, 3, 4, '拉起新 sh');
-      } else {
-        // Give async output a brief window to finish draining cleanly
-        await sleep(80);
-        this.emitRecoveryStep(service, 3, 4, 'PING 上线就绪');
-      }
-
-      const updated = this.services[service];
-      return {
-        service,
-        outcome: 'restarted',
-        oldPid: targetPid,
-        newPid: updated.pid,
-        recoveryMs: updated.lastRecoveryMs,
-        message: `${service} PID ${targetPid} → ${updated.pid}（${updated.lastRecoveryMs ?? 0} ms 自愈）`,
-        raw: this.rawLog.slice(startOff),
-      };
     });
   }
 
@@ -911,75 +1074,99 @@ export class QemuSession extends EventEmitter {
     }
 
     return this.enqueue(`连杀熔断 ${service}`, async () => {
+      await this.silentProcdumpProbe();
+
       const t0 = performance.now();
       const startOff = this.rawLog.length;
       const pids: number[] = [];
       let attempts = 0;
 
-      for (let round = 0; round < 7; round++) {
-        const svc = this.services[service];
-        if (svc.status === 'fused' || svc.pid === null) {
-          return {
-            service,
-            fused: true,
-            attempts,
-            pids,
-            elapsedMs: Math.round(performance.now() - t0),
-            message: `${service} 在连续 ${attempts} 次强杀后触发熔断，监管端点已关闭`,
-            raw: this.rawLog.slice(startOff),
-          };
-        }
+      try {
+        for (let round = 0; round < 7; round++) {
+          const svc = this.services[service];
+          if (svc.status === 'fused' || svc.pid === null) {
+            return {
+              service,
+              fused: true,
+              attempts,
+              pids,
+              elapsedMs: Math.round(performance.now() - t0),
+              message: `${service} 在连续 ${attempts} 次强杀后触发熔断，监管端点已关闭`,
+              raw: this.rawLog.slice(startOff),
+            };
+          }
 
-        const pid = svc.pid;
-        pids.push(pid);
-        attempts += 1;
-        this.pendingKillStart.set(service, performance.now());
-        this.emitPulse(this.inboundEdgesFor(service), 'dead', `连杀 #${attempts}`);
+          const pid = svc.pid;
+          pids.push(pid);
+          attempts += 1;
+          this.pendingKillStart.set(service, performance.now());
+          this.emitPulse(this.inboundEdgesFor(service), 'dead', `连杀 #${attempts}`);
 
-        const waiter = this.waitForEvent(
-          (ev) =>
-            (ev.kind === 'service_restarted' && ev.service === service) ||
-            (ev.kind === 'service_fused' && ev.service === service),
-          6000,
-          `Crash-loop round ${attempts} timed out for ${service}`
-        );
+          const roundOff = this.rawLog.length;
+          const shStartedPromise: Promise<number | null> =
+            service === 'vfsd' || service === 'consoled' || service === 'uartd'
+              ? this.waitForEvent(
+                  (e) => e.kind === 'sh_started',
+                  service === 'vfsd' ? 6000 : 2500,
+                  `Timed out waiting for sh during ${service} crash-loop`
+                )
+                  .then(() => {
+                    const idx = this.rawLog.lastIndexOf('init: starting sh');
+                    return idx >= roundOff ? idx : roundOff;
+                  })
+                  .catch(() => null)
+              : Promise.resolve(null);
 
-        await this.writeChunked(`kill ${pid}\n`);
-        const ev = await waiter;
-        if (ev.kind === 'service_fused') {
-          await sleep(100);
-          return {
-            service,
-            fused: true,
-            attempts,
-            pids,
-            elapsedMs: Math.round(performance.now() - t0),
-            message: `${service} 5秒窗连杀 ${attempts} 次触发熔断（crash loop detected, endpoint closed）`,
-            raw: this.rawLog.slice(startOff),
-          };
-        }
-
-        if (service === 'vfsd') {
-          await this.waitForEvent(
-            (e) => e.kind === 'sh_started',
+          const waiter = this.waitForEvent(
+            (ev) =>
+              (ev.kind === 'service_restarted' && ev.service === service) ||
+              (ev.kind === 'service_fused' && ev.service === service),
             6000,
-            'Timed out waiting for sh during vfsd crash-loop'
+            `Crash-loop round ${attempts} timed out for ${service}`
           );
-          await sleep(80);
-        } else {
-          await sleep(40);
-        }
-      }
 
-      return {
-        service,
-        fused: this.services[service].status === 'fused',
-        attempts,
-        pids,
-        elapsedMs: Math.round(performance.now() - t0),
-        message: `已完成 ${attempts} 次连续强杀`,
-        raw: this.rawLog.slice(startOff),
-      };
+          await this.writeChunked(`kill ${pid}\n`);
+          const ev = await waiter;
+          if (ev.kind === 'service_fused') {
+            await sleep(100);
+            return {
+              service,
+              fused: true,
+              attempts,
+              pids,
+              elapsedMs: Math.round(performance.now() - t0),
+              message: `${service} 5秒窗连杀 ${attempts} 次触发熔断（crash loop detected, endpoint closed）`,
+              raw: this.rawLog.slice(startOff),
+            };
+          }
+
+          if (service === 'vfsd' || service === 'consoled' || service === 'uartd') {
+            const shOff = await Promise.race([
+              shStartedPromise,
+              sleep(service === 'vfsd' ? 6000 : 400).then(() => null),
+            ]);
+            if (shOff !== null) {
+              await this.waitForPromptSince(shOff, 5000, 80);
+            } else {
+              await sleep(100);
+            }
+          } else {
+            await sleep(45);
+          }
+        }
+
+        return {
+          service,
+          fused: this.services[service].status === 'fused',
+          attempts,
+          pids,
+          elapsedMs: Math.round(performance.now() - t0),
+          message: `已完成 ${attempts} 次连续强杀`,
+          raw: this.rawLog.slice(startOff),
+        };
+      } finally {
+        this.pendingKillStart.delete(service);
+      }
     });
   }
 

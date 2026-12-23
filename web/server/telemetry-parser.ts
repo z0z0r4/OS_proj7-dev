@@ -47,12 +47,12 @@ export type TelemetryEvent =
   | { kind: 'vfsbench_write'; iters: number; bytes: number; ticks: number }
   | { kind: 'vfsbench_read'; iters: number; bytes: number; ticks: number };
 
-const RE_RESTARTED = /(?:^|\$\s*)init:\s+restarted\s+([a-z0-9_]+)\s+\(pid\s+(\d+)\)\s*$/;
-const RE_CRASH_LOOP =
-  /(?:^|\$\s*)init:\s+([a-z0-9_]+)\s+crash loop detected,\s*endpoint closed\s*$/;
-const RE_FAILED_RESTART =
-  /(?:^|\$\s*)init:\s+failed to restart\s+([a-z0-9_]+),\s*endpoint closed\s*$/;
-const RE_SH_STARTED = /(?:^|\$\s*)init:\s+starting sh\s*$/;
+const RE_RESTARTED_GLOBAL = /init:\s+restarted\s+([a-z0-9_]+)\s+\(pid\s+(\d+)\)/g;
+const RE_CRASH_LOOP_GLOBAL =
+  /init:\s+([a-z0-9_]+)\s+crash loop detected,\s*endpoint closed/g;
+const RE_FAILED_RESTART_GLOBAL =
+  /init:\s+failed to restart\s+([a-z0-9_]+),\s*endpoint closed/g;
+const RE_SH_STARTED_GLOBAL = /init:\s+starting sh(?:\b|$)/g;
 const RE_PROCDUMP =
   /^\s*(\d+)\s+(sleep|runble|run|zombie|bsend|brecv|breply|used)\s+([a-zA-Z0-9_]+)\s*$/;
 const RE_MOUNT = /^mount:\s+(xv6|ext2|fat32)\s+on\s+(\S+)\s+dev\s+(\d+)\s*$/;
@@ -66,106 +66,140 @@ const RE_BENCH_READ =
   /^vfsbench:\s+read\s+(\d+)\s+x\s+(\d+)\s+bytes\s*=\s*(\d+)\s+ticks\s*$/;
 const RE_LS_ROW = /^(\S+)\s+([123])\s+(\d+)\s+(\d+)$/;
 
-export function parseTelemetryLine(rawLine: string): TelemetryEvent | null {
+export function parseTelemetryLineEvents(rawLine: string): TelemetryEvent[] {
   const line = rawLine.replace(/\r/g, '').trimEnd();
-  if (!line) return null;
+  if (!line) return [];
 
-  let m = RE_RESTARTED.exec(line);
-  if (m && isServiceId(m[1])) {
-    return {
-      kind: 'service_restarted',
-      service: m[1],
-      pid: Number(m[2]),
-      raw: line.replace(/^\$\s*/, ''),
-    };
+  const events: TelemetryEvent[] = [];
+
+  // Scan init supervision events anywhere on the line so inline outputs like
+  // "[2/9] testing fat32d... init: restarted fat32d (pid 12)" are never missed.
+  const initMatches: Array<{ index: number; ev: TelemetryEvent }> = [];
+  for (const m of line.matchAll(RE_RESTARTED_GLOBAL)) {
+    if (isServiceId(m[1])) {
+      initMatches.push({
+        index: m.index ?? 0,
+        ev: {
+          kind: 'service_restarted',
+          service: m[1],
+          pid: Number(m[2]),
+          raw: m[0],
+        },
+      });
+    }
+  }
+  for (const m of line.matchAll(RE_CRASH_LOOP_GLOBAL)) {
+    if (isServiceId(m[1])) {
+      initMatches.push({
+        index: m.index ?? 0,
+        ev: {
+          kind: 'service_fused',
+          service: m[1],
+          reason: 'crash_loop',
+          raw: m[0],
+        },
+      });
+    }
+  }
+  for (const m of line.matchAll(RE_FAILED_RESTART_GLOBAL)) {
+    if (isServiceId(m[1])) {
+      initMatches.push({
+        index: m.index ?? 0,
+        ev: {
+          kind: 'service_fused',
+          service: m[1],
+          reason: 'failed',
+          raw: m[0],
+        },
+      });
+    }
+  }
+  for (const m of line.matchAll(RE_SH_STARTED_GLOBAL)) {
+    initMatches.push({
+      index: m.index ?? 0,
+      ev: { kind: 'sh_started', raw: m[0] },
+    });
   }
 
-  m = RE_CRASH_LOOP.exec(line);
-  if (m && isServiceId(m[1])) {
-    return {
-      kind: 'service_fused',
-      service: m[1],
-      reason: 'crash_loop',
-      raw: line.replace(/^\$\s*/, ''),
-    };
+  if (initMatches.length > 0) {
+    initMatches.sort((a, b) => a.index - b.index);
+    for (const item of initMatches) events.push(item.ev);
+    return events;
   }
 
-  m = RE_FAILED_RESTART.exec(line);
-  if (m && isServiceId(m[1])) {
-    return {
-      kind: 'service_fused',
-      service: m[1],
-      reason: 'failed',
-      raw: line.replace(/^\$\s*/, ''),
-    };
-  }
-
-  if (RE_SH_STARTED.test(line)) {
-    return { kind: 'sh_started', raw: line.replace(/^\$\s*/, '') };
-  }
-
-  m = RE_PROCDUMP.exec(line);
+  let m = RE_PROCDUMP.exec(line);
   if (m) {
-    return {
+    events.push({
       kind: 'procdump_row',
       pid: Number(m[1]),
       procState: m[2],
       name: m[3],
-    };
+    });
+    return events;
   }
 
   m = RE_MOUNT.exec(line);
   if (m) {
-    return {
+    events.push({
       kind: 'mount',
       fstype: m[1] as VolumeId,
       mountPoint: m[2],
       dev: Number(m[3]),
       raw: line,
-    };
+    });
+    return events;
   }
 
   m = RE_UMOUNT.exec(line);
   if (m) {
-    return { kind: 'umount', mountPoint: m[1], raw: line };
+    events.push({ kind: 'umount', mountPoint: m[1], raw: line });
+    return events;
   }
 
   m = RE_FSCK_CLEAN.exec(line);
   if (m) {
-    return {
+    events.push({
       kind: 'fsck_clean',
       fstype: m[1] as 'ext2' | 'fat32',
       dev: Number(m[2]),
       repaired: Number(m[3]),
       raw: line,
-    };
+    });
+    return events;
   }
 
   if (RE_FSCK_FAILED.test(line)) {
-    return { kind: 'fsck_failed', raw: line };
+    events.push({ kind: 'fsck_failed', raw: line });
+    return events;
   }
 
   m = RE_BENCH_WRITE.exec(line);
   if (m) {
-    return {
+    events.push({
       kind: 'vfsbench_write',
       iters: Number(m[1]),
       bytes: Number(m[2]),
       ticks: Number(m[3]),
-    };
+    });
+    return events;
   }
 
   m = RE_BENCH_READ.exec(line);
   if (m) {
-    return {
+    events.push({
       kind: 'vfsbench_read',
       iters: Number(m[1]),
       bytes: Number(m[2]),
       ticks: Number(m[3]),
-    };
+    });
+    return events;
   }
 
-  return null;
+  return events;
+}
+
+export function parseTelemetryLine(rawLine: string): TelemetryEvent | null {
+  return parseTelemetryLineEvents(rawLine)[0] ?? null;
 }
 
 export class TelemetryStreamParser {
@@ -178,8 +212,7 @@ export class TelemetryStreamParser {
 
     const events: TelemetryEvent[] = [];
     for (const line of lines) {
-      const ev = parseTelemetryLine(line);
-      if (ev) events.push(ev);
+      events.push(...parseTelemetryLineEvents(line));
     }
     return events;
   }

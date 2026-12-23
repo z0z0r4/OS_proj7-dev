@@ -164,11 +164,28 @@ export function createConsoleServer(opts?: {
     if (!spec) {
       throw new Error(`Unknown invariant test: ${testId}`);
     }
+    const snap = session.getSnapshot();
+    if (testId === 'svcrecovertest' || testId === 'fscktest') {
+      const required: ServiceId[] =
+        testId === 'svcrecovertest'
+          ? ['uartd', 'consoled', 'virtio_diskd', 'xv6fsd', 'ext2d', 'fat32d', 'vfsd']
+          : ['ext2d', 'fat32d', 'virtio_diskd', 'vfsd'];
+      const fusedList = required.filter((s) => snap.services[s].status === 'fused');
+      if (fusedList.length > 0) {
+        throw new Error(
+          `${fusedList.join(', ')} 处于熔断关闭态，请先点击右下角 RESET 恢复后再运行 ${spec.title}`
+        );
+      }
+      await session.waitCrashWindowCooldown(required);
+    }
+
     const timeoutMs = testId === 'svcrecovertest' ? 120000 : 45000;
     const res = await session.execCommand(spec.cmd, {
       label: `运行 ${spec.title}`,
       timeoutMs,
       quietMs: 120,
+      syncProcsAfter: true,
+      resetNonRootMountsAfter: testId === 'svcrecovertest' || testId === 'fscktest',
     });
     const verdict = parseInvariantOutput(testId, res.body);
     return {

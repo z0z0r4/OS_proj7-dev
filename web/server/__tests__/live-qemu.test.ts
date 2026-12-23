@@ -72,20 +72,61 @@ describe.skipIf(!LIVE)('live dual-arch QEMU bridge', () => {
         expect(kInit.outcome).toBe('protected');
         expect(session.getSnapshot().services.init.pid).toBe(1);
 
-        // 5. Kill vfsd -> new vfsd + new sh spawned cleanly
+        // 5. Kill consoled, uartd, xv6fsd, then vfsd -> ensure shell & PIDs stay in sync
+        const kCons = await session.killService('consoled');
+        expect(kCons.outcome).toBe('restarted');
+        expect(kCons.newPid).not.toBe(kCons.oldPid);
+
+        const kUart = await session.killService('uartd');
+        expect(kUart.outcome).toBe('restarted');
+        expect(kUart.newPid).not.toBe(kUart.oldPid);
+
+        const kXv6 = await session.killService('xv6fsd');
+        expect(kXv6.outcome).toBe('restarted');
+        expect(kXv6.newPid).not.toBe(kXv6.oldPid);
+
         const kVfs = await session.killService('vfsd');
         expect(kVfs.outcome).toBe('restarted');
         expect(kVfs.newPid).not.toBe(kVfs.oldPid);
         const pingEcho = await session.execCommand('echo POST_VFSD_OK');
         expect(pingEcho.body).toContain('POST_VFSD_OK');
 
-        // 6. Quick vfsbench parse check
+        // 6. Run fscktest + svcrecovertest (which print inline `init: restarted ...`
+        // across all 7 services), then immediately kill fat32d and ext2d via
+        // killService to prove PIDs never desync or hang in `recovering`.
+        const fsckRun = await session.execCommand('fscktest', {
+          timeoutMs: 45000,
+          syncProcsAfter: true,
+          resetNonRootMountsAfter: true,
+        });
+        expect(fsckRun.body).toContain('fscktest: ALL_OK');
+
+        // Wait for init's 5s rapid-restart window to cool down after fscktest
+        // before launching svcrecovertest (which uses 5/5 ext2d restarts).
+        await session.waitCrashWindowCooldown();
+
+        const svcRecRun = await session.execCommand('svcrecovertest', {
+          timeoutMs: 120000,
+          syncProcsAfter: true,
+          resetNonRootMountsAfter: true,
+        });
+        expect(svcRecRun.body).toContain('svcrecovertest: ALL_OK');
+
+        const kFatAfterTest = await session.killService('fat32d');
+        expect(kFatAfterTest.outcome).toBe('restarted');
+        expect(kFatAfterTest.newPid).not.toBe(kFatAfterTest.oldPid);
+
+        const kExtAfterTest = await session.killService('ext2d');
+        expect(kExtAfterTest.outcome).toBe('restarted');
+        expect(kExtAfterTest.newPid).not.toBe(kExtAfterTest.oldPid);
+
+        // 7. Quick vfsbench parse check
         const bench = await session.execCommand('vfsbench /b.tmp 1 64', { timeoutMs: 25000 });
         const parsed = parseVfsBenchOutput(bench.body);
         expect(parsed).not.toBeNull();
         expect(parsed!.iters).toBe(1);
 
-        // 7. Rapid-kill crash-loop circuit breaker on ext2d
+        // 8. Rapid-kill crash-loop circuit breaker on ext2d
         const fuse = await session.crashLoopService('ext2d');
         expect(fuse.fused).toBe(true);
         expect(session.getSnapshot().services.ext2d.status).toBe('fused');
@@ -94,7 +135,7 @@ describe.skipIf(!LIVE)('live dual-arch QEMU bridge', () => {
         const stillAlive = await session.execCommand('echo SHELL_ALIVE_AFTER_FUSE');
         expect(stillAlive.body).toContain('SHELL_ALIVE_AFTER_FUSE');
       },
-      60000
+      180000
     );
   }
 });

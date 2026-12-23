@@ -46,6 +46,29 @@ describe('telemetry-parser', () => {
       procState: 'brecv',
       name: 'virtio_diskd',
     });
+
+    // Inline restart notices printed without preceding newline (e.g. svcrecovertest)
+    expect(
+      parseTelemetryLine(
+        '[2/9] testing fat32d auto-recovery & stale FD invalidation... init: restarted fat32d (pid 12)'
+      )
+    ).toEqual({
+      kind: 'service_restarted',
+      service: 'fat32d',
+      pid: 12,
+      raw: 'init: restarted fat32d (pid 12)',
+    });
+
+    expect(
+      parseTelemetryLine(
+        '[7/9] testing... init: ext2d crash loop detected, endpoint closed'
+      )
+    ).toEqual({
+      kind: 'service_fused',
+      service: 'ext2d',
+      reason: 'crash_loop',
+      raw: 'init: ext2d crash loop detected, endpoint closed',
+    });
   });
 
   it('handles split chunks seamlessly in TelemetryStreamParser', () => {
