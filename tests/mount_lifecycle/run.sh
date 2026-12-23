@@ -32,8 +32,9 @@ python3 "$ROOT_DIR/tests/runner/run_qemu_case.py" \
   --prompt-wait \
   --cmd-timeout 180 \
   --expect-count "umount: busy or invalid" 5 \
-  --expect-count "mount: failed" 2 \
+  --expect-count "mount: failed" 3 \
   --expect-count "mount: ext2 on /mnt dev 2" 2 \
+  --expect-count "mount: ext2 on /ov/sub dev 2" 1 \
   --expect-count "mount: fat32 on /mnt/nest dev 3" 2 \
   --expect-count "mount: fat32 on /fat dev 3" 1 \
   --expect-count "rm: /mnt failed to delete" 1 \
@@ -43,6 +44,7 @@ python3 "$ROOT_DIR/tests/runner/run_qemu_case.py" \
   --expect-count "EXT2_CHILD_VISIBLE" 3 \
   --expect-count "FAT_NESTED_PERSIST" 3 \
   --expect-count "umount: /mnt/nest" 2 \
+  --expect-count "umount: /ov/sub" 1 \
   --expect-count "umount: /mnt" 4 \
   --expect-count "umount: /fat" 1 \
   --expect-count "MOUNT_LIFECYCLE_DONE" 2 \
