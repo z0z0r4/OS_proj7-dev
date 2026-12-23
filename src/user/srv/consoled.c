@@ -31,21 +31,33 @@ uart_send_bytes(const char *buf, int n)
 {
   if(n <= 0)
     return 0;
-  struct ipc_request_msg req;
-  struct ipc_reply_msg resp;
-  struct ipc_grant grant;
 
-  memset(&req, 0, sizeof(req));
-  memset(&resp, 0, sizeof(resp));
-  req.tag = UART_OP_WRITE;
-  grant.va = (uint64)buf;
-  grant.len = (uint32)n;
-  grant.flags = IPC_GRANT_R;
+  // Retry transiently on EIPC_BUSY (e.g. uartd TX ring full) rather than
+  // failing console writes immediately.
+  for(int tries = 0; tries < 200; tries++){
+    struct ipc_request_msg req;
+    struct ipc_reply_msg resp;
+    struct ipc_grant grant;
 
-  if(ipc_call_grant(uart_cap, &req, &resp, &grant, 1) != EIPC_OK ||
-     resp.status < 0)
-    return -1;
-  return resp.status;
+    memset(&req, 0, sizeof(req));
+    memset(&resp, 0, sizeof(resp));
+    req.tag = UART_OP_WRITE;
+    grant.va = (uint64)buf;
+    grant.len = (uint32)n;
+    grant.flags = IPC_GRANT_R;
+
+    int rc = ipc_call_grant(uart_cap, &req, &resp, &grant, 1);
+    if(rc != EIPC_OK)
+      return -1;
+    if(resp.status == EIPC_BUSY){
+      pause(1);
+      continue;
+    }
+    if(resp.status < 0 || resp.status > n)
+      return -1;
+    return resp.status;
+  }
+  return -1;
 }
 
 static void
@@ -109,6 +121,15 @@ pull_uart_rx(void)
   int err = 0;
 
   for(;;){
+    // Apply backpressure when the 512-byte line buffer is full instead of
+    // draining uartd and silently discarding overflow bytes.
+    uint used = console_e - console_r;
+    if(used >= INPUT_BUF_SIZE)
+      break;
+    uint32 ask = INPUT_BUF_SIZE - used;
+    if(ask > sizeof(raw))
+      ask = sizeof(raw);
+
     struct ipc_request_msg req;
     struct ipc_reply_msg resp;
     struct ipc_grant grant;
@@ -117,11 +138,13 @@ pull_uart_rx(void)
     memset(&resp, 0, sizeof(resp));
     req.tag = UART_OP_READ_POLL;
     grant.va = (uint64)raw;
-    grant.len = sizeof(raw);
+    grant.len = ask;
     grant.flags = IPC_GRANT_W;
 
     int rc = ipc_call_grant(uart_cap, &req, &resp, &grant, 1);
-    if(rc != EIPC_OK || resp.status < 0){
+    if(rc == EIPC_OK && resp.status == EIPC_BUSY)
+      break;
+    if(rc != EIPC_OK || resp.status < 0 || (uint32)resp.status > ask){
       err = -1;
       if(rc == EIPC_DEAD)
         notify_vfs = 1;
@@ -136,7 +159,7 @@ pull_uart_rx(void)
       if(process_rx_char(raw[i]))
         notify_vfs = 1;
     }
-    if(got < (int)sizeof(raw))
+    if(got < (int)ask)
       break;
   }
 
@@ -159,7 +182,7 @@ handle_write(const struct ipc_request_msg *req)
     ipc_loop_reply(&srv_loop, req->rcvid, &rep);
     return;
   }
-  if((req->grant_flags[0] & IPC_GRANT_R) == 0){
+  if(n > 0x7fffffffU || (req->grant_flags[0] & IPC_GRANT_R) == 0){
     rep.status = -1;
     ipc_loop_reply(&srv_loop, req->rcvid, &rep);
     return;
@@ -210,7 +233,7 @@ handle_read_poll(const struct ipc_request_msg *req)
     ipc_loop_reply(&srv_loop, req->rcvid, &rep);
     return;
   }
-  if((req->grant_flags[0] & IPC_GRANT_W) == 0){
+  if(target > 0x7fffffffU || (req->grant_flags[0] & IPC_GRANT_W) == 0){
     rep.status = -1;
     ipc_loop_reply(&srv_loop, req->rcvid, &rep);
     return;
@@ -265,12 +288,17 @@ handle_read_poll(const struct ipc_request_msg *req)
     copied += slen;
   }
 
+  int was_full = ((console_e - console_r) >= INPUT_BUF_SIZE);
   uint32 raw_consumed = cur_r - console_r;
   if(!peek)
     console_r = cur_r;
   rep.status = (int)copied;
   rep.data[0] = (uint64)raw_consumed;
   ipc_loop_reply(&srv_loop, req->rcvid, &rep);
+  if(!peek && was_full && raw_consumed > 0){
+    ipc_loop_flush(&srv_loop);
+    (void)pull_uart_rx();
+  }
 }
 
 static void
@@ -279,6 +307,7 @@ handle_read_consume(const struct ipc_request_msg *req)
   struct ipc_reply_msg rep;
   memset(&rep, 0, sizeof(rep));
 
+  int was_full = ((console_e - console_r) >= INPUT_BUF_SIZE);
   uint32 n = (uint32)req->data[0];
   uint32 avail = console_w - console_r;
   if(n > avail)
@@ -286,6 +315,10 @@ handle_read_consume(const struct ipc_request_msg *req)
   console_r += n;
   rep.status = (int)n;
   ipc_loop_reply(&srv_loop, req->rcvid, &rep);
+  if(was_full && n > 0){
+    ipc_loop_flush(&srv_loop);
+    (void)pull_uart_rx();
+  }
 }
 
 int
@@ -312,6 +345,7 @@ main(int argc, char *argv[])
       memset(&rep, 0, sizeof(rep));
       rep.status = 0;
       ipc_loop_reply(&srv_loop, req.rcvid, &rep);
+      ipc_loop_flush(&srv_loop);
       (void)pull_uart_rx();
     } else if(req.tag == CONSOLE_OP_WRITE){
       if(req.rcvid != 0)
