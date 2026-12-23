@@ -4,7 +4,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ARCH_PROFILES,
+  KERNEL_SOURCES,
   SERVICE_CATALOG,
+  SH_SOURCES,
   TOPO_SOURCE_LINK,
   type SourceLink,
 } from '../shared/catalog';
@@ -14,6 +16,7 @@ import type {
   InvariantResult,
   InvariantTestId,
   PulseEvent,
+  SelectableNodeId,
   ServerWsMessage,
   ServiceId,
   SessionSnapshot,
@@ -45,22 +48,22 @@ export function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('topology');
   const [snapshot, setSnapshot] = useState<SessionSnapshot | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
-  const [selectedService, setSelectedService] =
-    useState<ServiceId>('virtio_diskd');
+  const [selectedNode, setSelectedNode] =
+    useState<SelectableNodeId>('virtio_diskd');
   const [pulses, setPulses] = useState<PulseEvent[]>([]);
   const [recoverySteps, setRecoverySteps] = useState<
     Partial<Record<ServiceId, number>>
   >({});
   const [sourceDrawerOpen, setSourceDrawerOpen] = useState(false);
-  const [sourceDrawerMode, setSourceDrawerMode] = useState<'service' | 'topo'>(
-    'service'
+  const [sourceDrawerMode, setSourceDrawerMode] = useState<'node' | 'topo'>(
+    'node'
   );
   const [toast, setToast] = useState<ToastState | null>(null);
   const [liveBench, setLiveBench] = useState<
     Partial<Record<`${Arch}:${VolumeId}`, BenchResult>>
   >({});
   const [invariantResults, setInvariantResults] = useState<
-    Partial<Record<InvariantTestId, InvariantResult>>
+    Partial<Record<`${Arch}:${InvariantTestId}`, InvariantResult>>
   >({});
   const [runningInvariant, setRunningInvariant] =
     useState<InvariantTestId | null>(null);
@@ -188,10 +191,14 @@ export function App() {
     }
   };
 
-  const handleKillService = async (svc: ServiceId) => {
+  const handleResetSilentForTheater = async () => {
+    await consoleApi.resetSession();
+  };
+
+  const handleKillTarget = async (target: ServiceId | 'sh') => {
     interruptTheater();
     try {
-      const { result } = await consoleApi.killService(svc);
+      const { result } = await consoleApi.killService(target);
       if (result.outcome === 'error') {
         showToast('error', result.message);
       }
@@ -263,10 +270,11 @@ export function App() {
 
   const handleRunInvariant = async (test: InvariantTestId) => {
     setRunningInvariant(test);
+    const runArch = arch;
     try {
       showToast('info', `正在实机执行 ${test}...`);
       const { result } = await consoleApi.runInvariant(test);
-      setInvariantResults((prev) => ({ ...prev, [test]: result }));
+      setInvariantResults((prev) => ({ ...prev, [`${runArch}:${test}`]: result }));
       showToast(result.passed ? 'success' : 'error', result.summary);
     } catch (err) {
       showToast('error', err instanceof Error ? err.message : String(err));
@@ -283,13 +291,24 @@ export function App() {
     if (sourceDrawerMode === 'topo') {
       return [TOPO_SOURCE_LINK, ...SERVICE_CATALOG.init.sources(arch)];
     }
-    return SERVICE_CATALOG[selectedService].sources(arch);
-  }, [sourceDrawerMode, selectedService, arch]);
+    if (selectedNode === 'sh') return SH_SOURCES;
+    if (selectedNode === 'kernel') return KERNEL_SOURCES(arch);
+    return SERVICE_CATALOG[selectedNode].sources(arch);
+  }, [sourceDrawerMode, selectedNode, arch]);
 
   const drawerTitle =
     sourceDrawerMode === 'topo'
       ? 'EIPC_TOPO 单向拓扑截断源码'
-      : `${SERVICE_CATALOG[selectedService].displayName} 核心源码`;
+      : selectedNode === 'sh'
+        ? 'sh（用户态 Shell）核心源码'
+        : selectedNode === 'kernel'
+          ? `纯机制微内核 TCB（${profile.shortLabel}）核心源码`
+          : `${SERVICE_CATALOG[selectedNode].displayName} 核心源码`;
+
+  const hasFusedService = useMemo(() => {
+    if (!snapshot) return false;
+    return Object.values(snapshot.services).some((s) => s.status === 'fused');
+  }, [snapshot]);
 
   return (
     <div className="console-shell">
@@ -398,12 +417,12 @@ export function App() {
               <TopologyGraph
                 snapshot={snapshot}
                 arch={arch}
-                selectedService={selectedService}
+                selectedNode={selectedNode}
                 activePulses={pulses}
-                onSelectService={(svc) => {
+                onSelectNode={(node) => {
                   interruptTheater();
-                  setSelectedService(svc);
-                  setSourceDrawerMode('service');
+                  setSelectedNode(node);
+                  setSourceDrawerMode('node');
                 }}
                 onOpenTopoSource={() => {
                   interruptTheater();
@@ -414,19 +433,31 @@ export function App() {
 
               <NodeDeck
                 arch={arch}
-                selectedService={selectedService}
-                serviceState={snapshot?.services[selectedService]}
-                activeStepIndex={recoverySteps[selectedService] ?? null}
+                selectedNode={selectedNode}
+                snapshot={snapshot}
+                activeStepIndex={
+                  selectedNode !== 'sh' && selectedNode !== 'kernel'
+                    ? (recoverySteps[selectedNode] ?? null)
+                    : null
+                }
                 busy={Boolean(snapshot?.busy)}
                 ready={Boolean(snapshot?.ready)}
-                onKill={(svc) => void handleKillService(svc)}
+                onKill={(target) => void handleKillTarget(target)}
                 onCrashLoop={(svc) => void handleCrashLoop(svc)}
                 onReset={() => void handleReset()}
+                onRunKernelGuardCheck={() => {
+                  interruptTheater();
+                  void handleRunInvariant('dvmmap_pmem');
+                }}
                 onOpenSource={() => {
-                  setSourceDrawerMode('service');
+                  setSourceDrawerMode('node');
                   setSourceDrawerOpen(true);
                 }}
-                onSelectService={(svc) => setSelectedService(svc)}
+                onOpenTopoSource={() => {
+                  setSourceDrawerMode('topo');
+                  setSourceDrawerOpen(true);
+                }}
+                onSelectNode={(node) => setSelectedNode(node)}
               />
 
               <SourceDrawer
@@ -441,7 +472,8 @@ export function App() {
           {activeTab === 'volumes' && (
             <VolumeExplorer
               snapshot={snapshot}
-              onKillService={handleKillService}
+              onKillService={handleKillTarget}
+              onReset={handleReset}
               onToast={showToast}
               onUserInteraction={interruptTheater}
             />
@@ -497,12 +529,14 @@ export function App() {
 
       <AudioNarrationBar
         ready={Boolean(snapshot?.ready)}
+        hasFusedService={hasFusedService}
         mode={consoleMode}
         interruptSignal={interruptSeq}
         onModeChange={setConsoleMode}
+        onResetBeforeTheater={handleResetSilentForTheater}
         host={{
           setActiveTab,
-          setSelectedService,
+          setSelectedService: (svc) => setSelectedNode(svc),
           onBenchResult: (r) =>
             setLiveBench((prev) => ({ ...prev, [`${r.arch}:${r.volume}`]: r })),
           onToast: showToast,

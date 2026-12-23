@@ -45,7 +45,7 @@ export const consoleApi = {
       body: JSON.stringify({}),
     }),
 
-  killService: (service: ServiceId) =>
+  killService: (service: ServiceId | 'sh') =>
     apiFetch<{ result: KillResult; snapshot: SessionSnapshot }>('/api/service/kill', {
       method: 'POST',
       body: JSON.stringify({ service }),

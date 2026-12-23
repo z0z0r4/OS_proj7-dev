@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 // View 02: Three-Volume Filesystem Explorer mapped 1:1 to real QEMU commands.
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import type {
   FsckResult,
   FsEntry,
@@ -14,9 +14,12 @@ import { consoleApi } from '../lib/api';
 interface VolumeExplorerProps {
   snapshot: SessionSnapshot | null;
   onKillService: (svc: ServiceId) => Promise<void>;
+  onReset: () => Promise<void>;
   onToast: (level: 'info' | 'success' | 'warn' | 'error', text: string) => void;
   onUserInteraction?: () => void;
 }
+
+const MAX_TEXT_PREVIEW_BYTES = 16384;
 
 const VOLUME_META: Array<{
   id: VolumeId;
@@ -48,9 +51,36 @@ const VOLUME_META: Array<{
   },
 ];
 
+type FileKind = 'dir' | 'device' | 'text' | 'elf' | 'binary';
+
+function classifyEntry(entry: FsEntry): FileKind {
+  if (entry.type === 'dir') return 'dir';
+  if (entry.type === 'device') return 'device';
+  const lower = entry.name.toLowerCase();
+  if (lower.endsWith('.bin') || lower.endsWith('.img') || lower.endsWith('.o')) {
+    return 'binary';
+  }
+  const hasExt = entry.name.includes('.');
+  // Stripped xv6 user ELF binaries on / or /tests/ (e.g. cat, ls, sh, ipctest, usertests)
+  if (!hasExt && entry.name !== 'README' && entry.size >= 4096) {
+    return 'elf';
+  }
+  if (entry.size > MAX_TEXT_PREVIEW_BYTES) {
+    return 'binary';
+  }
+  return 'text';
+}
+
+function formatBytes(n: number): string {
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  return `${n} B`;
+}
+
 export function VolumeExplorer({
   snapshot,
   onKillService,
+  onReset,
   onToast,
   onUserInteraction,
 }: VolumeExplorerProps) {
@@ -58,6 +88,7 @@ export function VolumeExplorer({
   const [currentDir, setCurrentDir] = useState<string>('/');
   const [entries, setEntries] = useState<FsEntry[]>([]);
   const [loadingDir, setLoadingDir] = useState(false);
+  const [hideRootBins, setHideRootBins] = useState(true);
 
   // Inline dialogs & editor
   const [inlineMode, setInlineMode] = useState<
@@ -77,6 +108,20 @@ export function VolumeExplorer({
   const busy = Boolean(snapshot?.busy);
   const ready = Boolean(snapshot?.ready);
 
+  const activeServiceId: 'xv6fsd' | 'ext2d' | 'fat32d' =
+    activeVol === 'xv6' ? 'xv6fsd' : activeVol === 'ext2' ? 'ext2d' : 'fat32d';
+  const activeServiceFused =
+    snapshot?.services[activeServiceId]?.status === 'fused' ||
+    snapshot?.services.virtio_diskd?.status === 'fused' ||
+    snapshot?.services.vfsd?.status === 'fused';
+
+  // Reset transient notices/editor when QEMU session resets or switches arch
+  useEffect(() => {
+    setFsckNotice(null);
+    setEditingPath(null);
+    setInlineMode(null);
+  }, [snapshot?.sessionId]);
+
   const refreshDir = useCallback(
     async (dir: string) => {
       if (!ready) return;
@@ -93,16 +138,57 @@ export function VolumeExplorer({
     [ready, onToast]
   );
 
-  // Refresh listing when session boots or currentDir changes
+  // Refresh listing when session boots or currentDir / mount state changes
   useEffect(() => {
-    if (!ready) return;
+    if (!ready || activeServiceFused) {
+      if (activeServiceFused) setEntries([]);
+      return;
+    }
     const volState = snapshot?.volumes[activeVol];
     if (activeVol !== 'xv6' && !volState?.mounted) {
       setEntries([]);
       return;
     }
     void refreshDir(currentDir);
-  }, [ready, snapshot?.sessionId, currentDir, activeVol, snapshot?.volumes.ext2.mounted, snapshot?.volumes.fat32.mounted, refreshDir]);
+  }, [
+    ready,
+    activeServiceFused,
+    snapshot?.sessionId,
+    currentDir,
+    activeVol,
+    snapshot?.volumes.ext2.mounted,
+    snapshot?.volumes.fat32.mounted,
+    refreshDir,
+  ]);
+
+  const displayEntries = useMemo(() => {
+    const rank: Record<FileKind, number> = {
+      dir: 0,
+      text: 1,
+      device: 2,
+      binary: 3,
+      elf: 4,
+    };
+    const annotated = entries.map((entry) => ({
+      entry,
+      kind: classifyEntry(entry),
+    }));
+    const filtered =
+      activeVol === 'xv6' && hideRootBins
+        ? annotated.filter((item) => item.kind !== 'elf')
+        : annotated;
+    filtered.sort((a, b) => {
+      const dr = rank[a.kind] - rank[b.kind];
+      if (dr !== 0) return dr;
+      return a.entry.name.localeCompare(b.entry.name);
+    });
+    return filtered;
+  }, [entries, activeVol, hideRootBins]);
+
+  const hiddenElfCount = useMemo(() => {
+    if (activeVol !== 'xv6' || !hideRootBins) return 0;
+    return entries.filter((e) => classifyEntry(e) === 'elf').length;
+  }, [entries, activeVol, hideRootBins]);
 
   const selectVolume = (volId: VolumeId) => {
     onUserInteraction?.();
@@ -111,6 +197,7 @@ export function VolumeExplorer({
     setCurrentDir(mp);
     setEditingPath(null);
     setInlineMode(null);
+    setFsckNotice(null);
   };
 
   const handleMountToggle = async (volId: 'ext2' | 'fat32', mounted: boolean) => {
@@ -133,6 +220,23 @@ export function VolumeExplorer({
         } else {
           onToast('warn', result.raw || '挂载未成功');
         }
+      }
+    } catch (err) {
+      onToast('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleMountAll = async () => {
+    onUserInteraction?.();
+    try {
+      const { result } = await consoleApi.mountAll();
+      if (result.ext2 && result.fat32) {
+        onToast('success', '三卷全部挂载就绪：/ · /mnt · /fat');
+      } else {
+        onToast('warn', `挂载结果：ext2=${result.ext2 ? 'OK' : '失败'}，fat32=${result.fat32 ? 'OK' : '失败'}`);
+      }
+      if (!activeServiceFused) {
+        await refreshDir(currentDir);
       }
     } catch (err) {
       onToast('error', err instanceof Error ? err.message : String(err));
@@ -175,17 +279,28 @@ export function VolumeExplorer({
 
   const handleOpenFile = async (entry: FsEntry) => {
     onUserInteraction?.();
-    if (entry.type === 'dir') {
+    const kind = classifyEntry(entry);
+    if (kind === 'dir') {
       setCurrentDir(entry.path);
       setEditingPath(null);
       return;
     }
-    if (entry.type === 'device') {
+    if (kind === 'device') {
       onToast('info', `${entry.path} 为字符设备节点，不支持文本预览`);
       return;
     }
-    if (entry.size > 8192) {
-      onToast('warn', `${entry.name} 大小 ${entry.size} B 超过在线预览上限 (8 KiB)`);
+    if (kind === 'elf') {
+      onToast(
+        'info',
+        `${entry.name} (${formatBytes(entry.size)}) 为编译后的用户态 ELF 可执行程序，可直接在右侧 MOD.B 终端输入 ${entry.name} 运行`
+      );
+      return;
+    }
+    if (kind === 'binary') {
+      onToast(
+        'info',
+        `${entry.name} (${formatBytes(entry.size)}) 为二进制或大文件，不支持文本在线编辑`
+      );
       return;
     }
     try {
@@ -303,13 +418,7 @@ export function VolumeExplorer({
           type="button"
           className="btn-outline-sm"
           disabled={!ready || busy}
-          onClick={() => {
-            onUserInteraction?.();
-            void consoleApi.mountAll().then(() => {
-              onToast('success', '三卷全部挂载就绪');
-              void refreshDir(currentDir);
-            });
-          }}
+          onClick={() => void handleMountAll()}
         >
           一键挂载三卷
         </button>
@@ -340,7 +449,7 @@ export function VolumeExplorer({
                   </span>
                 </div>
                 <div className="vol-meta">
-                  {vm.spec} · {vm.service} #{sState?.pid ?? '?'}
+                  {vm.spec} · {vm.service} {fused ? '已关闭' : `#${sState?.pid ?? '?'}`}
                 </div>
                 {vState?.lastFsck && (
                   <div
@@ -483,12 +592,24 @@ export function VolumeExplorer({
                   ↑ 上级目录
                 </button>
               )}
+              {activeVol === 'xv6' && (
+                <button
+                  type="button"
+                  className="chip-btn"
+                  onClick={() => setHideRootBins((v) => !v)}
+                  title="切换是否隐藏根目录中已编译的 ELF 可执行程序"
+                >
+                  {hideRootBins
+                    ? `显示系统程序 (+${hiddenElfCount})`
+                    : '仅看目录与文本'}
+                </button>
+              )}
             </div>
             <div className="vol-actions">
               <button
                 type="button"
                 className="chip-btn"
-                disabled={!ready || busy || !activeMounted}
+                disabled={!ready || busy || !activeMounted || activeServiceFused}
                 onClick={() => void refreshDir(currentDir)}
               >
                 {loadingDir ? '刷新中...' : '刷新 ls'}
@@ -496,7 +617,7 @@ export function VolumeExplorer({
               <button
                 type="button"
                 className="chip-btn"
-                disabled={!ready || busy || !activeMounted}
+                disabled={!ready || busy || !activeMounted || activeServiceFused}
                 onClick={() => {
                   setInlineMode('mkdir');
                   setInputName('');
@@ -507,7 +628,7 @@ export function VolumeExplorer({
               <button
                 type="button"
                 className="chip-btn primary"
-                disabled={!ready || busy || !activeMounted}
+                disabled={!ready || busy || !activeMounted || activeServiceFused}
                 onClick={() => {
                   setInlineMode('newfile');
                   setInputName('demo.txt');
@@ -596,7 +717,24 @@ export function VolumeExplorer({
           )}
 
           <div className="fs-table-wrap">
-            {!activeMounted ? (
+            {activeServiceFused ? (
+              <div style={{ padding: 24, textAlign: 'center', color: 'var(--danger)' }}>
+                <div style={{ fontWeight: 600, marginBottom: 8 }}>
+                  当前卷所属服务 <code>{activeServiceId}</code> 已触发崩溃循环熔断并关闭端点。
+                </div>
+                <div style={{ fontSize: 11.5, color: 'var(--ink-secondary)', marginBottom: 12 }}>
+                  可点击上方其余卷卡片验证未受影响卷的零中断读写，或点击下方按钮冷重启恢复。
+                </div>
+                <button
+                  type="button"
+                  className="chip-btn primary"
+                  disabled={busy}
+                  onClick={() => void onReset()}
+                >
+                  ↺ 点击 RESET 恢复干净副本
+                </button>
+              </div>
+            ) : !activeMounted ? (
               <div style={{ padding: 24, textAlign: 'center', color: 'var(--ink-secondary)' }}>
                 <div style={{ marginBottom: 8 }}>
                   当前卷 <code>{currentDir}</code> 尚未挂载。
@@ -619,12 +757,12 @@ export function VolumeExplorer({
                     <th>名称</th>
                     <th>类型</th>
                     <th>Inode</th>
-                    <th>大小 (B)</th>
+                    <th>大小</th>
                     <th style={{ textAlign: 'right' }}>操作</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {entries.length === 0 && (
+                  {displayEntries.length === 0 && (
                     <tr>
                       <td
                         colSpan={5}
@@ -634,40 +772,59 @@ export function VolumeExplorer({
                           color: 'var(--ink-muted)',
                         }}
                       >
-                        {loadingDir ? '正在向实机执行 ls ...' : '空目录'}
+                        {loadingDir ? '正在向实机执行 ls ...' : '空目录（可点击「+ 新建文本」创建文件）'}
                       </td>
                     </tr>
                   )}
-                  {entries.map((ent) => (
+                  {displayEntries.map(({ entry: ent, kind }) => (
                     <tr
                       key={ent.path}
-                      onDoubleClick={() => void handleOpenFile(ent)}
+                      onDoubleClick={() => {
+                        if (kind === 'dir' || kind === 'text') {
+                          void handleOpenFile(ent);
+                        }
+                      }}
                     >
                       <td
                         style={{
-                          fontWeight: ent.type === 'dir' ? 700 : 500,
+                          fontWeight: kind === 'dir' ? 700 : 500,
                           color:
-                            ent.type === 'dir'
+                            kind === 'dir'
                               ? 'var(--braun-orange)'
-                              : 'var(--ink)',
-                          cursor: 'pointer',
+                              : kind === 'elf' || kind === 'binary'
+                                ? 'var(--ink-muted)'
+                                : 'var(--ink)',
+                          cursor: kind === 'dir' ? 'pointer' : 'default',
                         }}
-                        onClick={() => void handleOpenFile(ent)}
+                        onClick={() => {
+                          if (kind === 'dir') void handleOpenFile(ent);
+                        }}
                       >
-                        {ent.type === 'dir' ? `${ent.name}/` : ent.name}
+                        {kind === 'dir' ? `${ent.name}/` : ent.name}
                       </td>
-                      <td>{ent.type.toUpperCase()}</td>
+                      <td>
+                        {kind === 'dir'
+                          ? 'DIR'
+                          : kind === 'device'
+                            ? 'DEV'
+                            : kind === 'elf'
+                              ? 'ELF BIN'
+                              : kind === 'binary'
+                                ? 'BIN'
+                                : 'TEXT'}
+                      </td>
                       <td>{ent.ino}</td>
-                      <td>{ent.size}</td>
+                      <td>{formatBytes(ent.size)}</td>
                       <td style={{ textAlign: 'right' }}>
                         <div
                           style={{
                             display: 'inline-flex',
                             gap: 5,
                             justifyContent: 'flex-end',
+                            alignItems: 'center',
                           }}
                         >
-                          {ent.type === 'file' && (
+                          {kind === 'text' && (
                             <>
                               <button
                                 type="button"
@@ -694,7 +851,18 @@ export function VolumeExplorer({
                               </button>
                             </>
                           )}
-                          {ent.type !== 'device' && (
+                          {(kind === 'elf' || kind === 'binary') && (
+                            <span
+                              style={{
+                                fontSize: 10.5,
+                                color: 'var(--ink-muted)',
+                                paddingRight: 4,
+                              }}
+                            >
+                              {kind === 'elf' ? 'ELF 程序' : '二进制/大文件'}
+                            </span>
+                          )}
+                          {kind !== 'device' && kind !== 'elf' && (
                             <button
                               type="button"
                               className="chip-btn danger"

@@ -7,6 +7,7 @@ import { ARCH_PROFILES } from '../../shared/catalog';
 import type {
   Arch,
   PulseEvent,
+  SelectableNodeId,
   ServiceId,
   SessionSnapshot,
 } from '../../shared/protocol';
@@ -14,9 +15,9 @@ import type {
 interface TopologyGraphProps {
   snapshot: SessionSnapshot | null;
   arch: Arch;
-  selectedService: ServiceId;
+  selectedNode: SelectableNodeId;
   activePulses: PulseEvent[];
-  onSelectService: (svc: ServiceId) => void;
+  onSelectNode: (node: SelectableNodeId) => void;
   onOpenTopoSource: () => void;
 }
 
@@ -43,8 +44,12 @@ const EDGE_PATHS: Record<string, string> = {
   'uartd-kernel': 'M 779 418 L 779 465',
 };
 
-function relatedEdgesFor(selected: ServiceId): Set<string> {
+function relatedEdgesFor(selected: SelectableNodeId): Set<string> {
   switch (selected) {
+    case 'sh':
+      return new Set(['sh-vfsd']);
+    case 'kernel':
+      return new Set(['virtio-kernel', 'uartd-kernel']);
     case 'init':
       return new Set(['init-vfsd', 'init-virtio_diskd', 'init-ext2d']);
     case 'vfsd':
@@ -108,16 +113,16 @@ function ledColor(status?: string): string {
 export function TopologyGraph({
   snapshot,
   arch,
-  selectedService,
+  selectedNode,
   activePulses,
-  onSelectService,
+  onSelectNode,
   onOpenTopoSource,
 }: TopologyGraphProps) {
   const [topoHovered, setTopoHovered] = useState(false);
   const profile = ARCH_PROFILES[arch];
   const highlightedEdges = useMemo(
-    () => relatedEdgesFor(selectedService),
-    [selectedService]
+    () => relatedEdgesFor(selectedNode),
+    [selectedNode]
   );
 
   const svc = (id: ServiceId) => snapshot?.services[id];
@@ -363,7 +368,7 @@ export function TopologyGraph({
         <path
           d="M 866 49 L 875 49 L 875 385 L 866 385 M 875 155 L 866 155 M 875 267 L 866 267"
           fill="none"
-          stroke={selectedService === 'init' ? '#EA580C' : '#B5B3AA'}
+          stroke={selectedNode === 'init' ? '#EA580C' : '#B5B3AA'}
           strokeWidth={1.1}
           strokeDasharray="2.5 3"
         />
@@ -581,8 +586,11 @@ export function TopologyGraph({
 
         {/* ====== Service Cards ====== */}
 
-        {/* Tier 0: Shell card (informational, clicks select vfsd) */}
-        <g className="topo-node" onClick={() => onSelectService('vfsd')}>
+        {/* Tier 0: Shell card (selectable!) */}
+        <g
+          className={`topo-node ${selectedNode === 'sh' ? 'selected' : ''}`}
+          onClick={() => onSelectNode('sh')}
+        >
           <rect
             className="topo-card-bg"
             x={140}
@@ -598,6 +606,30 @@ export function TopologyGraph({
           <text x={169} y={44} fontSize={13} fontWeight={700} fill="#1A1A18">
             用户态 Shell 与应用工具
           </text>
+          {snapshot?.shVerified && snapshot.shPrevPid && snapshot.shPid ? (
+            <g>
+              <rect
+                x={365}
+                y={30}
+                width={94}
+                height={18}
+                rx={5}
+                fill="#FFF3EB"
+                stroke="#F3A67C"
+              />
+              <text
+                x={412}
+                y={42.5}
+                textAnchor="middle"
+                fontFamily="var(--font-mono)"
+                fontSize={10}
+                fontWeight={700}
+                fill="#EA580C"
+              >
+                PID {snapshot.shPrevPid} → {snapshot.shPid}
+              </text>
+            </g>
+          ) : null}
           <text
             x={576}
             y={43}
@@ -615,8 +647,8 @@ export function TopologyGraph({
 
         {/* Tier 0: /boot/init */}
         <g
-          className={`topo-node ${selectedService === 'init' ? 'selected' : ''}`}
-          onClick={() => onSelectService('init')}
+          className={`topo-node ${selectedNode === 'init' ? 'selected' : ''}`}
+          onClick={() => onSelectNode('init')}
         >
           <rect
             className="topo-card-bg"
@@ -658,10 +690,10 @@ export function TopologyGraph({
 
         {/* Tier 110: vfsd */}
         <g
-          className={`topo-node ${selectedService === 'vfsd' ? 'selected' : ''} ${
+          className={`topo-node ${selectedNode === 'vfsd' ? 'selected' : ''} ${
             svc('vfsd')?.status === 'fused' ? 'fused' : ''
           }`}
-          onClick={() => onSelectService('vfsd')}
+          onClick={() => onSelectNode('vfsd')}
         >
           <rect
             className="topo-card-bg"
@@ -737,10 +769,10 @@ export function TopologyGraph({
 
         {/* Tier 120: xv6fsd */}
         <g
-          className={`topo-node ${selectedService === 'xv6fsd' ? 'selected' : ''} ${
+          className={`topo-node ${selectedNode === 'xv6fsd' ? 'selected' : ''} ${
             svc('xv6fsd')?.status === 'fused' ? 'fused' : ''
           }`}
-          onClick={() => onSelectService('xv6fsd')}
+          onClick={() => onSelectNode('xv6fsd')}
         >
           <rect
             className="topo-card-bg"
@@ -784,10 +816,10 @@ export function TopologyGraph({
 
         {/* Tier 120: ext2d */}
         <g
-          className={`topo-node ${selectedService === 'ext2d' ? 'selected' : ''} ${
+          className={`topo-node ${selectedNode === 'ext2d' ? 'selected' : ''} ${
             svc('ext2d')?.status === 'fused' ? 'fused' : ''
           }`}
-          onClick={() => onSelectService('ext2d')}
+          onClick={() => onSelectNode('ext2d')}
         >
           <rect
             className="topo-card-bg"
@@ -837,10 +869,10 @@ export function TopologyGraph({
 
         {/* Tier 120: fat32d */}
         <g
-          className={`topo-node ${selectedService === 'fat32d' ? 'selected' : ''} ${
+          className={`topo-node ${selectedNode === 'fat32d' ? 'selected' : ''} ${
             svc('fat32d')?.status === 'fused' ? 'fused' : ''
           }`}
-          onClick={() => onSelectService('fat32d')}
+          onClick={() => onSelectNode('fat32d')}
         >
           <rect
             className="topo-card-bg"
@@ -890,10 +922,10 @@ export function TopologyGraph({
 
         {/* Tier 120: consoled */}
         <g
-          className={`topo-node ${selectedService === 'consoled' ? 'selected' : ''} ${
+          className={`topo-node ${selectedNode === 'consoled' ? 'selected' : ''} ${
             svc('consoled')?.status === 'fused' ? 'fused' : ''
           }`}
-          onClick={() => onSelectService('consoled')}
+          onClick={() => onSelectNode('consoled')}
         >
           <rect
             className="topo-card-bg"
@@ -937,10 +969,10 @@ export function TopologyGraph({
 
         {/* Tier 130: virtio_diskd */}
         <g
-          className={`topo-node ${selectedService === 'virtio_diskd' ? 'selected' : ''} ${
+          className={`topo-node ${selectedNode === 'virtio_diskd' ? 'selected' : ''} ${
             virtioSvc?.status === 'fused' ? 'fused' : ''
           }`}
-          onClick={() => onSelectService('virtio_diskd')}
+          onClick={() => onSelectNode('virtio_diskd')}
         >
           <rect
             className="topo-card-bg"
@@ -1007,7 +1039,7 @@ export function TopologyGraph({
             fill={
               virtioSvc?.status === 'fused'
                 ? '#DC2626'
-                : selectedService === 'virtio_diskd'
+                : selectedNode === 'virtio_diskd'
                   ? '#EA580C'
                   : '#7D7B73'
             }
@@ -1016,7 +1048,7 @@ export function TopologyGraph({
               ? '端点已熔断'
               : virtioSvc?.verified
                 ? '已验证 · 透明自愈'
-                : selectedService === 'virtio_diskd'
+                : selectedNode === 'virtio_diskd'
                   ? '已选中 · 待注入'
                   : profile.blkBus}
           </text>
@@ -1027,10 +1059,10 @@ export function TopologyGraph({
 
         {/* Tier 130: uartd */}
         <g
-          className={`topo-node ${selectedService === 'uartd' ? 'selected' : ''} ${
+          className={`topo-node ${selectedNode === 'uartd' ? 'selected' : ''} ${
             svc('uartd')?.status === 'fused' ? 'fused' : ''
           }`}
-          onClick={() => onSelectService('uartd')}
+          onClick={() => onSelectNode('uartd')}
         >
           <rect
             className="topo-card-bg"
@@ -1072,9 +1104,22 @@ export function TopologyGraph({
           </text>
         </g>
 
-        {/* ====== Bottom Dark Kernel TCB Bar ====== */}
-        <g>
-          <rect x={10} y={466} width={900} height={60} rx={10} fill="#1A1A18" />
+        {/* ====== Bottom Dark Kernel TCB Bar (selectable!) ====== */}
+        <g
+          className="topo-node"
+          onClick={() => onSelectNode('kernel')}
+          style={{ cursor: 'pointer' }}
+        >
+          <rect
+            x={10}
+            y={466}
+            width={900}
+            height={60}
+            rx={10}
+            fill="#1A1A18"
+            stroke={selectedNode === 'kernel' ? '#EA580C' : 'transparent'}
+            strokeWidth={selectedNode === 'kernel' ? 2.2 : 0}
+          />
           <text x={28} y={491} fontSize={13} fontWeight={700} fill="#F5F4EF">
             {profile.kernelBanner}
           </text>

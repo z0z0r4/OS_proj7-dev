@@ -172,6 +172,20 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(
         <div className="term-header">
           <span className="term-title">MOD.B // LIVE QEMU PTY</span>
           <div className="term-meta">
+            {busy && snapshot?.busyLabel && (
+              <span
+                style={{
+                  color: '#fdba74',
+                  maxWidth: 210,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+                title={snapshot.busyLabel}
+              >
+                {snapshot.busyLabel}
+              </span>
+            )}
             <span
               className={`term-led ${busy || !wsConnected ? 'busy' : ''}`}
               title={wsConnected ? (busy ? snapshot?.busyLabel ?? '执行中' : '已连接实机') : '重连中'}

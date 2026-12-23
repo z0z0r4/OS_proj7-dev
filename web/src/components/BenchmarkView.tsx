@@ -21,7 +21,7 @@ interface BenchmarkViewProps {
   arch: Arch;
   snapshot: SessionSnapshot | null;
   liveBench: Partial<Record<`${Arch}:${VolumeId}`, BenchResult>>;
-  invariantResults: Partial<Record<InvariantTestId, InvariantResult>>;
+  invariantResults: Partial<Record<`${Arch}:${InvariantTestId}`, InvariantResult>>;
   runningInvariant: InvariantTestId | null;
   onRunBench: (target: VolumeId | 'all') => Promise<void>;
   onRunInvariant: (test: InvariantTestId) => Promise<void>;
@@ -282,7 +282,7 @@ export function BenchmarkView({
           </div>
           <div className="invariant-grid">
             {INVARIANT_TESTS.map((spec) => {
-              const res = invariantResults[spec.id];
+              const res = invariantResults[`${arch}:${spec.id}`];
               const isRunning = runningInvariant === spec.id;
               return (
                 <div

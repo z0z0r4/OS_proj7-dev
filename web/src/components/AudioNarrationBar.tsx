@@ -16,10 +16,12 @@ export type ConsoleMode = 'auto' | 'explore';
 
 interface AudioNarrationBarProps {
   ready: boolean;
+  hasFusedService: boolean;
   mode: ConsoleMode;
   interruptSignal: number;
   host: TheaterHostCallbacks;
   onModeChange: (next: ConsoleMode) => void;
+  onResetBeforeTheater: () => Promise<void>;
 }
 
 function formatSec(sec: number): string {
@@ -31,10 +33,12 @@ function formatSec(sec: number): string {
 
 export function AudioNarrationBar({
   ready,
+  hasFusedService,
   mode,
   interruptSignal,
   host,
   onModeChange,
+  onResetBeforeTheater,
 }: AudioNarrationBarProps) {
   const [manifest, setManifest] = useState<NarrationManifest>(FALLBACK_NARRATION);
   const [cueIndex, setCueIndex] = useState(0);
@@ -47,6 +51,8 @@ export function AudioNarrationBar({
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const runTokenRef = useRef(0);
+  const mutedRef = useRef(muted);
+  mutedRef.current = muted;
   const hostRef = useRef(host);
   hostRef.current = host;
 
@@ -130,8 +136,12 @@ export function AudioNarrationBar({
         };
 
         tickTimer = window.setInterval(() => {
-          const dt = (Date.now() - startTs) / 1000;
-          setElapsedInCue(Math.min(cue.durationSec, dt));
+          if (audioEl && !Number.isNaN(audioEl.currentTime)) {
+            setElapsedInCue(Math.min(cue.durationSec, audioEl.currentTime));
+          } else {
+            const dt = (Date.now() - startTs) / 1000;
+            setElapsedInCue(Math.min(cue.durationSec, dt));
+          }
         }, 250);
 
         const startSubtitleTimer = (sec: number) => {
@@ -142,8 +152,9 @@ export function AudioNarrationBar({
           }, Math.max(1500, sec * 1000));
         };
 
-        if (cue.audioAvailable && !muted) {
+        if (cue.audioAvailable && !mutedRef.current) {
           audioEl = new Audio(`/audio/${cue.audioFile}`);
+          audioEl.muted = mutedRef.current;
           audioRef.current = audioEl;
           audioEl.onended = () => {
             setElapsedInCue(cue.durationSec);
@@ -166,7 +177,7 @@ export function AudioNarrationBar({
         }
       });
     },
-    [muted]
+    []
   );
 
   const runFromCue = useCallback(
@@ -183,6 +194,11 @@ export function AudioNarrationBar({
       onModeChange('auto');
 
       try {
+        if (hasFusedService) {
+          hostRef.current.onToast('info', '检测到已熔断服务，放映前自动冷重启干净副本...');
+          await onResetBeforeTheater();
+          if (token !== runTokenRef.current || ac.signal.aborted) return;
+        }
         for (let i = startIdx; i < manifest.cues.length; i++) {
           if (token !== runTokenRef.current || ac.signal.aborted) return;
           const cue = manifest.cues[i];
@@ -237,7 +253,15 @@ export function AudioNarrationBar({
         );
       }
     },
-    [ready, manifest.cues, stopPlayback, onModeChange, playAudioOrSubtitleBarrier]
+    [
+      ready,
+      hasFusedService,
+      manifest.cues,
+      stopPlayback,
+      onModeChange,
+      onResetBeforeTheater,
+      playAudioOrSubtitleBarrier,
+    ]
   );
 
   const currentCue = manifest.cues[cueIndex] ?? manifest.cues[0];
