@@ -404,6 +404,15 @@ icache_fence(void)
 #define hal_tlb_flush_asid(asid)        invtlb_asid((uint32)(asid))
 #define hal_tlb_flush_va_asid(va, asid) invtlb_va_asid((va), (uint32)(asid))
 #define hal_tlb_notify_map(p, va)       uvm_tlb_flush_local_proc((p), (va))
+// LoongArch TLB entries map aligned even/odd 8 KiB page pairs; when start_a
+// is an odd 4 KiB page, its even sibling (start_a - PGSIZE) may already reside
+// in the TLB with the odd half marked invalid, so flush that pair locally.
+#define hal_tlb_notify_alloc(p, start_a, newsz) \
+  do { \
+    (void)(newsz); \
+    if(((start_a) & PGSIZE) != 0) \
+      uvm_tlb_flush_local_proc((p), (start_a)); \
+  } while(0)
 
 typedef uint64 pte_t;
 typedef uint64 *pagetable_t;

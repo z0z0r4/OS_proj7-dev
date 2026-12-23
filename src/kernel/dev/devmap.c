@@ -69,6 +69,17 @@ devmap_exit_cleanup(struct proc *p)
 {
   if(p == 0)
     return;
+
+  // Quiesce DMA while p still holds exclusive DEV_ID_BLK0 ownership so a
+  // crashing driver with no active pmem_maps cannot leave bus-master DMA on,
+  // and no restarted driver can claim DEV_ID_BLK0 before quiescence completes.
+  acquire(&dev_auth_lock);
+  int owns_blk = (dev_auth_owner[DEV_ID_BLK0] == p);
+  release(&dev_auth_lock);
+
+  if(owns_blk)
+    (void)hal_dev_quiesce_dma();
+
   acquire(&dev_auth_lock);
   for(int i = 0; i < NDEV_ID; i++){
     if(dev_auth_owner[i] == p){

@@ -47,6 +47,8 @@ sys_sbrk(void)
 
   argint(0, &n);
   argint(1, &t);
+  if(t != SBRK_EAGER && t != SBRK_LAZY)
+    return -1;
   addr = myproc()->sz;
 
   if(t == SBRK_EAGER || n < 0) {
@@ -181,7 +183,7 @@ sys_proc_get_tier(void)
   return (uint64)kproc_get_tier();
 }
 
-#define STRVEC_MAX_PAGES (USERSTACK + 2)
+#define STRVEC_MAX_PAGES (2 * USERSTACK)
 
 struct strvec_arena {
   char *pages[STRVEC_MAX_PAGES];
@@ -249,12 +251,12 @@ fetch_strvec(uint64 uvec, char **vec, int cap, struct strvec_arena *ar)
 uint64
 sys_exec(void)
 {
-  char path[MAXPATH], *argv[MAXARG];
+  char path[MAXPATH], *argv[MAXARG + 1];
   struct strvec_arena ar = { {0}, 0, 0 };
   uint64 uargv;
 
   argaddr(1, &uargv);
-  if(argstr(0, path, MAXPATH) < 0)
+  if(uargv == 0 || argstr(0, path, MAXPATH) < 0)
     return -1;
   if(fetch_strvec(uargv, argv, NELEM(argv), &ar) < 0){
     arena_free(&ar);
@@ -269,13 +271,13 @@ sys_exec(void)
 uint64
 sys_execve(void)
 {
-  char path[MAXPATH], *argv[MAXARG], *envp[MAXENV + 1];
+  char path[MAXPATH], *argv[MAXARG + 1], *envp[MAXENV + 1];
   struct strvec_arena ar = { {0}, 0, 0 };
   uint64 uargv, uenvp;
 
   argaddr(1, &uargv);
   argaddr(2, &uenvp);
-  if(argstr(0, path, MAXPATH) < 0)
+  if(uargv == 0 || argstr(0, path, MAXPATH) < 0)
     return -1;
   memset(envp, 0, sizeof(envp));
   if(fetch_strvec(uargv, argv, NELEM(argv), &ar) < 0){

@@ -466,10 +466,22 @@ typedef uint64 *pagetable_t; // 512 PTEs
 #define hal_asid_enabled()              (riscv_asid_enabled)
 #define hal_tlb_flush_asid(asid)        sfence_vma_asid((uint32)(asid))
 #define hal_tlb_flush_va_asid(va, asid) sfence_vma_va_asid((va), (uint32)(asid))
-#define hal_tlb_notify_map(p, va)       ((void)(p), (void)(va))
+// Sv39 requires SFENCE.VMA to order newly written leaf/intermediate PTEs
+// before implicit hardware page-table walks on weakly-ordered RV64 cores.
+#define hal_tlb_notify_map(p, va)       uvm_tlb_flush_local_proc((p), (va))
+#define hal_tlb_notify_alloc(p, start_a, newsz) \
+  do { \
+    if(((newsz) - (start_a)) <= PGSIZE) \
+      uvm_tlb_flush_local_proc((p), (start_a)); \
+    else \
+      uvm_tlb_flush_local_all_proc((p)); \
+  } while(0)
 
 #ifndef __ASSEMBLER__
+struct proc;
 extern int riscv_asid_enabled;
+void uvm_tlb_flush_local_proc(struct proc *p, uint64 va);
+void uvm_tlb_flush_local_all_proc(struct proc *p);
 #endif
 
 #endif

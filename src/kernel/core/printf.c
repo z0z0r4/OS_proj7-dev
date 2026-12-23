@@ -35,14 +35,14 @@ pr_putc(int c)
 static void
 printint(long long xx, int base, int sign)
 {
-  char buf[20];
+  char buf[24];
   int i;
   unsigned long long x;
 
   if(sign && (sign = (xx < 0)))
-    x = -xx;
+    x = -(unsigned long long)xx;
   else
-    x = xx;
+    x = (unsigned long long)xx;
 
   i = 0;
   do {
@@ -74,7 +74,8 @@ printf(char *fmt, ...)
   int i, cx, c0, c1, c2;
   char *s;
 
-  if(__atomic_load_n(&panicking, __ATOMIC_ACQUIRE) == 0)
+  int locking = (__atomic_load_n(&panicking, __ATOMIC_ACQUIRE) == 0);
+  if(locking)
     acquire(&pr.lock);
 
   va_start(ap, fmt);
@@ -134,7 +135,7 @@ printf(char *fmt, ...)
   }
   va_end(ap);
 
-  if(__atomic_load_n(&panicking, __ATOMIC_ACQUIRE) == 0)
+  if(locking)
     release(&pr.lock);
 
   return 0;

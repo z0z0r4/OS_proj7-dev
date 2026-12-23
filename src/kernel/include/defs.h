@@ -155,6 +155,7 @@ uint64          uvm_alloc_mm_gen(void);
 void            uvm_invalidate_proc_slot(struct proc *);
 uint32          uvm_prepare_user_asid(struct proc *);
 void            uvm_tlb_flush_local_proc(struct proc *, uint64);
+void            uvm_tlb_flush_local_all_proc(struct proc *);
 void            uvm_notify_exec_map(pagetable_t);
 int             uvm_copy_between(struct proc *, uint64, struct proc *, uint64, uint64);
 int             uvm_copy_kbuf(struct proc *, uint64, char *, uint64, int);
@@ -208,6 +209,7 @@ int             hal_dev_mmio_allowed(uint64, uint64);
 int             hal_dev_info(int, struct dev_info *);
 
 // pmem.c
+void            pmeminit(void);
 void            pmem_init(struct proc *);
 void            pmem_cleanup(struct proc *, pagetable_t);
 uint64          hal_kva_to_bus_pa(void *);
