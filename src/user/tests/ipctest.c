@@ -44,8 +44,9 @@ fork_with_caps_tiered(const struct cap_grant_spec *specs, int nspecs,
   int pid = fork();
   ASSERT_EQ(pid >= 0, 1, "fork_with_caps fork");
   if(pid == 0){
+    int vcap = vfs_cap();
     for(int i = 0; i < NOIPC; i++){
-      if(i != boot_cli && i != CAP_VFSD)
+      if(i != boot_cli && i != vcap)
         ipc_close(i);
     }
     struct ipc_request_msg req;
@@ -95,7 +96,7 @@ fork_with_caps(const struct cap_grant_spec *specs, int nspecs, int *out_slots)
 static void
 test_cap_permissions_and_badge(void)
 {
-  printf("[1/14] testing single-CAP_R, badge monotonicity & fork CLOFORK... ");
+  printf("[1/15] testing single-CAP_R, badge monotonicity & fork CLOFORK... ");
 
   // ipc_ep_create() returns pure control-plane CAP_GRANT_R | CAP_GRANT_W.
   int master = ipc_ep_create();
@@ -178,7 +179,7 @@ test_cap_permissions_and_badge(void)
 static void
 test_sync_send_recv_eof(void)
 {
-  printf("[2/14] testing sync send/recv & no-sender EOF... ");
+  printf("[2/15] testing sync send/recv & no-sender EOF... ");
 
   int master = ipc_ep_create();
   int recv_only = ipc_cap_mint(master, CAP_R, 0);
@@ -229,7 +230,7 @@ test_sync_send_recv_eof(void)
 static void
 test_concurrent_rpc(void)
 {
-  printf("[3/14] testing 4-client concurrent RPC (ipc_call + ipc_reply_recv)... ");
+  printf("[3/15] testing 4-client concurrent RPC (ipc_call + ipc_reply_recv)... ");
 
   const int NCLIENTS = 4;
   const int NITER = 150;
@@ -316,7 +317,7 @@ test_concurrent_rpc(void)
 static void
 test_chained_three_tier_rpc(void)
 {
-  printf("[4/14] testing 3-tier chained RPC (App -> FS -> Disk)... ");
+  printf("[4/15] testing 3-tier chained RPC (App -> FS -> Disk)... ");
 
   int fs_ep = ipc_ep_create();
   int disk_ep = ipc_ep_create();
@@ -398,7 +399,7 @@ test_chained_three_tier_rpc(void)
 static void
 test_kill_and_crash_recovery(void)
 {
-  printf("[5/14] testing kill() queue unlink & server crash recovery... ");
+  printf("[5/15] testing kill() queue unlink & server crash recovery... ");
 
   int ep = ipc_ep_create();
   int rcap = ipc_cap_mint(ep, CAP_R, 0);
@@ -463,7 +464,7 @@ test_kill_and_crash_recovery(void)
 static void
 test_async_notifications(void)
 {
-  printf("[6/14] testing async notifications (coalescing & wakeup)... ");
+  printf("[6/15] testing async notifications (coalescing & wakeup)... ");
 
   int ep = ipc_ep_create();
   int rcap = ipc_cap_mint(ep, CAP_R, 0);
@@ -517,7 +518,7 @@ test_async_notifications(void)
 static void
 test_deferred_multi_reply_and_aba(void)
 {
-  printf("[7/14] testing multi-caller rcvid (out-of-order, ABA & 18-caller fan-in)... ");
+  printf("[7/15] testing multi-caller rcvid (out-of-order, ABA & 18-caller fan-in)... ");
 
   int ep = ipc_ep_create();
   int rcap = ipc_cap_mint(ep, CAP_R, 0);
@@ -686,7 +687,7 @@ test_deferred_multi_reply_and_aba(void)
 static void
 test_irq_routing_and_bench(void)
 {
-  printf("[8/14] testing default-deny hardware IRQ authorization & RPC benchmark... ");
+  printf("[8/15] testing default-deny hardware IRQ authorization & RPC benchmark... ");
 
   int ep_raw = ipc_ep_create();
   int ep = ipc_cap_mint(ep_raw, CAP_R, 0);
@@ -838,7 +839,7 @@ test_irq_routing_and_bench(void)
 static void
 test_call_grant_multi_slot_and_fs_pipeline(void)
 {
-  printf("[9/14] testing ipc_call_grant multi-slot grants & nested FS read pipeline... ");
+  printf("[9/15] testing ipc_call_grant multi-slot grants & nested FS read pipeline... ");
 
   const uint LEN = 8192 + 373;
   int ep = ipc_ep_create();
@@ -1042,7 +1043,7 @@ static char cow_shared_page[4096] __attribute__((aligned(4096)));
 static void
 test_ipc_grant_safety_cow_lazy_and_kill(void)
 {
-  printf("[10/14] testing ipc_grant guards, lazy sbrk, COW split & kill race... ");
+  printf("[10/15] testing ipc_grant guards, lazy sbrk, COW split & kill race... ");
 
   int ep = ipc_ep_create();
   int cli_cap = ipc_cap_mint(ep, CAP_W, 1);
@@ -1195,7 +1196,7 @@ test_ipc_grant_safety_cow_lazy_and_kill(void)
 static void
 test_cap_grant_rw_supervisor_isolation(void)
 {
-  printf("[11/14] testing CAP_GRANT_W port liveness, zero-client survival & notify reset... ");
+  printf("[11/15] testing CAP_GRANT_W port liveness, zero-client survival & notify reset... ");
 
   int factory = ipc_ep_create();
   ASSERT_EQ(factory >= 0, 1, "create factory");
@@ -1420,7 +1421,7 @@ test_cap_grant_rw_supervisor_isolation(void)
 static void
 test_ipc_grant_cap_zero_temp_cap_r(void)
 {
-  printf("[12/14] testing ipc_grant_cap opt-in, unique CAP_R & badge monotonicity... ");
+  printf("[12/15] testing ipc_grant_cap opt-in, unique CAP_R & badge monotonicity... ");
 
   int raw = ipc_ep_create();
   int sup = ipc_cap_mint(raw, CAP_W | CAP_GRANT_R | CAP_GRANT_W, 0);
@@ -1556,7 +1557,7 @@ test_ipc_grant_cap_zero_temp_cap_r(void)
 static void
 test_aud02_restart_epoch_aba(void)
 {
-  printf("[13/14] testing AUD-02 restart receiver_epoch ABA & kexec teardown... ");
+  printf("[13/15] testing AUD-02 restart receiver_epoch ABA & kexec teardown... ");
 
   // Part A: Tight SMP race between worker closing sole CAP_R and supervisor
   // minting successor CAP_R + delivering notifications on the SAME ep.
@@ -1681,7 +1682,7 @@ test_aud02_restart_epoch_aba(void)
 static void
 test_ipc_topology_tier_truncation(void)
 {
-  printf("[14/14] testing IPC dependency topology tier truncation... ");
+  printf("[14/15] testing IPC dependency topology tier truncation... ");
 
   // Ordinary user processes start untiered (PROC_TIER_FREE == 0) and are
   // restricted to write-once assignment within [1, PROC_TIER_USER_MAX] (1..99).
@@ -1954,7 +1955,7 @@ test_ipc_topology_tier_truncation(void)
     memset(&vreq, 0, sizeof(vreq));
     memset(&vrep, 0, sizeof(vrep));
     vreq.tag = VFS_OP_PING;
-    TOPO_CHECK(ipc_call(CAP_VFSD, &vreq, &vrep) == EIPC_OK && vrep.status == 0, 68);
+    TOPO_CHECK(ipc_call(vfs_cap(), &vreq, &vrep) == EIPC_OK && vrep.status == 0, 68);
 
     int p2 = fork();
     TOPO_CHECK(p2 >= 0, 69);
@@ -1984,9 +1985,239 @@ test_ipc_topology_tier_truncation(void)
   printf("OK\n");
 }
 
-int
-main(void)
+// 15. Test per-process capability name table, uniqueness, bounds & fork/execve inheritance
+static int
+run_exec_cap_probe(void)
 {
+  if(getenv("PATH") != 0)
+    return 10;
+  int vcap = ipc_cap_find(CAP_NAME_VFSD);
+  if(vcap < 0 || vfs_cap() != vcap)
+    return 11;
+
+  // Inherited CAP_R/CAP_GRANT_* from parent must still be absent after fork+execve.
+  if(ipc_cap_find("probe.parent.ctl") != EIPC_NOENT ||
+     ipc_cap_find("probe.parent.r") != EIPC_NOENT)
+    return 12;
+
+  int wslot = ipc_cap_find("probe.exec.w");
+  int nslot = ipc_cap_find("probe.exec.n");
+  int rslot = ipc_cap_find("probe.exec.r");
+  if(wslot < 0 || nslot < 0 || rslot < 0 ||
+     wslot == nslot || wslot == rslot || nslot == rslot)
+    return 13;
+
+  char nbuf[NCAPNAME];
+  memset(nbuf, 0x7f, sizeof(nbuf));
+  if(ipc_cap_get_name(rslot, nbuf, sizeof(nbuf)) != 12 ||
+     strcmp(nbuf, "probe.exec.r") != 0)
+    return 14;
+
+  if(ipc_notify(nslot, 0x5AULL) != EIPC_OK)
+    return 15;
+
+  struct ipc_request_msg m;
+  memset(&m, 0, sizeof(m));
+  m.tag = 0xE7ECULL;
+  m.data[0] = (uint64)(((uint32)wslot << 8) | (uint32)nslot);
+  if(ipc_send(wslot, &m) != EIPC_OK)
+    return 16;
+
+  ipc_close(rslot);
+  ipc_close(nslot);
+  ipc_close(wslot);
+  return 0;
+}
+
+static void
+test_cap_name_table_and_inheritance(void)
+{
+  printf("[15/15] testing capability name table & fork/exec inheritance... ");
+
+  // Verify CAP_NAME_VFSD is resolved dynamically (no hardcoded slot 15 needed).
+  int vslot = ipc_cap_find(CAP_NAME_VFSD);
+  ASSERT_EQ(vslot >= 0 && vslot < NOIPC, 1, "find CAP_NAME_VFSD");
+  ASSERT_EQ(vfs_cap(), vslot, "ulib vfs_cap matches ipc_cap_find");
+
+  char nbuf[NCAPNAME + 4];
+  memset(nbuf, 'X', sizeof(nbuf));
+  ASSERT_EQ(ipc_cap_get_name(vslot, nbuf, NCAPNAME), 4, "get CAP_NAME_VFSD len");
+  ASSERT_EQ(strcmp(nbuf, CAP_NAME_VFSD), 0, "get CAP_NAME_VFSD value");
+
+  // Pad lower slots so test capabilities land on non-trivial indices.
+  int pad0 = ipc_ep_create();
+  int pad1 = ipc_ep_create();
+  int ep_a = ipc_ep_create();
+  int ep_b = ipc_ep_create();
+  ASSERT_EQ(pad0 >= 0 && pad1 >= 0 && ep_a >= 0 && ep_b >= 0, 1, "create eps");
+  ASSERT_EQ(ipc_close(pad0), EIPC_OK, "close pad0");
+
+  // Freshly created capability starts unnamed ("").
+  memset(nbuf, 'Z', sizeof(nbuf));
+  ASSERT_EQ(ipc_cap_get_name(ep_a, nbuf, sizeof(nbuf)), 0, "fresh cap unnamed len");
+  ASSERT_EQ(nbuf[0], '\0', "fresh cap unnamed NUL");
+
+  // Invalid indices, NULL (VA 0 readable .text trap!), empty search, bad VA, and length bounds.
+  ASSERT_EQ(ipc_cap_find((const char *)0), EIPC_INVAL, "find NULL rejected");
+  ASSERT_EQ(ipc_cap_find(""), EIPC_INVAL, "find empty string rejected");
+  ASSERT_EQ(ipc_cap_find((const char *)0xffffffffffff0000ULL), EIPC_INVAL, "find bad high VA");
+  ASSERT_EQ(ipc_cap_find("no.such.cap"), EIPC_NOENT, "find missing returns EIPC_NOENT");
+
+  ASSERT_EQ(ipc_cap_set_name(-1, "bad"), EIPC_INVAL, "set_name negative slot");
+  ASSERT_EQ(ipc_cap_set_name(NOIPC, "bad"), EIPC_INVAL, "set_name OOB slot");
+  ASSERT_EQ(ipc_cap_set_name(pad0, "bad"), EIPC_INVAL, "set_name closed slot");
+  ASSERT_EQ(ipc_cap_get_name(-1, nbuf, NCAPNAME), EIPC_INVAL, "get_name negative slot");
+  ASSERT_EQ(ipc_cap_get_name(pad0, nbuf, NCAPNAME), EIPC_INVAL, "get_name closed slot");
+  ASSERT_EQ(ipc_cap_get_name(ep_a, (char *)0, NCAPNAME), EIPC_INVAL, "get_name NULL buf");
+  ASSERT_EQ(ipc_cap_get_name(ep_a, nbuf, 0), EIPC_INVAL, "get_name zero len");
+  ASSERT_EQ(ipc_cap_get_name(ep_a, (char *)0x4, NCAPNAME), EIPC_INVAL, "get_name .text RO VA");
+
+  // Exact max length (NCAPNAME - 1 chars) succeeds; NCAPNAME chars without NUL fails cleanly.
+  char max_name[NCAPNAME];
+  char over_name[NCAPNAME + 2];
+  for(int i = 0; i < NCAPNAME - 1; i++)
+    max_name[i] = 'a' + (i % 26);
+  max_name[NCAPNAME - 1] = '\0';
+  for(int i = 0; i < NCAPNAME + 1; i++)
+    over_name[i] = 'k';
+  over_name[NCAPNAME + 1] = '\0';
+
+  ASSERT_EQ(ipc_cap_set_name(ep_a, over_name), EIPC_INVAL, "set_name overlong rejected");
+  ASSERT_EQ(ipc_cap_find(over_name), EIPC_INVAL, "find overlong rejected");
+  ASSERT_EQ(ipc_cap_set_name(ep_a, max_name), EIPC_OK, "set_name max valid length");
+  ASSERT_EQ(ipc_cap_find(max_name), ep_a, "find max valid length");
+  ASSERT_EQ(ipc_cap_get_name(ep_a, nbuf, NCAPNAME - 1), EIPC_NOSPACE, "get_name short buf");
+  ASSERT_EQ(ipc_cap_get_name(ep_a, nbuf, NCAPNAME), NCAPNAME - 1, "get_name exact buf");
+  ASSERT_EQ(strcmp(nbuf, max_name), 0, "get_name max string match");
+
+  // Bad user pointer on set_name must fail without clobbering existing name.
+  ASSERT_EQ(ipc_cap_set_name(ep_a, (const char *)0xffffffffffff0000ULL), EIPC_INVAL,
+            "set_name bad ptr rejected");
+  ASSERT_EQ(ipc_cap_find(max_name), ep_a, "existing name preserved after bad set_name");
+
+  // Uniqueness, idempotent self-set, rename, clear ("" and NULL), and close reuse.
+  ASSERT_EQ(ipc_cap_set_name(ep_a, "alpha.cap"), EIPC_OK, "rename ep_a to alpha.cap");
+  ASSERT_EQ(ipc_cap_find(max_name), EIPC_NOENT, "old name released after rename");
+  ASSERT_EQ(ipc_cap_find("alpha.cap"), ep_a, "find alpha.cap");
+  ASSERT_EQ(ipc_cap_set_name(ep_a, "alpha.cap"), EIPC_OK, "idempotent self set_name");
+  ASSERT_EQ(ipc_cap_set_name(ep_b, "alpha.cap"), EIPC_BUSY, "duplicate name rejected");
+  ASSERT_EQ(ipc_cap_set_name(ep_b, CAP_NAME_VFSD), EIPC_BUSY, "cannot shadow CAP_NAME_VFSD");
+
+  ASSERT_EQ(ipc_cap_set_name(ep_a, ""), EIPC_OK, "clear name via empty string");
+  ASSERT_EQ(ipc_cap_find("alpha.cap"), EIPC_NOENT, "cleared name not found");
+  ASSERT_EQ(ipc_cap_set_name(ep_b, "alpha.cap"), EIPC_OK, "reuse cleared name on ep_b");
+  ASSERT_EQ(ipc_cap_find("alpha.cap"), ep_b, "alpha.cap now points to ep_b");
+
+  ASSERT_EQ(ipc_cap_set_name(ep_b, (const char *)0), EIPC_OK, "clear name via NULL");
+  ASSERT_EQ(ipc_cap_get_name(ep_b, nbuf, sizeof(nbuf)), 0, "NULL-cleared len is 0");
+  ASSERT_EQ(ipc_cap_set_name(ep_b, "ep.temp"), EIPC_OK, "label ep_b before close");
+  ASSERT_EQ(ipc_close(ep_b), EIPC_OK, "close named ep_b");
+  ASSERT_EQ(ipc_cap_find("ep.temp"), EIPC_NOENT, "closed slot name gone");
+  ASSERT_EQ(ipc_cap_set_name(ep_a, "ep.temp"), EIPC_OK, "reuse closed slot name");
+
+  // Verify ipc_grant_cap installs an unnamed slot in caller (never leaks granter's label),
+  // and verify fork() + execve(..., empty_envp) preserve CAP_W/CAP_N names while stripping
+  // parent CAP_R / CAP_GRANT_* names.
+  int srv_r = ipc_cap_mint(ep_a, CAP_R, 0);
+  int cli_w = ipc_cap_mint(ep_a, CAP_W, 0x77ULL);
+  int cli_n = ipc_cap_mint(ep_a, CAP_N, 0);
+  ASSERT_EQ(srv_r >= 0 && cli_w >= 0 && cli_n >= 0, 1, "mint r/w/n on ep_a");
+  ASSERT_EQ(ipc_cap_set_name(ep_a, "probe.parent.ctl"), EIPC_OK, "name parent ctl");
+  ASSERT_EQ(ipc_cap_set_name(srv_r, "probe.parent.r"), EIPC_OK, "name parent r");
+  ASSERT_EQ(ipc_cap_set_name(cli_w, "probe.exec.w"), EIPC_OK, "name inheritable w");
+  ASSERT_EQ(ipc_cap_set_name(cli_n, "probe.exec.n"), EIPC_OK, "name inheritable n");
+
+  int pid = fork();
+  ASSERT_EQ(pid >= 0, 1, "fork for cap name inheritance");
+  if(pid == 0){
+    if(ipc_cap_find("probe.parent.ctl") != EIPC_NOENT ||
+       ipc_cap_find("probe.parent.r") != EIPC_NOENT)
+      exit(1);
+    if(ipc_cap_find("probe.exec.w") != cli_w ||
+       ipc_cap_find("probe.exec.n") != cli_n)
+      exit(2);
+
+    // Child can reuse parent's stripped CAP_R name and also create a retained CAP_R across execve.
+    int local_ep = ipc_ep_create();
+    int local_r = (local_ep >= 0) ? ipc_cap_mint(local_ep, CAP_R, 0) : -1;
+    if(local_ep < 0 || local_r < 0)
+      exit(3);
+    if(ipc_cap_set_name(local_ep, "probe.parent.r") != EIPC_OK)
+      exit(4);
+    ipc_close(local_ep);
+    if(ipc_cap_set_name(local_r, "probe.exec.r") != EIPC_OK)
+      exit(5);
+
+    // Also test ipc_grant_cap from parent arrives unnamed ("") before execve.
+    struct ipc_request_msg greq;
+    struct ipc_reply_msg grep;
+    memset(&greq, 0, sizeof(greq));
+    memset(&grep, 0, sizeof(grep));
+    greq.tag = 0xC0DEULL;
+    if(ipc_call_caps(cli_w, &greq, &grep, 1) != EIPC_OK || grep.status < 0)
+      exit(6);
+    int gslot = grep.status;
+    char gname[NCAPNAME];
+    if(ipc_cap_get_name(gslot, gname, sizeof(gname)) != 0 || gname[0] != '\0')
+      exit(7);
+    ipc_close(gslot);
+
+    char *pargv[] = { "ipctest", "--exec-cap-probe", 0 };
+    char *empty_envp[] = { 0 };
+    execve("ipctest", pargv, empty_envp);
+    execve("/ipctest", pargv, empty_envp);
+    exit(8);
+  }
+
+  // Parent serves child's pre-exec grant_cap request, then receives post-exec notify + send!
+  struct ipc_request_msg req;
+  struct ipc_reply_msg rep;
+  memset(&req, 0, sizeof(req));
+  memset(&rep, 0, sizeof(rep));
+  ASSERT_EQ(ipc_recv(srv_r, &req), EIPC_OK, "parent recv pre-exec grant req");
+  ASSERT_EQ(req.tag, 0xC0DEULL, "pre-exec grant tag");
+  ASSERT_EQ(req.badge, 0x77ULL, "pre-exec badged CAP_W");
+  int granted = ipc_grant_cap(req.rcvid, ep_a, CAP_W, 0x88ULL);
+  ASSERT_EQ(granted >= 0, 1, "parent grant_cap from named ep_a");
+  rep.status = granted;
+  ASSERT_EQ(ipc_reply(req.rcvid, &rep), EIPC_OK, "parent reply grant slot");
+
+  int got_notify = 0, got_msg = 0;
+  for(int k = 0; k < 2; k++){
+    memset(&req, 0, sizeof(req));
+    ASSERT_EQ(ipc_recv(srv_r, &req), EIPC_OK, "parent recv post-exec event");
+    if(req.tag == IPC_TAG_NOTIFY){
+      ASSERT_EQ(req.notify, 0x5AULL, "post-exec CAP_N bits");
+      got_notify = 1;
+    } else {
+      ASSERT_EQ(req.tag, 0xE7ECULL, "post-exec CAP_W tag");
+      ASSERT_EQ(req.badge, 0x77ULL, "post-exec CAP_W badge");
+      ASSERT_EQ(req.data[0], (uint64)(((uint32)cli_w << 8) | (uint32)cli_n),
+                "post-exec slots preserved");
+      got_msg = 1;
+    }
+  }
+  ASSERT_EQ(got_notify && got_msg, 1, "received both post-exec notify and send");
+
+  int st = -1;
+  ASSERT_EQ(wait(&st), pid, "wait cap-name child");
+  ASSERT_EQ(st, 0, "cap-name fork+execve probe status");
+
+  ASSERT_EQ(ipc_close(cli_n), EIPC_OK, "close cli_n");
+  ASSERT_EQ(ipc_close(cli_w), EIPC_OK, "close cli_w");
+  ASSERT_EQ(ipc_close(srv_r), EIPC_OK, "close srv_r");
+  ASSERT_EQ(ipc_close(ep_a), EIPC_OK, "close ep_a");
+  ASSERT_EQ(ipc_close(pad1), EIPC_OK, "close pad1");
+
+  printf("OK\n");
+}
+
+int
+main(int argc, char *argv[])
+{
+  if(argc >= 2 && strcmp(argv[1], "--exec-cap-probe") == 0)
+    exit(run_exec_cap_probe());
+
   printf("=== xv6 Microkernel IPC Test Suite ===\n");
   test_cap_permissions_and_badge();
   test_sync_send_recv_eof();
@@ -2002,6 +2233,7 @@ main(void)
   test_ipc_grant_cap_zero_temp_cap_r();
   test_aud02_restart_epoch_aba();
   test_ipc_topology_tier_truncation();
+  test_cap_name_table_and_inheritance();
   printf("=== ALL IPC TESTS PASSED! ===\n");
   exit(0);
 }

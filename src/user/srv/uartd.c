@@ -269,13 +269,12 @@ init_uart_hw(void)
 }
 
 int
-main(int argc, char *argv[])
+main(void)
 {
-  if(argc < 3)
+  recv_cap = ipc_cap_find(CAP_NAME_SELF);
+  console_notify_cap = ipc_cap_find(CAP_NAME_CONSOLED);
+  if(recv_cap < 0 || console_notify_cap < 0)
     exit(1);
-
-  recv_cap = atoi(argv[1]);
-  console_notify_cap = atoi(argv[2]);
 
   if(init_uart_hw() < 0)
     exit(1);
