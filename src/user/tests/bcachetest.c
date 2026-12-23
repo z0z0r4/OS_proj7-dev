@@ -795,6 +795,49 @@ test_dirty_flush_and_eviction(void)
     fail("bcache_write_contig coherency mismatch");
   bcache_relse(&bc, b10);
 
+  // Regression H-09: dirty writeback failure must keep valid == 1 && dirty == 1
+  // and skip the dirty LRU tail instead of head-of-line blocking clean evictions.
+  if(bcache_invalidate(&bc) != 0)
+    fail("dirty_eviction pre-invalidate failed");
+  struct bbuf *d0 = bcache_get(&bc, 0);
+  if(d0 == 0)
+    fail("dirty-tail get 0 failed");
+  memset(d0->data, 0xA5, BLK_BSIZE);
+  if(bcache_mark_dirty(&bc, d0) != 0)
+    fail("dirty-tail mark_dirty 0 failed");
+  bcache_relse(&bc, d0);
+
+  // Fill remaining 3 slots with clean blocks 1..3 so dirty block 0 sits at LRU tail.
+  for(uint64 blk = 1; blk < 4; blk++){
+    struct bbuf *c = bcache_read(&bc, blk);
+    if(c == 0)
+      fail("dirty-tail clean read failed");
+    bcache_relse(&bc, c);
+  }
+
+  // Inject write error: reading block 4 must skip dirty block 0 and evict clean block 1.
+  dev.fail_write = 1;
+  struct bbuf *b4 = bcache_read(&bc, 4);
+  if(b4 == 0)
+    fail("bcache_get deadlocked on dirty LRU tail writeback failure");
+  bcache_relse(&bc, b4);
+
+  // Failed bcache_flush must also preserve valid == 1 && dirty == 1 on block 0.
+  if(bcache_flush(&bc) != -1)
+    fail("bcache_flush succeeded despite fail_write=1");
+
+  // Re-reading block 0 must return the unflushed 0xA5 RAM payload (not stale disk).
+  d0 = bcache_read(&bc, 0);
+  if(d0 == 0 || !d0->valid || !d0->dirty || d0->data[0] != 0xA5)
+    fail("dirty block lost valid/dirty state or payload after writeback failure");
+  bcache_relse(&bc, d0);
+
+  dev.fail_write = 0;
+  if(bcache_flush(&bc) != 0 || g_disk[0][0] != 0xA5)
+    fail("dirty block failed to flush once write error cleared");
+  if(bcache_invalidate(&bc) != 0)
+    fail("dirty_eviction post-invalidate leaked ref");
+
   printf("bcachetest: dirty_flush_and_eviction ok\n");
 }
 
