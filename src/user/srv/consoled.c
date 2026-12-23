@@ -289,14 +289,13 @@ handle_read_consume(const struct ipc_request_msg *req)
 }
 
 int
-main(int argc, char *argv[])
+main(void)
 {
-  if(argc < 4)
+  recv_cap = ipc_cap_find(CAP_NAME_SELF);
+  uart_cap = ipc_cap_find(CAP_NAME_UARTD);
+  vfs_notify_cap = ipc_cap_find(CAP_NAME_VFSD);
+  if(recv_cap < 0 || uart_cap < 0 || vfs_notify_cap < 0)
     exit(1);
-
-  recv_cap = atoi(argv[1]);
-  uart_cap = atoi(argv[2]);
-  vfs_notify_cap = atoi(argv[3]);
 
   ipc_loop_init(&srv_loop, recv_cap);
   struct ipc_request_msg req;

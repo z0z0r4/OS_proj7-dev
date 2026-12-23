@@ -60,3 +60,4 @@
 - [debugging](debugging/20261125-001-baseline-bugs-and-ci-fixes.md) 保存基线缺陷分阶段修复与 CI/运行时根因排查的关键提示词。
 - [documentation](documentation/20261125-001-docs-cleanup-and-root-readme.md) 保存项目文档体系整理与长期维护文档重构的关键提示词。
 - [build](build/20261125-001-dual-arch-build-isolation.md) 保存双架构构建系统、产物隔离与编译流水线改造的关键提示词。
+- [web-console](web-console/20261223-001-web-console-design-and-interaction.md) 保存 Web 演示控制台交互设计、可视化选型与实现迭代的关键提示词。

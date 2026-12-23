@@ -481,13 +481,17 @@ test_privilege_isolation(void)
 {
   printf("[6/6] privilege & hook-spoofing isolation... ");
 
+  int vcap = vfs_cap();
+  if(vcap < 0 || vcap != ipc_cap_find(CAP_NAME_VFSD))
+    fail("failed to resolve CAP_NAME_VFSD");
+
   if(fork_svc() != -1)
     fail("ordinary process allowed fork_svc()");
-  if(proc_hook_register(CAP_VFSD) != -1)
+  if(proc_hook_register(vcap) != -1)
     fail("ordinary process allowed proc_hook_register()");
   if(proc_hook_unregister() != -1)
     fail("ordinary process allowed proc_hook_unregister()");
-  if(exec_bind(CAP_VFSD) != -1)
+  if(exec_bind(vcap) != -1)
     fail("ordinary process allowed exec_bind()");
 
   int priv_ep = ipc_ep_create();
@@ -507,13 +511,13 @@ test_privilege_isolation(void)
   memset(&resp, 0, sizeof(resp));
   req.tag = EXEC_OP_OPEN;
   req.data[0] = 1;
-  if(ipc_call(CAP_VFSD, &req, &resp) != EIPC_OK || resp.status != -1)
+  if(ipc_call(vcap, &req, &resp) != EIPC_OK || resp.status != -1)
     fail("spoofed EXEC_OP_OPEN was not rejected");
   memset(&req, 0, sizeof(req));
   memset(&resp, 0, sizeof(resp));
   req.tag = PROC_HOOK_EXIT;
   req.data[0] = 1; // Attempt to wipe init's FDs!
-  if(ipc_call(CAP_VFSD, &req, &resp) != EIPC_OK || resp.status != -1)
+  if(ipc_call(vcap, &req, &resp) != EIPC_OK || resp.status != -1)
     fail("spoofed PROC_HOOK_EXIT was not rejected");
 
   memset(&req, 0, sizeof(req));
@@ -521,10 +525,10 @@ test_privilege_isolation(void)
   req.tag = PROC_HOOK_FORK;
   req.data[0] = 1;
   req.data[1] = getpid();
-  if(ipc_call(CAP_VFSD, &req, &resp) != EIPC_OK || resp.status != -1)
+  if(ipc_call(vcap, &req, &resp) != EIPC_OK || resp.status != -1)
     fail("spoofed PROC_HOOK_FORK was not rejected");
-  if(ipc_notify(CAP_VFSD, VFS_NOTIFY_CONSOLE_RX) != EIPC_PERM)
-    fail("ordinary process allowed ipc_notify() on CAP_W-only CAP_VFSD");
+  if(ipc_notify(vcap, VFS_NOTIFY_CONSOLE_RX) != EIPC_PERM)
+    fail("ordinary process allowed ipc_notify() on CAP_W-only CAP_NAME_VFSD");
 
   int bpid = fork();
   if(bpid < 0)

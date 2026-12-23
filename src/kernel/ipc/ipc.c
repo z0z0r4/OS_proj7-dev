@@ -744,6 +744,7 @@ ipc_close_slot(struct proc *p, int cap)
   p->ipc_caps[cap].rights = 0;
   p->ipc_caps[cap].badge = 0;
   p->ipc_caps[cap].ep = 0;
+  memset(p->ipc_caps[cap].name, 0, sizeof(p->ipc_caps[cap].name));
 
   int detach_irq = 0;
   uint64 dead_epoch = 0;
@@ -1377,6 +1378,7 @@ sys_ipc_ep_create(void)
   p->ipc_caps[slot].rights = init_rights;
   p->ipc_caps[slot].badge = 0;
   p->ipc_caps[slot].ep = ep;
+  memset(p->ipc_caps[slot].name, 0, sizeof(p->ipc_caps[slot].name));
   return slot;
 }
 
@@ -1448,6 +1450,7 @@ sys_ipc_cap_mint(void)
   p->ipc_caps[dst_slot].rights = new_rights;
   p->ipc_caps[dst_slot].badge = badge;
   p->ipc_caps[dst_slot].ep = ep;
+  memset(p->ipc_caps[dst_slot].name, 0, sizeof(p->ipc_caps[dst_slot].name));
   return dst_slot;
 }
 
@@ -1457,6 +1460,93 @@ sys_ipc_close(void)
   int cap;
   argint(0, &cap);
   return ipc_close_slot(myproc(), cap);
+}
+
+// Assign, rename, or clear (when name == 0 or "") a process-local label on
+// an active capability slot. Non-empty names are unique within p->ipc_caps[].
+uint64
+sys_ipc_cap_set_name(void)
+{
+  int cap;
+  uint64 uname;
+  argint(0, &cap);
+  argaddr(1, &uname);
+
+  struct proc *p = myproc();
+  if(cap < 0 || cap >= NOIPC || !p->ipc_caps[cap].used)
+    return EIPC_INVAL;
+
+  if(uname == 0){
+    memset(p->ipc_caps[cap].name, 0, sizeof(p->ipc_caps[cap].name));
+    return EIPC_OK;
+  }
+
+  char kname[NCAPNAME];
+  memset(kname, 0, sizeof(kname));
+  if(copyinstr(p->pagetable, kname, uname, sizeof(kname)) < 0)
+    return EIPC_INVAL;
+
+  if(kname[0] == '\0'){
+    memset(p->ipc_caps[cap].name, 0, sizeof(p->ipc_caps[cap].name));
+    return EIPC_OK;
+  }
+
+  for(int i = 0; i < NOIPC; i++){
+    if(i != cap && p->ipc_caps[i].used &&
+       strncmp(p->ipc_caps[i].name, kname, NCAPNAME) == 0)
+      return EIPC_BUSY;
+  }
+
+  memmove(p->ipc_caps[cap].name, kname, sizeof(p->ipc_caps[cap].name));
+  return EIPC_OK;
+}
+
+uint64
+sys_ipc_cap_get_name(void)
+{
+  int cap, len;
+  uint64 ubuf;
+  argint(0, &cap);
+  argaddr(1, &ubuf);
+  argint(2, &len);
+
+  struct proc *p = myproc();
+  if(cap < 0 || cap >= NOIPC || !p->ipc_caps[cap].used)
+    return EIPC_INVAL;
+  if(ubuf == 0 || len <= 0)
+    return EIPC_INVAL;
+
+  int n = strlen(p->ipc_caps[cap].name);
+  if(len <= n)
+    return EIPC_NOSPACE;
+  if(copyout(p->pagetable, ubuf, p->ipc_caps[cap].name, (uint64)(n + 1)) < 0)
+    return EIPC_INVAL;
+  return (uint64)n;
+}
+
+uint64
+sys_ipc_cap_find(void)
+{
+  uint64 uname;
+  argaddr(0, &uname);
+
+  // Reject NULL explicitly because user .text is mapped readable at VA 0x0.
+  if(uname == 0)
+    return EIPC_INVAL;
+
+  struct proc *p = myproc();
+  char kname[NCAPNAME];
+  if(copyinstr(p->pagetable, kname, uname, sizeof(kname)) < 0)
+    return EIPC_INVAL;
+  if(kname[0] == '\0')
+    return EIPC_INVAL;
+
+  for(int i = 0; i < NOIPC; i++){
+    if(p->ipc_caps[i].used &&
+       strncmp(p->ipc_caps[i].name, kname, NCAPNAME) == 0)
+      return (uint64)i;
+  }
+  return EIPC_NOENT;
 }
 
 uint64
@@ -1744,6 +1834,7 @@ do_ipc_grant_cap(struct proc *self, uint64 rcvid, int src_cap,
   caller->ipc_caps[dst_slot].rights = new_rights;
   caller->ipc_caps[dst_slot].badge = badge;
   caller->ipc_caps[dst_slot].ep = ep;
+  memset(caller->ipc_caps[dst_slot].name, 0, sizeof(caller->ipc_caps[dst_slot].name));
 
   unlock_two_procs(self, caller);
   release(&ep->lock);

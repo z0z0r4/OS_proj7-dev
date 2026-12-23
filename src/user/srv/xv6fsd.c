@@ -8,7 +8,7 @@
 //     physical redo-log engine (xv6fs_log.c).
 //   - Talks strictly downward in the service DAG:
 //       * virtio_diskd via blk_cap (badge = BLK_VOL_XV6 partition isolation)
-//     Never holds CAP_VFSD, console capabilities, or calls ulib printf/write.
+//     Never holds CAP_NAME_VFSD, console capabilities, or calls ulib printf/write.
 //   - Exact nlookup reference counting (vfs_refs) preserves unlink-while-open
 //     and orphan reclamation semantics across concurrent VFS callers.
 //
@@ -1316,13 +1316,12 @@ static const struct fs_ops xv6_ops = {
 };
 
 int
-main(int argc, char *argv[])
+main(void)
 {
-  if(argc < 3)
+  int recv_cap = ipc_cap_find(CAP_NAME_SELF);
+  blk_cap = ipc_cap_find(CAP_NAME_BLKD);
+  if(recv_cap < 0 || blk_cap < 0)
     exit(1);
-
-  int recv_cap = atoi(argv[1]);
-  blk_cap = atoi(argv[2]);
 
   if(fs_server_init(&fs_srv, recv_cap, blk_cap, &xv6_ops, 0) < 0)
     exit(1);

@@ -2570,13 +2570,12 @@ static const struct fs_ops fat32_ops = {
 };
 
 int
-main(int argc, char *argv[])
+main(void)
 {
-  if(argc < 3)
+  int recv_cap = ipc_cap_find(CAP_NAME_SELF);
+  blk_cap = ipc_cap_find(CAP_NAME_BLKD);
+  if(recv_cap < 0 || blk_cap < 0)
     exit(1);
-
-  int recv_cap = atoi(argv[1]);
-  blk_cap = atoi(argv[2]);
 
   if(fs_server_init(&fs_srv, recv_cap, blk_cap, &fat32_ops, 0) < 0)
     exit(1);
