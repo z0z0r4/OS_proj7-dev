@@ -24,6 +24,7 @@ main()
     execinit();      // user-space ELF stream loader binding
     irqinit();       // user-space IRQ routing table
     devmapinit();    // user-space device authority table
+    pmeminit();      // user-space DMA page quarantine table
     trapinit();      // trap vectors
     trapinithart();  // install kernel trap vector
     hal_intr_init(); // set up interrupt controller

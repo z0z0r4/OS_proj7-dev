@@ -68,12 +68,14 @@ plic_disable_irq(int irq)
     return;
 
   acquire(&plic_lock);
+  // Zero priority first so no hart can claim this IRQ while SENABLE is cleared.
+  *(volatile uint32 *)(PLIC + irq*4) = 0;
+  io_fence();
   plic_enabled_mask &= ~(1ULL << irq);
   for(int h = 0; h < NCPU; h++){
     if(plic_booted_harts & (1U << h))
       plic_sync_hart_locked(h);
   }
-  *(volatile uint32 *)(PLIC + irq*4) = 0;
   release(&plic_lock);
 }
 
@@ -86,18 +88,38 @@ plic_claim(void)
   return irq;
 }
 
-// tell the PLIC we've served this IRQ on the current hart.
-void
-plic_complete(int irq)
-{
-  int hart = cpuid();
-  *(volatile uint32 *)PLIC_SCLAIM(hart) = irq;
-}
-
 // tell the PLIC we've served this IRQ on the specific hart that claimed it.
 void
 plic_complete_on_hart(int hart, int irq)
 {
-  if(hart >= 0 && irq > 0)
+  if(hart < 0 || hart >= NCPU || irq <= 0 || irq >= 64)
+    return;
+
+  acquire(&plic_lock);
+  uint64 bit = 1ULL << irq;
+  if((plic_enabled_mask & bit) == 0){
+    // PLIC silently drops SCLAIM completions when SENABLE is 0. Keep priority
+    // at 0 (never claimable at threshold 0) while briefly enabling SENABLE on
+    // the claiming hart so the gateway releases cleanly.
+    *(volatile uint32 *)(PLIC + irq * 4) = 0;
+    io_fence();
+    volatile uint32 *senable = (volatile uint32 *)PLIC_SENABLE(hart);
+    uint64 tmp = plic_enabled_mask | bit;
+    senable[0] = (uint32)(tmp & 0xffffffffULL);
+    senable[1] = (uint32)(tmp >> 32);
+    io_fence();
     *(volatile uint32 *)PLIC_SCLAIM(hart) = irq;
+    io_fence();
+    plic_sync_hart_locked(hart);
+  } else {
+    *(volatile uint32 *)PLIC_SCLAIM(hart) = irq;
+  }
+  release(&plic_lock);
+}
+
+// tell the PLIC we've served this IRQ on the current hart.
+void
+plic_complete(int irq)
+{
+  plic_complete_on_hart(cpuid(), irq);
 }

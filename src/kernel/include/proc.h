@@ -206,6 +206,8 @@ struct proc {
   int ipc_kgrant;                     // 1 if ipc_grants[0].va is a kernel buffer (ipc_kcall_grant)
   int ipc_grant_in_use;               // Active cross-space copies pinning pagetable
   int ipc_cap_grant_rem;              // Remaining capability grants caller opted into for active call
+  int ipc_inverted_wait;              // 1 if promoted to tier > 0 while BLOCKED_REPLY on parent
+  int ipc_inverted_waiters;           // Atomic count of tiered children in BLOCKED_REPLY on us
 
   // User-space device MMIO mappings (above p->sz, below TRAPFRAME)
   struct devmap devmaps[NDEVMAP];

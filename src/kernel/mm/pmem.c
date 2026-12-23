@@ -29,6 +29,68 @@
 #include "devdrv.h"
 #include "defs.h"
 
+// Deferred quarantine pool for pages unmapped by sys_pmem_free() while the
+// owning DEV_ID_BLK0 driver still has other active DMA mappings. Counted
+// toward PMEM_MAX_PAGES and reclaimed once DMA hardware is quiesced.
+static struct spinlock pmem_q_lock;
+static struct proc *pmem_q_owner;
+static void *pmem_q_pages[PMEM_MAX_PAGES];
+static uint64 pmem_q_count;
+
+void
+pmeminit(void)
+{
+  initlock(&pmem_q_lock, "pmem_q");
+  pmem_q_owner = 0;
+  pmem_q_count = 0;
+}
+
+static uint64
+pmem_quarantine_count(struct proc *p)
+{
+  acquire(&pmem_q_lock);
+  uint64 n = (pmem_q_owner == p) ? pmem_q_count : 0;
+  release(&pmem_q_lock);
+  return n;
+}
+
+static void
+pmem_quarantine_record(struct proc *p, pagetable_t pt, uint64 va, uint64 npages)
+{
+  acquire(&pmem_q_lock);
+  if(pmem_q_owner == 0)
+    pmem_q_owner = p;
+  if(pmem_q_owner == p && pt != 0){
+    for(uint64 i = 0; i < npages && pmem_q_count < PMEM_MAX_PAGES; i++){
+      pte_t *pte = walk(pt, va + i * PGSIZE, 0);
+      if(pte != 0 && (*pte & PTE_V))
+        pmem_q_pages[pmem_q_count++] = (void *)VM_PA2KVA(PTE2PA(*pte));
+    }
+  }
+  release(&pmem_q_lock);
+}
+
+static void
+pmem_quarantine_drain(struct proc *p, int do_free)
+{
+  for(;;){
+    void *page = 0;
+    acquire(&pmem_q_lock);
+    if(pmem_q_owner == p && pmem_q_count > 0){
+      if(do_free)
+        page = pmem_q_pages[--pmem_q_count];
+      else
+        pmem_q_count = 0;
+      if(pmem_q_count == 0)
+        pmem_q_owner = 0;
+    }
+    release(&pmem_q_lock);
+    if(page == 0)
+      break;
+    kfree(page);
+  }
+}
+
 void
 pmem_init(struct proc *p)
 {
@@ -45,7 +107,8 @@ pmem_cleanup(struct proc *p, pagetable_t pt)
       break;
     }
   }
-  if(!has_pmem)
+  uint64 has_q = pmem_quarantine_count(p);
+  if(!has_pmem && has_q == 0)
     return;
 
   // Quiesce hardware DMA before returning pinned pages to kalloc(); if
@@ -59,6 +122,7 @@ pmem_cleanup(struct proc *p, pagetable_t pt)
       memset(&p->pmem_maps[i], 0, sizeof(p->pmem_maps[i]));
     }
   }
+  pmem_quarantine_drain(p, do_free);
 }
 
 // Permission gate for pinned physical memory allocation.
@@ -144,7 +208,7 @@ sys_pmem_alloc(void)
     return (uint64)-1;
 
   int slot = -1;
-  uint64 used_pages = 0;
+  uint64 used_pages = pmem_quarantine_count(p);
   for(int i = 0; i < NPMEM; i++){
     if(p->pmem_maps[i].valid){
       used_pages += p->pmem_maps[i].npages;
@@ -220,13 +284,18 @@ sys_pmem_free(void)
 
   struct pmem_map *pm = &p->pmem_maps[target];
   // Only globally quiesce DMA hardware when releasing the process's last
-  // active DMA mapping; if other DMA mappings remain live, avoid resetting
-  // in-flight device I/O and quarantine these pages (do_free = 0) instead.
+  // active DMA mapping; if other DMA mappings remain live, defer freeing
+  // these pages into the process's bounded quarantine until DMA is quiesced.
   int do_free = 0;
-  if(other_valid == 0)
+  if(other_valid == 0){
     do_free = (hal_dev_quiesce_dma() == 0) ? 1 : 0;
+  } else {
+    pmem_quarantine_record(p, p->pagetable, pm->va, pm->npages);
+  }
 
   uvmunmap(p->pagetable, pm->va, pm->npages, do_free);
   memset(pm, 0, sizeof(*pm));
+  if(other_valid == 0 && do_free)
+    pmem_quarantine_drain(p, 1);
   return 0;
 }

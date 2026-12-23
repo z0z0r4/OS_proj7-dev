@@ -115,7 +115,7 @@ static int
 ipc_elf_read(void *ctx, uchar *dst, uint64 off, uint64 n)
 {
   struct ipc_elf_ctx *ec = (struct ipc_elf_ctx *)ctx;
-  if(off > 0xffffffffULL || n > 0xffffffffULL || off + n < off)
+  if(off > 0xffffffffULL || n > 0xffffffffULL || off > 0xffffffffULL - n)
     return -1;
 
   uint64 done = 0;
@@ -168,7 +168,7 @@ load_elf_image(struct proc *p, struct elf_source *src,
     goto bad;
 
   for(i = 0, off = elf.phoff; i < elf.phnum; i++, off += sizeof(ph)){
-    if(off > 0xffffffffULL || off + sizeof(ph) < off)
+    if(off > 0xffffffffULL || off > 0xffffffffULL - sizeof(ph))
       goto bad;
     if(src->read_at(src->ctx, (uchar *)&ph, off, sizeof(ph)) < 0)
       goto bad;
@@ -373,11 +373,13 @@ kexec(char *path, char **argv, char **envp)
   p->trapframe->a1 = argv_sp;
   p->trapframe->a2 = envp_sp;
 
-  // Save program name for debugging.
+  // Save program name for debugging under p->lock (paired with kfindpid()).
   for(last=s=path; *s; s++)
     if(*s == '/')
       last = s+1;
+  acquire(&p->lock);
   safestrcpy(p->name, last, sizeof(p->name));
+  release(&p->lock);
 
   // Commit to the user image.
   ipc_proc_clear_image(p);

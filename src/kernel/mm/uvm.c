@@ -113,6 +113,22 @@ uvm_tlb_flush_local_proc(struct proc *p, uint64 va)
   pop_off();
 }
 
+void
+uvm_tlb_flush_local_all_proc(struct proc *p)
+{
+  if(p == 0)
+    return;
+  push_off();
+  struct proc *cur = cpus[cpuid()].proc;
+  if(cur == p){
+    if(hal_asid_enabled())
+      hal_tlb_flush_asid((uint32)((p - proc) + 1));
+    else
+      hal_tlb_flush_all();
+  }
+  pop_off();
+}
+
 static void
 uvm_tlb_invalidate_page_proc(struct proc *p, uint64 va)
 {
@@ -214,7 +230,7 @@ uvm_walk_l0(pagetable_t pagetable, uint64 va, int alloc)
       if(!alloc || (pagetable = (pagetable_t)kalloc()) == 0)
         return 0;
       memset(pagetable, 0, PGSIZE);
-      *pte = PA2PTE(pagetable) | PTE_V;
+      __atomic_store_n(pte, PA2PTE(pagetable) | PTE_V, __ATOMIC_RELEASE);
     }
   }
   return pagetable;
@@ -314,13 +330,11 @@ uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, uint64 xperm)
   if(start_a < newsz){
     if(VM_PTE_IS_EXEC(perm))
       uvm_notify_exec_map(pagetable);
-    if((start_a & PGSIZE) != 0){
-      push_off();
-      struct proc *cur = cpus[cpuid()].proc;
-      if(cur != 0 && cur->pagetable == pagetable)
-        hal_tlb_notify_map(cur, start_a);
-      pop_off();
-    }
+    push_off();
+    struct proc *cur = cpus[cpuid()].proc;
+    if(cur != 0 && cur->pagetable == pagetable)
+      hal_tlb_notify_alloc(cur, start_a, newsz);
+    pop_off();
   }
   return newsz;
 }
@@ -529,7 +543,7 @@ copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
 
     pte = walk(pagetable, va0, 0);
     if(pte == 0 || (*pte & PTE_V) == 0){
-      if(vmfault(pagetable, va0, 0) == 0)
+      if(vmfault(pagetable, dstva, 0) == 0)
         return -1;
       pte = walk(pagetable, va0, 0);
     } else if((*pte & PTE_COW) && (*pte & PTE_W) == 0){
@@ -566,7 +580,7 @@ copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len)
       return -1;
     pa0 = walkaddr(pagetable, va0);
     if(pa0 == 0){
-      if((pa0 = vmfault(pagetable, va0, 1)) == 0)
+      if((pa0 = vmfault(pagetable, srcva, 1)) == 0)
         return -1;
     }
     n = PGSIZE - (srcva - va0);
@@ -595,7 +609,7 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
       return -1;
     pa0 = walkaddr(pagetable, va0);
     if(pa0 == 0){
-      if((pa0 = vmfault(pagetable, va0, 1)) == 0)
+      if((pa0 = vmfault(pagetable, srcva, 1)) == 0)
         return -1;
     }
     n = PGSIZE - (srcva - va0);
@@ -631,7 +645,7 @@ uvm_resolve_kva(struct proc *p, uint64 va, int write)
 
   pte_t *pte = walk(p->pagetable, va0, 0);
   if(pte == 0 || (*pte & PTE_V) == 0){
-    if(vmfault_proc(p, va0, !write) == 0)
+    if(vmfault_proc(p, va, !write) == 0)
       return 0;
     pte = walk(p->pagetable, va0, 0);
   } else if(write && (*pte & PTE_COW) && (*pte & PTE_W) == 0){

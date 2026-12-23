@@ -175,16 +175,16 @@ proc_irq_authorized(struct proc *p, int irq)
   return ok;
 }
 
-// Disable hardware delivery on a bound route (completing any claimed IRQ
-// first while enabled, as required by the RISC-V PLIC spec).
+// Disable hardware delivery on a bound route before completing any claimed
+// instance so no other hart can immediately re-claim a level-triggered IRQ.
 // Caller must hold irq_lock.
 static void
 irq_disable_locked(int irq)
 {
-  if(irq_routes[irq].pending_ack && irq_routes[irq].claimed_hart >= 0)
-    hal_irq_complete_on_hart(irq_routes[irq].claimed_hart, irq, 0);
   if(irq_routes[irq].irq_enabled)
     hal_irq_disable(irq);
+  if(irq_routes[irq].pending_ack && irq_routes[irq].claimed_hart >= 0)
+    hal_irq_complete_on_hart(irq_routes[irq].claimed_hart, irq, 0);
   irq_routes[irq].irq_enabled = 0;
   irq_routes[irq].pending_ack = 0;
   irq_routes[irq].claimed_hart = -1;
@@ -310,7 +310,7 @@ irq_dispatch(int irq)
   hal_irq_mask_pending(irq);
   irq_routes[irq].pending_ack = 1;
   irq_routes[irq].claimed_hart = cpuid();
-  ipc_ep_notify(irq_routes[irq].ep, irq_routes[irq].bit);
+  ipc_ep_notify(irq_routes[irq].ep, irq_routes[irq].ep_gen, irq_routes[irq].bit);
   release(&irq_lock);
   return 1;
 }

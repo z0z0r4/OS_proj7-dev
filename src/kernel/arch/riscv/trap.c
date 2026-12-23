@@ -18,6 +18,27 @@ void kernelvec();
 
 extern int devintr();
 
+static int
+rv_refresh_stale_tlb(struct proc *p, uint64 scause, uint64 stval)
+{
+  if(p == 0 || stval >= DEV_MMIO_TOP)
+    return 0;
+  uint64 va0 = PGROUNDDOWN(stval);
+  pte_t *pte = walk(p->pagetable, va0, 0);
+  if(pte == 0 || (*pte & (PTE_V | PTE_U)) != (PTE_V | PTE_U))
+    return 0;
+  if(scause == 12 && !VM_PTE_IS_EXEC(*pte))
+    return 0;
+  if(scause == 13 && !VM_PTE_IS_READABLE(*pte))
+    return 0;
+  if(scause == 15 && !VM_PTE_IS_WRITABLE(*pte))
+    return 0;
+  if(scause != 12 && scause != 13 && scause != 15)
+    return 0;
+  uvm_tlb_flush_local_proc(p, va0);
+  return 1;
+}
+
 void
 trapinit(void)
 {
@@ -70,13 +91,18 @@ usertrap(void)
     syscall();
   } else if((which_dev = devintr()) != 0){
     // ok
+  } else if(r_scause() == 12 &&
+            rv_refresh_stale_tlb(p, 12, r_stval())) {
+    // stale TLB miss on newly mapped executable page
   } else if(r_scause() == 13 &&
-            vmfault(p->pagetable, r_stval(), 1) != 0) {
-    // load page fault on lazily-allocated page
+            (vmfault_proc(p, r_stval(), 1) != 0 ||
+             rv_refresh_stale_tlb(p, 13, r_stval()))) {
+    // load page fault on lazily-allocated page or stale TLB entry
   } else if(r_scause() == 15 &&
             (cow_alloc_proc(p, r_stval()) != 0 ||
-             vmfault_proc(p, r_stval(), 0) != 0)) {
-    // store page fault on COW or lazily-allocated page
+             vmfault_proc(p, r_stval(), 0) != 0 ||
+             rv_refresh_stale_tlb(p, 15, r_stval()))) {
+    // store page fault on COW, lazily-allocated page, or stale TLB entry
   } else {
     printf("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
     printf("            sepc=0x%lx stval=0x%lx\n", r_sepc(), r_stval());

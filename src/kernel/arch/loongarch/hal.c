@@ -64,12 +64,14 @@ hal_irq_mask_pending(int irq)
 void
 hal_irq_complete_on_hart(int hart, int irq, int reenable)
 {
-  (void)hart;
   if(irq <= 0 || irq >= 64)
     return;
   uint64 bit = 1UL << irq;
   apic_complete(bit);
-  extioi_complete(bit);
+  // EXTIOI COREISR is per-core; hal_irq_mask_pending() already cleared the
+  // claiming hart's COREISR in irq_dispatch(), so only clear local COREISR.
+  if(hart == cpuid())
+    extioi_complete(bit);
   if(reenable){
     apic_enable_irq(irq);
     extioi_enable_irq(irq);
@@ -222,11 +224,20 @@ hal_kva_to_bus_pa(void *kva)
 int
 hal_dev_quiesce_dma(void)
 {
+  // Stay strictly in static PCI ECAM config space (never dereference
+  // user-programmed BAR MMIO) to avoid machine errors on crashed drivers.
   for(uint dev = 0; dev < 32; dev++){
-    uint64 cfg = PCI_ECAM + ((uint64)dev << 15);
-    uint16 vendor = *(volatile uint16 *)(cfg + 0x00);
-    uint16 device = *(volatile uint16 *)(cfg + 0x02);
-    if(vendor == 0x1af4U && device == 0x1042U){
+    uint64 cfg0 = PCI_ECAM + ((uint64)dev << 15);
+    uint16 v0 = *(volatile uint16 *)(cfg0 + 0x00);
+    if(v0 == 0xffffU)
+      continue;
+    uchar htype = *(volatile uchar *)(cfg0 + 0x0e);
+    uint nfuncs = (htype & 0x80U) ? 8U : 1U;
+    for(uint fn = 0; fn < nfuncs; fn++){
+      uint64 cfg = cfg0 + ((uint64)fn << 12);
+      uint16 vendor = *(volatile uint16 *)(cfg + 0x00);
+      if(vendor != 0x1af4U)
+        continue;
       volatile uint16 *cmd = (volatile uint16 *)(cfg + 0x04);
       *cmd = (uint16)(*cmd & ~0x0004U);
       io_fence();
