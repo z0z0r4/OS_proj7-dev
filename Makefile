@@ -240,12 +240,22 @@ web:
 	done; \
 	if [ ! -d "web/node_modules" ]; then \
 		echo "[web] installing npm dependencies..."; \
-		npm --prefix web install --no-audit --no-fund; \
+		npm --prefix web ci --no-audit --no-fund 2>/dev/null || npm --prefix web install --no-audit --no-fund; \
 	fi; \
-	echo "[web] building frontend & server bundle..."; \
-	npm --prefix web run build; \
-	echo "[web] starting HN-xv6 Web Console at http://$(WEB_HOST):$(WEB_PORT) (ARCH=$(WEB_ARCH))"; \
-	HOST="$(WEB_HOST)" PORT="$(WEB_PORT)" ARCH="$(WEB_ARCH)" npm --prefix web start
+	NEED_BUILD=0; \
+	if [ ! -f "web/dist/index.html" ] || [ ! -f "web/dist-server/server/index.js" ]; then \
+		NEED_BUILD=1; \
+	elif [ -n "$$(find web/src web/server web/shared web/index.html web/vite.config.ts web/package.json -type f -newer web/dist-server/server/index.js 2>/dev/null | head -n 1)" ]; then \
+		NEED_BUILD=1; \
+	fi; \
+	if [ "$$NEED_BUILD" -eq 1 ]; then \
+		echo "[web] building frontend & server bundle..."; \
+		npm --prefix web run build; \
+	fi; \
+	DISPLAY_HOST="$(WEB_HOST)"; \
+	if [ "$$DISPLAY_HOST" = "0.0.0.0" ]; then DISPLAY_HOST="localhost"; fi; \
+	echo "[web] starting HN-xv6 Web Console -> http://$$DISPLAY_HOST:$(WEB_PORT) (bind $(WEB_HOST):$(WEB_PORT), ARCH=$(WEB_ARCH))"; \
+	exec env HOST="$(WEB_HOST)" PORT="$(WEB_PORT)" ARCH="$(WEB_ARCH)" node web/dist-server/server/index.js
 
 clean:
 	$(MAKE) -C $(XV6_DIR) ARCH=riscv clean

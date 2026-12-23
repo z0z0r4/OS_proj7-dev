@@ -28,19 +28,34 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 FROM toolchain AS dev
 
+# 在 dev 阶段集成 Node.js 22 LTS（支持 amd64 / arm64），保持 CI 使用的 toolchain 阶段零变化
+COPY --from=node:22-slim /usr/local/ /usr/local/
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
     gdb-multiarch \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && node -v && npm -v
 
 WORKDIR /xv6
 
-# 只复制运行所需内容；构建产物由 .dockerignore 排除
+# 只复制运行所需内容；构建产物与 web/node_modules 由 .dockerignore 排除
 COPY Makefile ./
 COPY src/ src/
 COPY tests/ tests/
 
 # 预构建：LoongArch64 与 RISC-V 双架构内核及 fs.img（产物隔离于 build/<arch>/，互不覆盖）。
-RUN make -C src ARCH=loongarch kernel/kernel fs.img \
-    && make -C src ARCH=riscv kernel/kernel fs.img
+RUN make -C src -j"$(nproc)" ARCH=loongarch kernel/kernel fs.img \
+    && make -C src -j"$(nproc)" ARCH=riscv kernel/kernel fs.img
+
+# 预安装并构建 Web 控制台（零内核污染，容器内一条命令即可启动浏览器访问）
+COPY web/package.json web/package-lock.json web/
+RUN npm --prefix web ci --no-audit --no-fund
+
+COPY web/ web/
+RUN npm --prefix web run build
+
+ENV WEB_HOST=0.0.0.0
+ENV WEB_PORT=4173
+EXPOSE 4173
 
 CMD ["bash"]
