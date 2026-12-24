@@ -607,7 +607,12 @@ static int
 bcache_exec_writes(struct bcache *bc, const struct bcache_write_run *ext_runs,
                    uint count, int is_flush, int *flushed_any)
 {
-  if(bc->io_fn != 0 || bc->pipe_cap < 0 || (!is_flush && count == 1)){
+  int single_run = !is_flush
+    ? (count == 1)
+    : (count <= BLK_MAX_IO_BLOCKS &&
+       bc->flush_list[count - 1]->blockno == bc->flush_list[0]->blockno + count - 1);
+
+  if(bc->io_fn != 0 || bc->pipe_cap < 0 || single_run){
     for(uint i = 0; i < count; ){
       uint64 start_blk;
       uint run;
