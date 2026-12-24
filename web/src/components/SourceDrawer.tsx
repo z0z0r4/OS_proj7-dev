@@ -41,7 +41,9 @@ export function SourceDrawer({ open, title, links, onClose }: SourceDrawerProps)
       .readSource(
         currentLink.path,
         currentLink.highlightStart,
-        currentLink.highlightEnd
+        currentLink.highlightEnd,
+        currentLink.anchor,
+        currentLink.spanLines
       )
       .then((res) => {
         if (!cancelled) {

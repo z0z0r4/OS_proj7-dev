@@ -883,49 +883,65 @@ export function VolumeExplorer({
             )}
           </div>
 
-          {editingPath && (
-            <div className="fs-editor-panel">
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                }}
-              >
-                <span
+          {editingPath && (() => {
+            const utf8Bytes = new TextEncoder().encode(editorContent).length;
+            const overLimit = utf8Bytes > 8192;
+            return (
+              <div className="fs-editor-panel">
+                <div
                   style={{
-                    fontFamily: 'var(--font-mono)',
-                    fontSize: 12,
-                    fontWeight: 700,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                    flexWrap: 'wrap',
                   }}
                 >
-                  文件编辑：{editingPath}
-                </span>
-                <div className="vol-actions">
-                  <button
-                    type="button"
-                    className="chip-btn primary"
-                    disabled={busy || savingFile}
-                    onClick={() => void handleSaveFile()}
+                  <span
+                    style={{
+                      fontFamily: 'var(--font-mono)',
+                      fontSize: 12,
+                      fontWeight: 700,
+                    }}
                   >
-                    {savingFile ? '写入中...' : '保存到实机 (cat + EOF)'}
-                  </button>
-                  <button
-                    type="button"
-                    className="chip-btn"
-                    onClick={() => setEditingPath(null)}
-                  >
-                    关闭
-                  </button>
+                    文件编辑：{editingPath}
+                  </span>
+                  <div className="vol-actions" style={{ alignItems: 'center' }}>
+                    <span
+                      style={{
+                        fontFamily: 'var(--font-mono)',
+                        fontSize: 10.5,
+                        color: overLimit ? 'var(--danger)' : 'var(--ink-muted)',
+                        fontWeight: overLimit ? 700 : 400,
+                      }}
+                    >
+                      {utf8Bytes} / 8192 B
+                    </span>
+                    <button
+                      type="button"
+                      className="chip-btn primary"
+                      disabled={busy || savingFile || overLimit}
+                      onClick={() => void handleSaveFile()}
+                    >
+                      {savingFile ? '写入中...' : '保存到实机 (cat + EOF)'}
+                    </button>
+                    <button
+                      type="button"
+                      className="chip-btn"
+                      onClick={() => setEditingPath(null)}
+                    >
+                      关闭
+                    </button>
+                  </div>
                 </div>
+                <textarea
+                  className="fs-textarea"
+                  value={editorContent}
+                  onChange={(e) => setEditorContent(e.target.value)}
+                />
               </div>
-              <textarea
-                className="fs-textarea"
-                value={editorContent}
-                onChange={(e) => setEditorContent(e.target.value)}
-              />
-            </div>
-          )}
+            );
+          })()}
         </div>
       </div>
     </>

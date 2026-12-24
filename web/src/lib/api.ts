@@ -157,10 +157,18 @@ export const consoleApi = {
       body: JSON.stringify({ test }),
     }),
 
-  readSource: (path: string, highlightStart?: number, highlightEnd?: number) => {
+  readSource: (
+    path: string,
+    highlightStart?: number,
+    highlightEnd?: number,
+    anchor?: string,
+    span?: number
+  ) => {
     const qs = new URLSearchParams({ path });
     if (highlightStart !== undefined) qs.set('highlightStart', String(highlightStart));
     if (highlightEnd !== undefined) qs.set('highlightEnd', String(highlightEnd));
+    if (anchor) qs.set('anchor', anchor);
+    if (span !== undefined) qs.set('span', String(span));
     return apiFetch<SourceResponse>(`/api/source?${qs.toString()}`);
   },
 };

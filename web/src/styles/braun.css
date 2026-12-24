@@ -769,11 +769,11 @@ textarea {
 
 .source-drawer-tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
   padding: 8px 12px;
   background: #20201d;
   border-bottom: 1px solid #2e2e2a;
-  overflow-x: auto;
 }
 
 .source-tab {

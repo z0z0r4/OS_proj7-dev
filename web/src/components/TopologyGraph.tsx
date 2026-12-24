@@ -544,7 +544,7 @@ export function TopologyGraph({
           'Badge: FAT32',
           highlightedEdges.has('fat32d-virtio') ? 'orange' : 'neutral'
         )}
-        {pillBadge(804, 326, 86, 'CAP_N RX ↑', 'emerald')}
+        {pillBadge(804, 326, 98, 'CAP_N RX/TX ↑', 'emerald')}
         {pillBadge(
           218,
           432,
@@ -763,7 +763,7 @@ export function TopologyGraph({
             接收端点 CAP_VFSD
           </text>
           <text x={169} y={170} fontSize={10.5} fill="#585751">
-            统一 FD 表 · 内存管道 · 挂载表 (支持自动重挂恢复) · vnode 缓存 · 抽象 ELF 流装载
+            统一 FD 表 · 管道 · 挂载表 (自动重挂) · AsyncCall 非阻塞后端 · vnode 缓存 · ELF 流装载
           </text>
         </g>
 
@@ -963,7 +963,7 @@ export function TopologyGraph({
             终端行规程 (零硬件特权)
           </text>
           <text x={707} y={289} fontSize={10} fill="#7D7B73">
-            通过 CAP_N 上报输入
+            CAP_N 异步收发通知
           </text>
         </g>
 
@@ -1099,7 +1099,7 @@ export function TopologyGraph({
             16550A 串口独占驱动
           </text>
           <text x={707} y={408} fontFamily="var(--font-mono)" fontSize={10} fill="#7D7B73">
-            RX-only UART0_IRQ
+            RX/TX 中断 · 4K TX 缓冲
           </text>
         </g>
 

@@ -271,7 +271,7 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(
               className="keycap"
               disabled={!ready || busy}
               onClick={onQuickSvcRecover}
-              title="实机执行 svcrecovertest 全 7 服务 15 次崩溃恢复回归"
+              title="实机执行 svcrecovertest 全 7 服务崩溃恢复与并发故障回归"
             >
               svcrecovertest
             </button>
