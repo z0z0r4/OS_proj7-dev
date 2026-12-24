@@ -261,6 +261,7 @@ sys_dvmmap(void)
     return (uint64)-1;
   uint64 npages = map_sz / PGSIZE;
 
+  acquire(&p->mm_lock);
   int slot = -1;
   for(int i = 0; i < NDEVMAP; i++){
     if(!p->devmaps[i].valid){
@@ -268,15 +269,21 @@ sys_dvmmap(void)
       break;
     }
   }
-  if(slot < 0)
+  if(slot < 0){
+    release(&p->mm_lock);
     return (uint64)-1;
+  }
 
   uint64 va_base = 0;
-  if(devmap_alloc_va(p, map_sz, &va_base) < 0)
+  if(devmap_alloc_va(p, map_sz, &va_base) < 0){
+    release(&p->mm_lock);
     return (uint64)-1;
+  }
 
-  if(uvmmap_dev(p->pagetable, va_base, pa_base, map_sz) < 0)
+  if(uvmmap_dev(p->pagetable, va_base, pa_base, map_sz) < 0){
+    release(&p->mm_lock);
     return (uint64)-1;
+  }
 
   p->devmaps[slot].va = va_base;
   p->devmaps[slot].pa = pa_base;
@@ -284,6 +291,7 @@ sys_dvmmap(void)
   p->devmaps[slot].off = off;
   p->devmaps[slot].size = size;
   p->devmaps[slot].valid = 1;
+  release(&p->mm_lock);
 
   return va_base + off;
 }
@@ -305,6 +313,7 @@ sys_dvmunmap(void)
   uint64 npages = PGROUNDUP(off + size) / PGSIZE;
 
   struct proc *p = myproc();
+  acquire(&p->mm_lock);
   for(int i = 0; i < NDEVMAP; i++){
     struct devmap *dm = &p->devmaps[i];
     if(!dm->valid)
@@ -314,9 +323,11 @@ sys_dvmunmap(void)
         (off == 0 && size == dm->npages * PGSIZE))){
       uvmunmap(p->pagetable, dm->va, dm->npages, 0);
       memset(dm, 0, sizeof(*dm));
+      release(&p->mm_lock);
       return 0;
     }
   }
+  release(&p->mm_lock);
 
   return (uint64)-1;
 }

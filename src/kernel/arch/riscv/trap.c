@@ -23,17 +23,24 @@ rv_refresh_stale_tlb(struct proc *p, uint64 scause, uint64 stval)
 {
   if(p == 0 || stval >= DEV_MMIO_TOP)
     return 0;
-  uint64 va0 = PGROUNDDOWN(stval);
-  pte_t *pte = walk(p->pagetable, va0, 0);
-  if(pte == 0 || (*pte & (PTE_V | PTE_U)) != (PTE_V | PTE_U))
-    return 0;
-  if(scause == 12 && !VM_PTE_IS_EXEC(*pte))
-    return 0;
-  if(scause == 13 && !VM_PTE_IS_READABLE(*pte))
-    return 0;
-  if(scause == 15 && !VM_PTE_IS_WRITABLE(*pte))
-    return 0;
   if(scause != 12 && scause != 13 && scause != 15)
+    return 0;
+  uint64 va0 = PGROUNDDOWN(stval);
+  int ok = 0;
+  acquire(&p->mm_lock);
+  if(p->pagetable != 0){
+    pte_t *pte = walk(p->pagetable, va0, 0);
+    if(pte != 0 && (*pte & (PTE_V | PTE_U)) == (PTE_V | PTE_U)){
+      if(scause == 12)
+        ok = VM_PTE_IS_EXEC(*pte) != 0;
+      else if(scause == 13)
+        ok = VM_PTE_IS_READABLE(*pte) != 0;
+      else
+        ok = VM_PTE_IS_WRITABLE(*pte) != 0;
+    }
+  }
+  release(&p->mm_lock);
+  if(!ok)
     return 0;
   uvm_tlb_flush_local_proc(p, va0);
   return 1;

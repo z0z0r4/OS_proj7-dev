@@ -53,18 +53,25 @@ la_refresh_stale_tlb(struct proc *p, uint32 ecode, uint64 badv)
 {
   if(p == 0 || badv >= DEV_MMIO_TOP)
     return 0;
-  uint64 va0 = PGROUNDDOWN(badv);
-  pte_t *pte = walk(p->pagetable, va0, 0);
-  if(pte == 0 || (*pte & (PTE_V | PTE_P | PTE_U)) != (PTE_V | PTE_P | PTE_U))
-    return 0;
-  if(ecode == LA_ECODE_PIL && !VM_PTE_IS_READABLE(*pte))
-    return 0;
-  if((ecode == LA_ECODE_PIS || ecode == LA_ECODE_PME) && !VM_PTE_IS_WRITABLE(*pte))
-    return 0;
-  if(ecode == LA_ECODE_PIF && !VM_PTE_IS_EXEC(*pte))
-    return 0;
   if(ecode != LA_ECODE_PIL && ecode != LA_ECODE_PIS &&
      ecode != LA_ECODE_PME && ecode != LA_ECODE_PIF)
+    return 0;
+  uint64 va0 = PGROUNDDOWN(badv);
+  int ok = 0;
+  acquire(&p->mm_lock);
+  if(p->pagetable != 0){
+    pte_t *pte = walk(p->pagetable, va0, 0);
+    if(pte != 0 && (*pte & (PTE_V | PTE_P | PTE_U)) == (PTE_V | PTE_P | PTE_U)){
+      if(ecode == LA_ECODE_PIL)
+        ok = VM_PTE_IS_READABLE(*pte) != 0;
+      else if(ecode == LA_ECODE_PIS || ecode == LA_ECODE_PME)
+        ok = VM_PTE_IS_WRITABLE(*pte) != 0;
+      else
+        ok = VM_PTE_IS_EXEC(*pte) != 0;
+    }
+  }
+  release(&p->mm_lock);
+  if(!ok)
     return 0;
   uvm_tlb_flush_local_proc(p, va0);
   return 1;

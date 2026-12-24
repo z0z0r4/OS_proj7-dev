@@ -207,8 +207,11 @@ sys_pmem_alloc(void)
   if(pmem_check_perm(p) < 0)
     return (uint64)-1;
 
-  int slot = -1;
   uint64 used_pages = pmem_quarantine_count(p);
+  uint64 bus_pas[PMEM_MAX_PAGES];
+
+  acquire(&p->mm_lock);
+  int slot = -1;
   for(int i = 0; i < NPMEM; i++){
     if(p->pmem_maps[i].valid){
       used_pages += p->pmem_maps[i].npages;
@@ -216,42 +219,52 @@ sys_pmem_alloc(void)
       slot = i;
     }
   }
-  if(slot < 0 || used_pages + npages > PMEM_MAX_PAGES)
+  if(slot < 0 || used_pages + npages > PMEM_MAX_PAGES){
+    release(&p->mm_lock);
     return (uint64)-1;
+  }
 
   uint64 map_sz = npages * PGSIZE;
   uint64 va_base = 0;
-  if(pmem_alloc_va(p, map_sz, &va_base) < 0)
+  if(pmem_alloc_va(p, map_sz, &va_base) < 0){
+    release(&p->mm_lock);
     return (uint64)-1;
+  }
 
   uint64 mapped = 0;
   for(uint64 i = 0; i < npages; i++){
     void *mem = kalloc();
     if(mem == 0)
-      goto fail;
+      goto fail_locked;
     memset(mem, 0, PGSIZE);
 
     uint64 bus_pa = hal_kva_to_bus_pa(mem);
     if(uvmmap_dma_page(p->pagetable, va_base + i * PGSIZE, bus_pa) < 0){
       kfree(mem);
-      goto fail;
+      goto fail_locked;
     }
+    bus_pas[i] = bus_pa;
     mapped++;
-
-    if(copyout(p->pagetable, pas_out + i * sizeof(uint64),
-               (char *)&bus_pa, sizeof(uint64)) < 0){
-      goto fail;
-    }
   }
 
   p->pmem_maps[slot].va = va_base;
   p->pmem_maps[slot].npages = npages;
   p->pmem_maps[slot].valid = 1;
+  release(&p->mm_lock);
+
+  if(copyout(p->pagetable, pas_out, (char *)bus_pas, pas_bytes) < 0){
+    acquire(&p->mm_lock);
+    uvmunmap(p->pagetable, va_base, npages, 1);
+    memset(&p->pmem_maps[slot], 0, sizeof(p->pmem_maps[slot]));
+    release(&p->mm_lock);
+    return (uint64)-1;
+  }
   return va_base;
 
-fail:
+fail_locked:
   if(mapped > 0)
     uvmunmap(p->pagetable, va_base, mapped, 1);
+  release(&p->mm_lock);
   return (uint64)-1;
 }
 
@@ -287,14 +300,16 @@ sys_pmem_free(void)
   // active DMA mapping; if other DMA mappings remain live, defer freeing
   // these pages into the process's bounded quarantine until DMA is quiesced.
   int do_free = 0;
-  if(other_valid == 0){
+  if(other_valid == 0)
     do_free = (hal_dev_quiesce_dma() == 0) ? 1 : 0;
-  } else {
-    pmem_quarantine_record(p, p->pagetable, pm->va, pm->npages);
-  }
 
+  acquire(&p->mm_lock);
+  if(other_valid != 0)
+    pmem_quarantine_record(p, p->pagetable, pm->va, pm->npages);
   uvmunmap(p->pagetable, pm->va, pm->npages, do_free);
   memset(pm, 0, sizeof(*pm));
+  release(&p->mm_lock);
+
   if(other_valid == 0 && do_free)
     pmem_quarantine_drain(p, 1);
   return 0;
