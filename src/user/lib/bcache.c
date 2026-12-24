@@ -510,47 +510,147 @@ bcache_pipe_reap(int pipe_cap, struct ipc_async_done *done, int max_n)
   }
 }
 
-static int
-bcache_flush_pipelined(struct bcache *bc, uint n, int *flushed_any_io)
+static void
+bcache_apply_write_run_coherency(struct bcache *bc, uint64 blk, uint run,
+                                 const uchar *payload, int ok)
 {
+  if(!ok){
+    for(uint k = 0; k < run; k++){
+      struct bbuf *b = find_resident(bc, blk + k);
+      if(b != 0){
+        b->valid = 0;
+        b->dirty = 0;
+        if(b->refcnt == 0){
+          hash_remove(bc, b);
+          list_unlink(b);
+          list_insert_tail(&bc->head, b);
+        }
+      }
+    }
+    return;
+  }
+
+  for(uint k = 0; k < run; k++){
+    struct bbuf *b = find_resident(bc, blk + k);
+    if(b != 0){
+      memmove(b->data, payload + (uint64)k * BLK_BSIZE, BLK_BSIZE);
+      b->valid = 1;
+      b->dirty = 0;
+    }
+  }
+}
+
+static void
+bcache_prepare_write_run(struct bcache *bc, const struct bcache_write_run *ext_runs,
+                         int is_flush, uint next, uint count, uint slot_idx,
+                         uint64 *blk_out, uint *run_out, uchar **payload_out)
+{
+  if(!is_flush){
+    *blk_out = ext_runs[next].start_blk;
+    *run_out = ext_runs[next].nblocks;
+    *payload_out = (uchar *)ext_runs[next].src;
+    return;
+  }
+
+  uint64 start_blk = bc->flush_list[next]->blockno;
+  uint run = 1;
+  while(next + run < count && run < BLK_MAX_IO_BLOCKS &&
+        bc->flush_list[next + run]->blockno == start_blk + run)
+    run++;
+
+  uchar *payload;
+  if(run == 1){
+    payload = bc->flush_list[next]->data;
+  } else {
+    payload = bc->io_stage[slot_idx];
+    for(uint k = 0; k < run; k++)
+      memmove(payload + k * BLK_BSIZE,
+              bc->flush_list[next + k]->data, BLK_BSIZE);
+  }
+  *blk_out = start_blk;
+  *run_out = run;
+  *payload_out = payload;
+}
+
+static void
+bcache_complete_write_run(struct bcache *bc, const struct bcache_write_run *ext_runs,
+                          int is_flush, uint idx, uint run, int ok,
+                          int is_async, int *flushed_any)
+{
+  if(!is_flush){
+    const struct bcache_write_run *r = &ext_runs[idx];
+    bcache_apply_write_run_coherency(bc, r->start_blk, r->nblocks, r->src, ok);
+    if(!ok)
+      return;
+  } else {
+    // On error, keep dirty buffers valid so unflushed RAM state is never
+    // overwritten with stale disk contents.
+    if(!ok)
+      return;
+    for(uint k = 0; k < run; k++){
+      bc->flush_list[idx + k]->valid = 1;
+      bc->flush_list[idx + k]->dirty = 0;
+    }
+    if(flushed_any)
+      *flushed_any = 1;
+  }
+
+  bc->writes += run;
+  if(is_async){
+    bc->async_pipe_writes++;
+    if(run > 1)
+      bc->batch_ios++;
+  }
+}
+
+static int
+bcache_exec_writes(struct bcache *bc, const struct bcache_write_run *ext_runs,
+                   uint count, int is_flush, int *flushed_any)
+{
+  if(bc->io_fn != 0 || bc->pipe_cap < 0 || (!is_flush && count == 1)){
+    for(uint i = 0; i < count; ){
+      uint64 start_blk;
+      uint run;
+      uchar *payload;
+      bcache_prepare_write_run(bc, ext_runs, is_flush, i, count, 0,
+                               &start_blk, &run, &payload);
+      int ok = (bcache_do_io_batch(bc, start_blk, run, payload, 1) == 0);
+      bcache_complete_write_run(bc, ext_runs, is_flush, i, run, ok, 0, flushed_any);
+      if(!ok)
+        return -1;
+      i += is_flush ? run : 1;
+    }
+    return 0;
+  }
+
   struct {
     int    active;
-    uint   first_idx;
+    uint   idx;
     uint   run;
     uint32 nbytes;
   } slots[BCACHE_PIPE_SLOTS];
   memset(slots, 0, sizeof(slots));
 
   struct ipc_async_done done[BCACHE_PIPE_SLOTS];
-  uint next_i = 0;
+  uint next = 0;
   uint inflight = 0;
   int had_err = 0;
 
-  while((next_i < n && !had_err) || inflight > 0){
-    while(next_i < n && !had_err && inflight < BCACHE_PIPE_SLOTS){
+  while((next < count && !had_err) || inflight > 0){
+    while(next < count && !had_err && inflight < BCACHE_PIPE_SLOTS){
       uint s = 0;
       while(s < BCACHE_PIPE_SLOTS && slots[s].active)
         s++;
       if(s >= BCACHE_PIPE_SLOTS)
         break;
 
-      uint run = 1;
-      uint64 start_blk = bc->flush_list[next_i]->blockno;
-      while(next_i + run < n && run < BLK_MAX_IO_BLOCKS &&
-            bc->flush_list[next_i + run]->blockno == start_blk + run)
-        run++;
-
+      uint64 start_blk;
+      uint run;
       uchar *payload;
-      if(run == 1){
-        payload = bc->flush_list[next_i]->data;
-      } else {
-        payload = bc->io_stage[s];
-        for(uint k = 0; k < run; k++)
-          memmove(payload + k * BLK_BSIZE,
-                  bc->flush_list[next_i + k]->data, BLK_BSIZE);
-      }
-
+      bcache_prepare_write_run(bc, ext_runs, is_flush, next, count, s,
+                               &start_blk, &run, &payload);
       uint32 nbytes = (uint32)(run * BLK_BSIZE);
+
       struct ipc_request_msg req;
       struct ipc_grant g;
       memset(&req, 0, sizeof(req));
@@ -564,11 +664,11 @@ bcache_flush_pipelined(struct bcache *bc, uint n, int *flushed_any_io)
       int rc = ipc_acall(bc->blk_cap, bc->pipe_cap, (uint64)(s + 1), &req, &g, 1);
       if(rc == EIPC_OK){
         slots[s].active = 1;
-        slots[s].first_idx = next_i;
+        slots[s].idx = next;
         slots[s].run = run;
         slots[s].nbytes = nbytes;
         inflight++;
-        next_i += run;
+        next += is_flush ? run : 1;
       } else if(rc == EIPC_BUSY && inflight > 0){
         break;
       } else {
@@ -589,27 +689,16 @@ bcache_flush_pipelined(struct bcache *bc, uint n, int *flushed_any_io)
       uint s = (done[d].cookie > 0) ? (uint)(done[d].cookie - 1) : BCACHE_PIPE_SLOTS;
       if(s >= BCACHE_PIPE_SLOTS || !slots[s].active)
         continue;
-      uint first_idx = slots[s].first_idx;
+      uint idx = slots[s].idx;
       uint run = slots[s].run;
       uint32 nbytes = slots[s].nbytes;
       slots[s].active = 0;
       inflight--;
 
-      if(done[d].ipc_ret != EIPC_OK || done[d].reply.status != (int)nbytes){
-        // Keep dirty buffers valid so unflushed RAM state is never overwritten
-        // with stale disk contents; callers mark faulted and invalidate on reset.
+      int ok = (done[d].ipc_ret == EIPC_OK && done[d].reply.status == (int)nbytes);
+      bcache_complete_write_run(bc, ext_runs, is_flush, idx, run, ok, 1, flushed_any);
+      if(!ok)
         had_err = 1;
-      } else {
-        for(uint k = 0; k < run; k++){
-          bc->flush_list[first_idx + k]->valid = 1;
-          bc->flush_list[first_idx + k]->dirty = 0;
-        }
-        bc->writes += run;
-        bc->async_pipe_writes++;
-        if(run > 1)
-          bc->batch_ios++;
-        *flushed_any_io = 1;
-      }
     }
   }
 
@@ -644,78 +733,13 @@ bcache_flush(struct bcache *bc)
       bc->flush_list[j] = key;
     }
 
-    if(bc->io_fn == 0 && bc->pipe_cap >= 0){
-      if(bcache_flush_pipelined(bc, n, &flushed_any) < 0)
-        return -1;
-      continue;
-    }
-
-    for(uint i = 0; i < n; ){
-      uint run = 1;
-      uint64 start_blk = bc->flush_list[i]->blockno;
-      while(i + run < n && run < BLK_MAX_IO_BLOCKS &&
-            bc->flush_list[i + run]->blockno == start_blk + run)
-        run++;
-
-      int rc;
-      if(run == 1){
-        rc = bcache_do_io(bc, start_blk, bc->flush_list[i]->data, 1);
-      } else {
-        for(uint k = 0; k < run; k++)
-          memmove(bc->io_stage[0] + k * BLK_BSIZE,
-                  bc->flush_list[i + k]->data, BLK_BSIZE);
-        rc = bcache_do_io_batch(bc, start_blk, run, bc->io_stage[0], 1);
-      }
-
-      if(rc < 0){
-        // Keep dirty buffers valid so unflushed RAM state is never overwritten
-        // with stale disk contents; callers mark faulted and invalidate on reset.
-        return -1;
-      }
-
-      for(uint k = 0; k < run; k++){
-        bc->flush_list[i + k]->valid = 1;
-        bc->flush_list[i + k]->dirty = 0;
-      }
-      bc->writes += run;
-      flushed_any = 1;
-      i += run;
-    }
+    if(bcache_exec_writes(bc, 0, n, 1, &flushed_any) < 0)
+      return -1;
   }
 
   if(flushed_any)
     bc->flushes++;
   return 0;
-}
-
-static void
-bcache_apply_write_run_coherency(struct bcache *bc, uint64 blk, uint run,
-                                 const uchar *payload, int ok)
-{
-  if(!ok){
-    for(uint k = 0; k < run; k++){
-      struct bbuf *b = find_resident(bc, blk + k);
-      if(b != 0){
-        b->valid = 0;
-        b->dirty = 0;
-        if(b->refcnt == 0){
-          hash_remove(bc, b);
-          list_unlink(b);
-          list_insert_tail(&bc->head, b);
-        }
-      }
-    }
-    return;
-  }
-
-  for(uint k = 0; k < run; k++){
-    struct bbuf *b = find_resident(bc, blk + k);
-    if(b != 0){
-      memmove(b->data, payload + (uint64)k * BLK_BSIZE, BLK_BSIZE);
-      b->valid = 1;
-      b->dirty = 0;
-    }
-  }
 }
 
 int
@@ -733,99 +757,7 @@ bcache_write_runs(struct bcache *bc, const struct bcache_write_run *runs,
       return -1;
   }
 
-  if(bc->io_fn != 0 || bc->pipe_cap < 0 || nruns == 1){
-    for(uint i = 0; i < nruns; i++){
-      uint64 blk = runs[i].start_blk;
-      uint run = runs[i].nblocks;
-      uchar *payload = (uchar *)runs[i].src;
-      if(bcache_do_io_batch(bc, blk, run, payload, 1) < 0){
-        bcache_apply_write_run_coherency(bc, blk, run, payload, 0);
-        return -1;
-      }
-      bcache_apply_write_run_coherency(bc, blk, run, payload, 1);
-      bc->writes += run;
-    }
-    return 0;
-  }
-
-  struct {
-    int    active;
-    uint   run_idx;
-    uint32 nbytes;
-  } slots[BCACHE_PIPE_SLOTS];
-  memset(slots, 0, sizeof(slots));
-
-  struct ipc_async_done done[BCACHE_PIPE_SLOTS];
-  uint next_r = 0;
-  uint inflight = 0;
-  int had_err = 0;
-
-  while((next_r < nruns && !had_err) || inflight > 0){
-    while(next_r < nruns && !had_err && inflight < BCACHE_PIPE_SLOTS){
-      uint s = 0;
-      while(s < BCACHE_PIPE_SLOTS && slots[s].active)
-        s++;
-      if(s >= BCACHE_PIPE_SLOTS)
-        break;
-
-      const struct bcache_write_run *r = &runs[next_r];
-      uint32 nbytes = (uint32)(r->nblocks * BLK_BSIZE);
-      struct ipc_request_msg req;
-      struct ipc_grant g;
-      memset(&req, 0, sizeof(req));
-      req.tag = BLK_OP_WRITE;
-      req.data[0] = r->start_blk;
-      req.data[1] = r->nblocks;
-      g.va = (uint64)r->src;
-      g.len = nbytes;
-      g.flags = IPC_GRANT_R;
-
-      int rc = ipc_acall(bc->blk_cap, bc->pipe_cap, (uint64)(s + 1), &req, &g, 1);
-      if(rc == EIPC_OK){
-        slots[s].active = 1;
-        slots[s].run_idx = next_r;
-        slots[s].nbytes = nbytes;
-        inflight++;
-        next_r++;
-      } else if(rc == EIPC_BUSY && inflight > 0){
-        break;
-      } else {
-        had_err = 1;
-        break;
-      }
-    }
-
-    if(inflight == 0)
-      break;
-
-    int nr = bcache_pipe_reap(bc->pipe_cap, done, (int)BCACHE_PIPE_SLOTS);
-    if(nr <= 0){
-      had_err = 1;
-      break;
-    }
-    for(int d = 0; d < nr; d++){
-      uint s = (done[d].cookie > 0) ? (uint)(done[d].cookie - 1) : BCACHE_PIPE_SLOTS;
-      if(s >= BCACHE_PIPE_SLOTS || !slots[s].active)
-        continue;
-      const struct bcache_write_run *r = &runs[slots[s].run_idx];
-      uint32 nbytes = slots[s].nbytes;
-      slots[s].active = 0;
-      inflight--;
-
-      if(done[d].ipc_ret != EIPC_OK || done[d].reply.status != (int)nbytes){
-        bcache_apply_write_run_coherency(bc, r->start_blk, r->nblocks, r->src, 0);
-        had_err = 1;
-      } else {
-        bcache_apply_write_run_coherency(bc, r->start_blk, r->nblocks, r->src, 1);
-        bc->writes += r->nblocks;
-        bc->async_pipe_writes++;
-        if(r->nblocks > 1)
-          bc->batch_ios++;
-      }
-    }
-  }
-
-  return had_err ? -1 : 0;
+  return bcache_exec_writes(bc, runs, nruns, 0, 0);
 }
 
 int

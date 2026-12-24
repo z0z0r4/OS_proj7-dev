@@ -302,22 +302,30 @@ dispatch_fsck(struct fs_server *srv, const struct ipc_request_msg *req)
   reply_status(srv, req->rcvid, rc);
 }
 
+static int
+check_io_args(const struct ipc_request_msg *req, uint16 need_flag,
+              uint *off_out, uint *n_out)
+{
+  if(req->data[1] > 0xffffffffULL || req->data[2] > 0x7fffffffULL)
+    return FS_ERR_INVAL;
+  uint n = (uint)req->data[2];
+  if(n > 0 && ((req->grant_flags[0] & need_flag) == 0 || req->grant_len[0] < n))
+    return FS_ERR_INVAL;
+  *off_out = (uint)req->data[1];
+  *n_out = n;
+  return FS_OK;
+}
+
 static void
 dispatch_read(struct fs_server *srv, const struct ipc_request_msg *req)
 {
-  if(req->data[1] > 0xffffffffULL || req->data[2] > 0x7fffffffULL){
-    reply_status(srv, req->rcvid, FS_ERR_INVAL);
-    return;
-  }
-  uint off = (uint)req->data[1];
-  uint tot = 0;
-  uint n = (uint)req->data[2];
-  if(n > 0 && ((req->grant_flags[0] & IPC_GRANT_W) == 0 || req->grant_len[0] < n)){
-    reply_status(srv, req->rcvid, FS_ERR_INVAL);
-    return;
-  }
+  uint off = 0, tot = 0, n = 0;
   if(srv->ops->read == 0){
     reply_status(srv, req->rcvid, FS_ERR_NOSYS);
+    return;
+  }
+  if(check_io_args(req, IPC_GRANT_W, &off, &n) != FS_OK){
+    reply_status(srv, req->rcvid, FS_ERR_INVAL);
     return;
   }
 
@@ -347,18 +355,13 @@ dispatch_read(struct fs_server *srv, const struct ipc_request_msg *req)
 static void
 dispatch_readdir(struct fs_server *srv, const struct ipc_request_msg *req)
 {
-  if(req->data[1] > 0xffffffffULL || req->data[2] > 0x7fffffffULL){
-    reply_status(srv, req->rcvid, FS_ERR_INVAL);
-    return;
-  }
-  uint off = (uint)req->data[1];
-  uint n = (uint)req->data[2];
-  if(n > 0 && ((req->grant_flags[0] & IPC_GRANT_W) == 0 || req->grant_len[0] < n)){
-    reply_status(srv, req->rcvid, FS_ERR_INVAL);
-    return;
-  }
+  uint off = 0, n = 0;
   if(srv->ops->readdir == 0){
     reply_status(srv, req->rcvid, FS_ERR_NOSYS);
+    return;
+  }
+  if(check_io_args(req, IPC_GRANT_W, &off, &n) != FS_OK){
+    reply_status(srv, req->rcvid, FS_ERR_INVAL);
     return;
   }
   int rc = srv->ops->readdir(srv->ctx, req->rcvid, req->data[0], &off, n);
@@ -371,17 +374,12 @@ dispatch_readdir(struct fs_server *srv, const struct ipc_request_msg *req)
 static void
 dispatch_write(struct fs_server *srv, const struct ipc_request_msg *req)
 {
+  uint off = 0, n = 0;
   if(srv->ops->write == 0){
     reply_status(srv, req->rcvid, FS_ERR_NOSYS);
     return;
   }
-  if(req->data[1] > 0xffffffffULL || req->data[2] > 0x7fffffffULL){
-    reply_status(srv, req->rcvid, FS_ERR_INVAL);
-    return;
-  }
-  uint off = (uint)req->data[1];
-  uint n = (uint)req->data[2];
-  if(n > 0 && ((req->grant_flags[0] & IPC_GRANT_R) == 0 || req->grant_len[0] < n)){
+  if(check_io_args(req, IPC_GRANT_R, &off, &n) != FS_OK){
     reply_status(srv, req->rcvid, FS_ERR_INVAL);
     return;
   }

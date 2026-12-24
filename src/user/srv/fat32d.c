@@ -396,31 +396,25 @@ fn_get_entry(const struct fat32_dirent *de, uint64 entry_off, int pin,
 // ---- FAT chain & directory entry disk I/O ----
 
 static int
-fat32_read_fat(uint clus, uint *val)
-{
-  uchar buf[4];
-  if(clus < 2 || clus > fat32fs.nclus + 1)
-    return -1;
-  if(bcache_read_bytes(&bc, fat32_fat_offset(0, clus), buf, sizeof(buf)) !=
-     (int)sizeof(buf))
-    return -1;
-  *val = fat32_get32(buf) & FAT32_MASK;
-  return 0;
-}
-
-static int
-fat32_read_fat_try(uint clus, uint *val)
+fat32_read_fat_opt(uint clus, int nonblock, uint *val)
 {
   if(clus < 2 || clus > fat32fs.nclus + 1)
     return FS_ERR_IO;
   uint64 foff = fat32_fat_offset(0, clus);
   int st = 0;
-  struct bbuf *bp = bcache_try_read(&bc, foff / BLK_BSIZE, &st);
+  struct bbuf *bp = nonblock ? bcache_try_read(&bc, foff / BLK_BSIZE, &st)
+                             : bcache_read(&bc, foff / BLK_BSIZE);
   if(bp == 0)
-    return (st > 0) ? FS_ERR_AGAIN : FS_ERR_IO;
+    return (nonblock && st > 0) ? FS_ERR_AGAIN : FS_ERR_IO;
   *val = fat32_get32(bp->data + (foff % BLK_BSIZE)) & FAT32_MASK;
   bcache_relse(&bc, bp);
   return FS_OK;
+}
+
+static int
+fat32_read_fat(uint clus, uint *val)
+{
+  return (fat32_read_fat_opt(clus, 0, val) == FS_OK) ? 0 : -1;
 }
 
 static int
@@ -700,7 +694,8 @@ fat32_free_chain(uint first)
 
 static int
 fat32_cluster_at_opt(struct fat32_node *fn, uint index, int alloc,
-                     int zero_data, uint *clus_out, int *allocated_out)
+                     int zero_data, int nonblock, uint *clus_out,
+                     int *allocated_out)
 {
   *clus_out = 0;
   uint clus, cur, hops = 0;
@@ -720,8 +715,9 @@ fat32_cluster_at_opt(struct fat32_node *fn, uint index, int alloc,
     if(++hops > fat32fs.nclus)
       return FS_ERR_IO;
     uint next = 0;
-    if(fat32_read_fat(clus, &next) < 0)
-      return FS_ERR_IO;
+    int frc = fat32_read_fat_opt(clus, nonblock, &next);
+    if(frc != FS_OK)
+      return frc;
     if(fat32_is_eoc(next)){
       if(!alloc)
         return FS_OK;
@@ -737,6 +733,8 @@ fat32_cluster_at_opt(struct fat32_node *fn, uint index, int alloc,
     }
     clus = next;
     cur++;
+    fn->cache_clus_idx = cur;
+    fn->cache_clus_no = clus;
   }
 
   fn->cache_clus_idx = cur;
@@ -748,47 +746,7 @@ fat32_cluster_at_opt(struct fat32_node *fn, uint index, int alloc,
 static int
 fat32_cluster_at(struct fat32_node *fn, uint index, int alloc, uint *clus_out)
 {
-  return fat32_cluster_at_opt(fn, index, alloc, 1, clus_out, 0);
-}
-
-static int
-fat32_cluster_at_try(struct fat32_node *fn, uint index, uint *clus_out)
-{
-  *clus_out = 0;
-  uint clus, cur, hops = 0;
-  if(fn->cache_clus_no >= 2 && fn->cache_clus_idx <= index){
-    clus = fn->cache_clus_no;
-    cur = fn->cache_clus_idx;
-  } else {
-    clus = fn->first_clus;
-    cur = 0;
-  }
-  if(clus == 0)
-    return FS_OK;
-  if(clus < 2 || clus > fat32fs.nclus + 1)
-    return FS_ERR_IO;
-
-  while(cur < index){
-    if(++hops > fat32fs.nclus)
-      return FS_ERR_IO;
-    uint next = 0;
-    int frc = fat32_read_fat_try(clus, &next);
-    if(frc != FS_OK)
-      return frc;
-    if(fat32_is_eoc(next))
-      return FS_OK;
-    if(next < 2 || next > fat32fs.nclus + 1)
-      return FS_ERR_IO;
-    clus = next;
-    cur++;
-    fn->cache_clus_idx = cur;
-    fn->cache_clus_no = clus;
-  }
-
-  fn->cache_clus_idx = cur;
-  fn->cache_clus_no = clus;
-  *clus_out = clus;
-  return FS_OK;
+  return fat32_cluster_at_opt(fn, index, alloc, 1, 0, clus_out, 0);
 }
 
 static int
@@ -2522,7 +2480,8 @@ fat32_op_read(void *ctx, uint64 rcvid, uint64 inum,
 
   while(tot < end_tot){
     uint clus = 0;
-    int crc = fat32_cluster_at_try(fn, off / fat32fs.cluster_size, &clus);
+    int crc = fat32_cluster_at_opt(fn, off / fat32fs.cluster_size, 0,
+                                   1, 1, &clus, 0);
     if(crc != FS_OK){
       *off_io = off;
       *tot_io = tot;
@@ -2629,7 +2588,7 @@ fat32_op_write(void *ctx, uint64 rcvid, uint64 inum, uint off, uint n)
     }
     uint clus = 0;
     int crc = fat32_cluster_at_opt(fn, off / fat32fs.cluster_size, 1,
-                                   full_clus ? 0 : 1, &clus, &allocated);
+                                   full_clus ? 0 : 1, 0, &clus, &allocated);
     if(crc != FS_OK){
       err = crc;
       break;
