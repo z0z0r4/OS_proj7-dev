@@ -35,6 +35,7 @@ python3 "$ROOT_DIR/tests/runner/run_qemu_case.py" \
   --expect "[15/15] testing capability name table & fork/exec inheritance... OK" \
   --expect "[16/16] testing AsyncCall (ipc_acall/ipc_areap) & grant safety... OK" \
   --expect "=== ALL IPC TESTS PASSED! ===" \
+  --expect "fdtest: ASYNC_VFS_CONCURRENCY_OK=81920" \
   --expect "ALL FDTESTS PASSED [TOKEN:FD_CENTRAL_VFSD_OK_9481]" \
   --expect "constest: ASYNC_TX_OK=6000" \
   --expect "constest: ALL_OK" \

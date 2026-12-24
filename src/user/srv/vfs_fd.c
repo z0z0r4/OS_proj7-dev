@@ -565,6 +565,8 @@ handle_hook_exit(const struct ipc_request_msg *req)
 
   int pid = (int)req->data[0];
 
+  vfs_async_on_proc_exit(pid);
+
   int had_console_read_waiter = 0;
   int had_console_write_waiter = 0;
   for(int i = 0; i < NPROC; i++){

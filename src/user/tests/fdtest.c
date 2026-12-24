@@ -548,6 +548,218 @@ test_privilege_isolation(void)
   printf("OK\n");
 }
 
+static uchar fd_async_wbuf[20480];
+static uchar fd_async_rbuf[20480];
+
+static void
+async_fill_pattern(uchar *buf, int len, uchar seed)
+{
+  for(int i = 0; i < len; i++)
+    buf[i] = (uchar)((seed * 37 + (i * 13) + (i >> 5)) & 0xff);
+}
+
+static int
+async_rw_worker(const char *path, uchar seed, int total_len)
+{
+  async_fill_pattern(fd_async_wbuf, total_len, seed);
+  int fd = open(path, O_CREATE | O_RDWR | O_TRUNC);
+  if(fd < 0)
+    return 10;
+  if(write(fd, fd_async_wbuf, total_len) != total_len){
+    close(fd);
+    return 11;
+  }
+  struct stat st;
+  if(fstat(fd, &st) != 0 || st.size != (uint64)total_len){
+    close(fd);
+    return 12;
+  }
+  close(fd);
+
+  fd = open(path, O_RDONLY);
+  if(fd < 0)
+    return 13;
+  int got = 0;
+  while(got < total_len){
+    int r = read(fd, fd_async_rbuf + got, total_len - got);
+    if(r <= 0){
+      close(fd);
+      return 14;
+    }
+    got += r;
+  }
+  close(fd);
+  if(memcmp(fd_async_rbuf, fd_async_wbuf, (uint)total_len) != 0)
+    return 15;
+  return 0;
+}
+
+static void
+test_async_vfs_concurrency(void)
+{
+  printf("[7/7] async VFS concurrency, non-blocking fsck/mount & shared-FD order... ");
+
+  mkdir("/fd_m_ext2");
+  mkdir("/fd_m_fat32");
+  if(mount("ext2", "/fd_m_ext2", 2) != 0)
+    fail("async mount ext2 failed");
+  if(mount("fat32", "/fd_m_fat32", 3) != 0)
+    fail("async mount fat32 failed");
+
+  // 1. Six concurrent multi-chunk (> STAGE_SZ) workers spanning xv6fs, ext2, and fat32
+  //    while parent concurrently exercises pipes and fork/exit hooks.
+  const char *paths[6] = {
+    "/fd_a0", "/fd_a1",
+    "/fd_m_ext2/a2", "/fd_m_ext2/a3",
+    "/fd_m_fat32/a4", "/fd_m_fat32/a5",
+  };
+  int wpids[6];
+  for(int i = 0; i < 6; i++){
+    wpids[i] = fork();
+    if(wpids[i] < 0)
+      fail("async worker fork failed");
+    if(wpids[i] == 0)
+      exit(async_rw_worker(paths[i], (uchar)(i + 1), 20480));
+  }
+
+  // Concurrent pipe traffic + short fork/exit churn while all 3 FS backends are busy
+  int p[2];
+  if(pipe(p) != 0)
+    fail("async concurrent pipe failed");
+  for(int round = 0; round < 8; round++){
+    uchar tok = (uchar)(0x40 + round), rx = 0;
+    if(write(p[1], &tok, 1) != 1 || read(p[0], &rx, 1) != 1 || rx != tok)
+      fail("async concurrent pipe round-trip mismatch");
+  }
+  close(p[0]);
+  close(p[1]);
+
+  for(int i = 0; i < 6; i++){
+    int st = -1;
+    if(wait(&st) <= 0 || st != 0)
+      fail("async multi-backend worker failed");
+  }
+  for(int i = 0; i < 6; i++)
+    unlink(paths[i]);
+
+  // 2. Shared-FD atomic multi-chunk writes across 4 forked children (4 * 20480 = 81920 bytes).
+  int sfd = open("/fd_m_ext2/shared_async", O_CREATE | O_RDWR | O_TRUNC);
+  if(sfd < 0)
+    fail("shared_async open failed");
+  for(int c = 0; c < 4; c++){
+    int pid = fork();
+    if(pid < 0)
+      fail("shared_async fork failed");
+    if(pid == 0){
+      memset(fd_async_wbuf, 0x61 + c, 20480);
+      if(write(sfd, fd_async_wbuf, 20480) != 20480)
+        exit(1);
+      exit(0);
+    }
+  }
+  for(int c = 0; c < 4; c++){
+    int st = -1;
+    if(wait(&st) <= 0 || st != 0)
+      fail("shared_async child write failed");
+  }
+  struct stat sst;
+  if(fstat(sfd, &sst) != 0 || sst.size != 81920)
+    fail("shared_async fstat size != 81920");
+  close(sfd);
+
+  // Verify each 20480-byte slice is homogeneous (no mid-write chunk interleaving!)
+  sfd = open("/fd_m_ext2/shared_async", O_RDONLY);
+  if(sfd < 0)
+    fail("shared_async reopen failed");
+  int seen_mask = 0;
+  int verified_bytes = 0;
+  for(int slice = 0; slice < 4; slice++){
+    int got = 0;
+    while(got < 20480){
+      int r = read(sfd, fd_async_rbuf + got, 20480 - got);
+      if(r <= 0)
+        fail("shared_async readback failed");
+      got += r;
+    }
+    uchar ch = fd_async_rbuf[0];
+    if(ch < 0x61 || ch > 0x64)
+      fail("shared_async unexpected slice byte");
+    for(int b = 0; b < 20480; b++){
+      if(fd_async_rbuf[b] != ch)
+        fail("shared_async multi-chunk write interleaved!");
+    }
+    seen_mask |= (1 << (ch - 0x61));
+    verified_bytes += got;
+  }
+  close(sfd);
+  if(seen_mask != 0x0f || verified_bytes != 81920)
+    fail("shared_async missing child slice");
+  unlink("/fd_m_ext2/shared_async");
+
+  // 3. Kill child mid-async-write on ext2, reap it, and immediately umount ext2
+  //    (verifies draining-aborted-async retry in vfs_umount_prepare!).
+  int kpid = fork();
+  if(kpid < 0)
+    fail("kill-mid-write fork failed");
+  if(kpid == 0){
+    int kfd = open("/fd_m_ext2/killme", O_CREATE | O_RDWR | O_TRUNC);
+    if(kfd < 0)
+      exit(1);
+    memset(fd_async_wbuf, 0x55, 20480);
+    for(int r = 0; r < 64; r++)
+      (void)write(kfd, fd_async_wbuf, 20480);
+    close(kfd);
+    exit(0);
+  }
+  pause(1);
+  kill(kpid);
+  int kst = -1;
+  if(wait(&kst) != kpid)
+    fail("wait kill-mid-write child failed");
+  if(umount("/fd_m_ext2") != 0)
+    fail("immediate umount after killing async writer failed");
+
+  // 4. Offline async fsck("ext2", 2) concurrently with active fat32 I/O + root I/O + pipes!
+  int fpid = fork();
+  if(fpid < 0)
+    fail("concurrent fsck fork failed");
+  if(fpid == 0){
+    int rc = fsck("ext2", 2);
+    exit((rc >= 0) ? 0 : 1);
+  }
+  int mpid = fork();
+  if(mpid < 0)
+    fail("concurrent fat32 worker fork failed");
+  if(mpid == 0)
+    exit(async_rw_worker("/fd_m_fat32/during_fsck", 0x99, 12288));
+
+  // Root xv6fs I/O while ext2 fsck and fat32 I/O are in flight
+  if(async_rw_worker("/fd_fsck_root", 0x77, 8192) != 0)
+    fail("root xv6fs I/O failed during concurrent ext2 fsck");
+  unlink("/fd_fsck_root");
+
+  for(int k = 0; k < 2; k++){
+    int st = -1;
+    if(wait(&st) <= 0 || st != 0)
+      fail("concurrent fsck or fat32 worker failed");
+  }
+  unlink("/fd_m_fat32/during_fsck");
+
+  // Remount ext2 cleanly to clean up killme and verify filesystem health
+  if(mount("ext2", "/fd_m_ext2", 2) != 0)
+    fail("post-fsck remount ext2 failed");
+  unlink("/fd_m_ext2/killme");
+  if(umount("/fd_m_ext2") != 0)
+    fail("final umount ext2 failed");
+  if(umount("/fd_m_fat32") != 0)
+    fail("final umount fat32 failed");
+  unlink("/fd_m_ext2");
+  unlink("/fd_m_fat32");
+
+  printf("OK\n");
+  printf("fdtest: ASYNC_VFS_CONCURRENCY_OK=%d\n", verified_bytes);
+}
+
 int
 main(void)
 {
@@ -558,6 +770,7 @@ main(void)
   test_pipe_eof_crash_and_streaming();
   test_unlinkopen_crash_and_badptr();
   test_privilege_isolation();
+  test_async_vfs_concurrency();
   printf("ALL FDTESTS PASSED [TOKEN:FD_CENTRAL_VFSD_OK_9481]\n");
   exit(0);
 }

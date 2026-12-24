@@ -174,7 +174,7 @@ tags: $(OBJS)
 
 ULIB = $(BUILD)/$U/lib/ulib.o $(BUILD)/$U/lib/usys.o $(BUILD)/$U/lib/printf.o $(BUILD)/$U/lib/umalloc.o $(BUILD)/$U/lib/env.o
 BCACHE_LIB = $(BUILD)/$U/lib/bcache.o
-VFSD_OBJS = $(BUILD)/$U/srv/vfsd.o $(BUILD)/$U/srv/vfs_dcache.o $(BUILD)/$U/srv/vfs_fs.o $(BUILD)/$U/srv/vfs_mount.o $(BUILD)/$U/srv/vfs_fd.o
+VFSD_OBJS = $(BUILD)/$U/srv/vfsd.o $(BUILD)/$U/srv/vfs_dcache.o $(BUILD)/$U/srv/vfs_fs.o $(BUILD)/$U/srv/vfs_mount.o $(BUILD)/$U/srv/vfs_fd.o $(BUILD)/$U/srv/vfs_async.o
 FS_SERVER_LIB = $(BUILD)/$U/srv/fs_server.o
 
 $(BUILD)/$U/_%: $(BUILD)/$U/bin/%.o $(ULIB) $(USER_LD)

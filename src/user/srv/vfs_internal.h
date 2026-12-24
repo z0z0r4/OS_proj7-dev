@@ -56,6 +56,8 @@ struct vnode {
   uint64        inum;
   int           ref;
   int           valid;
+  int           io_inflight;
+  int           write_busy;
   uint64        nlookup;
   uint64        mnt_gen;
   struct mount *mnt;
@@ -108,6 +110,7 @@ enum vf_type {
 struct vfs_file {
   enum vf_type  type;
   int           refcnt;
+  int           io_busy;
   char          readable;
   char          writable;
   short         pipe_id;
@@ -214,6 +217,7 @@ struct vnode *vdup(struct vnode *vp);
 void          vput(struct vnode *vp);
 void          vput_ext(struct vnode *vp, int send_forget);
 int           vfs_mount_busy(struct mount *mnt);
+int           vfs_mount_busy_live(struct mount *mnt);
 int           vfs_mount_has_extra_refs(struct mount *mnt);
 
 int           fs_read(struct vnode *vp, void *dst, uint off, uint n);
@@ -272,6 +276,39 @@ int           vfs_link_path(int pid, char *oldpath, char *newpath);
 int           vfs_do_mount(int pid, char *fstype_str, char *path, int dev);
 int           vfs_do_umount(int pid, char *path);
 int           vfs_do_fsck(char *fstype_str, int dev);
+int           vfs_mount_begin(int pid, char *fstype_str, char *path, int dev,
+                              struct mount **mnt_out);
+void          vfs_mount_abort(struct mount *mnt);
+int           vfs_mount_finish(struct mount *mnt, int ipc_ret,
+                               const struct ipc_reply_msg *rep, int aborted);
+int           vfs_umount_prepare(int pid, char *path, struct mount **mnt_out);
+void          vfs_umount_detach(struct mount *mnt);
+int           vfs_fsck_validate(char *fstype_str, int dev, enum fs_type *type_out);
+
+// vfsd.c: top-level request dispatcher (shared with vfs_async pending pump)
+void          vfs_dispatch_request(const struct ipc_request_msg *req);
+
+// vfs_async.c: Non-blocking AsyncCall backend I/O, mount/umount, and fsck engine
+int           vfs_async_active_count(void);
+int           vfs_async_fsck_busy(enum fs_type fstype);
+int           vfs_async_aborted_vf_refs(int vf_idx);
+int           vfs_async_mount_busy_live(const struct mount *mnt);
+int           vfs_async_mount_has_aborted(const struct mount *mnt);
+int           vfs_async_park_req(const struct ipc_request_msg *req);
+int           vfs_async_start_read(const struct ipc_request_msg *req, int vf_idx, uint32 n);
+int           vfs_async_start_write(const struct ipc_request_msg *req, int vf_idx, uint32 n);
+int           vfs_async_start_getdents(const struct ipc_request_msg *req, int vf_idx, uint32 n);
+int           vfs_async_start_exec_read(const struct ipc_request_msg *req,
+                                        struct vnode *vp, uint off, uint32 n);
+int           vfs_async_start_fstat(const struct ipc_request_msg *req, int vf_idx);
+int           vfs_async_start_mount(const struct ipc_request_msg *req,
+                                    char *fstype_str, char *path, int dev);
+int           vfs_async_start_umount(const struct ipc_request_msg *req, char *path);
+int           vfs_async_start_fsck(const struct ipc_request_msg *req,
+                                   char *fstype_str, int dev);
+void          vfs_async_pump_completions(void);
+void          vfs_async_pump_pending(void);
+void          vfs_async_on_proc_exit(int pid);
 
 // vfs_fd.c: Process / FD / Pipe / Console pumps & lifecycle hooks
 void             vfs_reply_status(uint64 rcvid, int status, uint64 d0);

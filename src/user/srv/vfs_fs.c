@@ -147,8 +147,8 @@ fs_attach(struct mount *mnt, uint64 inum, short type, short major, short minor)
   return vp;
 }
 
-int
-vfs_mount_busy(struct mount *mnt)
+static int
+vfs_mount_busy_ex(struct mount *mnt, int ignore_aborted)
 {
   if(mnt == 0)
     return 0;
@@ -169,8 +169,10 @@ vfs_mount_busy(struct mount *mnt)
   for(int i = 0; i < NFILE; i++){
     if(vfiles[i].refcnt > 0 && vfiles[i].type == VF_INODE &&
        vfiles[i].vp != 0 && vfiles[i].vp->mnt == mnt &&
-       vfiles[i].mnt_gen == mnt->gen)
-      return 1;
+       vfiles[i].mnt_gen == mnt->gen){
+      if(!ignore_aborted || vfiles[i].refcnt > vfs_async_aborted_vf_refs(i))
+        return 1;
+    }
   }
 
   for(int i = 0; i < NEXEC_SLOT; i++){
@@ -180,7 +182,24 @@ vfs_mount_busy(struct mount *mnt)
       return 1;
   }
 
+  if(vfs_async_mount_busy_live(mnt))
+    return 1;
+  if(!ignore_aborted && vfs_async_mount_has_aborted(mnt))
+    return 1;
+
   return 0;
+}
+
+int
+vfs_mount_busy(struct mount *mnt)
+{
+  return vfs_mount_busy_ex(mnt, 0);
+}
+
+int
+vfs_mount_busy_live(struct mount *mnt)
+{
+  return vfs_mount_busy_ex(mnt, 1);
 }
 
 int

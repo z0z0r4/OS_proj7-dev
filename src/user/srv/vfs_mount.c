@@ -858,6 +858,18 @@ vfs_create_path(int pid, char *path, short type,
   return vp;
 }
 
+static int
+vfs_dentry_is_mounting(const struct dentry *d)
+{
+  if(d == 0)
+    return 0;
+  for(int i = 1; i < NMOUNT; i++){
+    if(mtable[i].state == MOUNTING && mtable[i].mountpoint == d)
+      return 1;
+  }
+  return 0;
+}
+
 int
 vfs_unlink_path(int pid, char *path)
 {
@@ -889,6 +901,7 @@ vfs_unlink_path(int pid, char *path)
   }
   if(target != 0 &&
      (target->d_mounted != 0 ||
+      vfs_dentry_is_mounting(target) ||
       (target->d_flags & (DFLAGS_ROOT | DFLAGS_UNBACKED)) != 0 ||
       target == target->d_mnt->root ||
       target->d_children != 0)){
@@ -962,13 +975,16 @@ vfs_valid_mount_dev(int dev)
 }
 
 int
-vfs_do_mount(int pid, char *fstype_str, char *path, int dev)
+vfs_mount_begin(int pid, char *fstype_str, char *path, int dev,
+                struct mount **mnt_out)
 {
-  if(fstype_str == 0 || path == 0 || !vfs_valid_mount_dev(dev))
+  if(fstype_str == 0 || path == 0 || !vfs_valid_mount_dev(dev) || mnt_out == 0)
     return -1;
 
   enum fs_type type = vfs_parse_fstype(fstype_str);
   if(type == FS_NONE || type == FS_XV6 || fs_cap_for(type) < 0)
+    return -1;
+  if(vfs_async_fsck_busy(type))
     return -1;
 
   if(path[0] == '\0' || (path[0] == '/' && path[1] == '\0'))
@@ -983,6 +999,7 @@ vfs_do_mount(int pid, char *fstype_str, char *path, int dev)
      (mp->d_flags & (DFLAGS_ROOT | DFLAGS_UNBACKED)) != 0 ||
      mp == mp->d_mnt->root ||
      mp->d_mounted != 0 ||
+     vfs_dentry_is_mounting(mp) ||
      d_subtree_has_mount(mp) ||
      mp->d_vnode == 0 ||
      mp->d_vnode->type != T_DIR){
@@ -1026,14 +1043,64 @@ vfs_do_mount(int pid, char *fstype_str, char *path, int dev)
   memset(mnt, 0, sizeof(*mnt));
   mnt->fstype = type;
   mnt->dev = (uint)dev;
-  mnt->gen = ++mount_gen_seq;
+  uint64 gen = ++mount_gen_seq;
+  if(gen == 0)
+    gen = ++mount_gen_seq;
+  mnt->gen = gen;
   mnt->parent_mnt = mp->d_mnt;
   mnt->mountpoint = mp;
   mnt->state = MOUNTING;
+  *mnt_out = mnt;
+  return 0;
+}
 
-  if(fs_mount_volume(mnt) < 0 || mnt->root == 0){
-    memset(mnt, 0, sizeof(*mnt));
+void
+vfs_mount_abort(struct mount *mnt)
+{
+  if(mnt == 0)
+    return;
+  struct dentry *mp = mnt->mountpoint;
+  memset(mnt, 0, sizeof(*mnt));
+  if(mp != 0)
     dput(mp);
+}
+
+int
+vfs_mount_finish(struct mount *mnt, int ipc_ret,
+                 const struct ipc_reply_msg *rep, int aborted)
+{
+  if(mnt == 0 || mnt->state != MOUNTING)
+    return -1;
+
+  struct dentry *mp = mnt->mountpoint;
+  if(aborted || mnt->dead || ipc_ret != EIPC_OK || rep == 0 || rep->status != 0){
+    // Roll back backend mount if backend succeeded right as caller was killed.
+    if(!mnt->dead && ipc_ret == EIPC_OK && rep != 0 && rep->status == 0)
+      (void)fs_unmount_volume(mnt);
+    memset(mnt, 0, sizeof(*mnt));
+    if(mp != 0)
+      dput(mp);
+    return -1;
+  }
+
+  struct vnode *rvp = fs_attach(mnt, rep->data[0],
+                                (short)rep->data[1], (short)rep->data[2],
+                                (short)rep->data[3]);
+  if(rvp == 0){
+    (void)fs_unmount_volume(mnt);
+    memset(mnt, 0, sizeof(*mnt));
+    if(mp != 0)
+      dput(mp);
+    return -1;
+  }
+
+  mnt->root = d_alloc_root(mnt, rvp);
+  vput(rvp);
+  if(mnt->root == 0){
+    (void)fs_unmount_volume(mnt);
+    memset(mnt, 0, sizeof(*mnt));
+    if(mp != 0)
+      dput(mp);
     return -1;
   }
 
@@ -1043,7 +1110,19 @@ vfs_do_mount(int pid, char *fstype_str, char *path, int dev)
 }
 
 int
-vfs_do_umount(int pid, char *path)
+vfs_do_mount(int pid, char *fstype_str, char *path, int dev)
+{
+  struct mount *mnt = 0;
+  if(vfs_mount_begin(pid, fstype_str, path, dev, &mnt) < 0)
+    return -1;
+
+  struct ipc_reply_msg rep;
+  int rc = fs_mount_rpc(mnt, &rep);
+  return vfs_mount_finish(mnt, rc, &rep, 0);
+}
+
+int
+vfs_umount_prepare(int pid, char *path, struct mount **mnt_out)
 {
   if(path == 0 || path[0] == '\0' || (path[0] == '/' && path[1] == '\0'))
     return -1;
@@ -1063,8 +1142,10 @@ vfs_do_umount(int pid, char *path)
   if(!valid_target)
     return -1;
 
-  if(vfs_mount_busy(mnt))
+  if(vfs_mount_busy_live(mnt))
     return -1;
+  if(vfs_async_mount_has_aborted(mnt))
+    return -2; // Only draining aborted requests remain; retry once they complete.
 
   // Reclaim all idle dentries while MOUNTED and confirm no unaccounted live
   // pins remain before detaching the mountpoint or forgetting mnt->root.
@@ -1072,6 +1153,19 @@ vfs_do_umount(int pid, char *path)
   if(vfs_mount_busy(mnt) || vfs_mount_has_extra_refs(mnt))
     return -1;
 
+  if(mnt->dead){
+    vfs_umount_detach(mnt);
+    memset(mnt, 0, sizeof(*mnt));
+    return 1;
+  }
+
+  *mnt_out = mnt;
+  return 0;
+}
+
+void
+vfs_umount_detach(struct mount *mnt)
+{
   mnt->state = MOUNT_UNMOUNTING;
 
   struct dentry *mp = mnt->mountpoint;
@@ -1087,14 +1181,26 @@ vfs_do_umount(int pid, char *path)
     d_drop_ext(old_root, !mnt->dead);
     dput_ext(old_root, !mnt->dead);
   }
+}
 
-  int um_rc = mnt->dead ? 0 : fs_unmount_volume(mnt);
+int
+vfs_do_umount(int pid, char *path)
+{
+  struct mount *mnt = 0;
+  int prc = vfs_umount_prepare(pid, path, &mnt);
+  if(prc == 1)
+    return 0;
+  if(prc < 0 || mnt == 0)
+    return -1;
+
+  vfs_umount_detach(mnt);
+  int um_rc = fs_unmount_volume(mnt);
   memset(mnt, 0, sizeof(*mnt));
   return (um_rc == 0) ? 0 : -1;
 }
 
 int
-vfs_do_fsck(char *fstype_str, int dev)
+vfs_fsck_validate(char *fstype_str, int dev, enum fs_type *type_out)
 {
   if(fstype_str == 0 || !vfs_valid_mount_dev(dev))
     return -1;
@@ -1110,5 +1216,16 @@ vfs_do_fsck(char *fstype_str, int dev)
       return -1;
   }
 
+  if(type_out)
+    *type_out = type;
+  return 0;
+}
+
+int
+vfs_do_fsck(char *fstype_str, int dev)
+{
+  enum fs_type type = FS_NONE;
+  if(vfs_fsck_validate(fstype_str, dev, &type) < 0)
+    return -1;
   return fs_fsck_volume(type, (uint)dev);
 }
