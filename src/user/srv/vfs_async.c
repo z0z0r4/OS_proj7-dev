@@ -70,9 +70,7 @@ vfs_async_active_count(void)
 int
 vfs_async_fsck_busy(enum fs_type fstype)
 {
-  if(fstype <= FS_NONE || fstype >= FS_MAX)
-    return 0;
-  return fsck_busy[fstype];
+  return (fstype > FS_NONE && fstype < FS_MAX) ? fsck_busy[fstype] : 0;
 }
 
 int
@@ -88,32 +86,30 @@ vfs_async_aborted_vf_refs(int vf_idx)
   return cnt;
 }
 
-int
-vfs_async_mount_busy_live(const struct mount *mnt)
+static int
+vfs_async_mount_has(const struct mount *mnt, int aborted)
 {
   if(mnt == 0)
     return 0;
   for(int i = 0; i < VFS_MAX_ASYNC; i++){
     if(async_reqs[i].kind != VFS_ASYNC_NONE &&
-       !async_reqs[i].aborted &&
-       async_reqs[i].mnt == mnt)
+       async_reqs[i].mnt == mnt &&
+       (async_reqs[i].aborted != 0) == (aborted != 0))
       return 1;
   }
   return 0;
 }
 
 int
+vfs_async_mount_busy_live(const struct mount *mnt)
+{
+  return vfs_async_mount_has(mnt, 0);
+}
+
+int
 vfs_async_mount_has_aborted(const struct mount *mnt)
 {
-  if(mnt == 0)
-    return 0;
-  for(int i = 0; i < VFS_MAX_ASYNC; i++){
-    if(async_reqs[i].kind != VFS_ASYNC_NONE &&
-       async_reqs[i].aborted &&
-       async_reqs[i].mnt == mnt)
-      return 1;
-  }
-  return 0;
+  return vfs_async_mount_has(mnt, 1);
 }
 
 int
@@ -121,10 +117,15 @@ vfs_async_park_req(const struct ipc_request_msg *req)
 {
   if(pending_cnt >= VFS_PENDING_MAX)
     return -1;
-  uint idx = (pending_head + pending_cnt) % VFS_PENDING_MAX;
-  pending_q[idx] = *req;
+  pending_q[(pending_head + pending_cnt) % VFS_PENDING_MAX] = *req;
   pending_cnt++;
   return 0;
+}
+
+static int
+async_park_or_fail(const struct ipc_request_msg *req)
+{
+  return (vfs_async_park_req(req) == 0) ? VFS_DEFERRED : -1;
 }
 
 static struct vfs_async_req *
@@ -186,76 +187,26 @@ async_release(struct vfs_async_req *r, int reply_needed, int status)
 }
 
 static int
-async_submit_read_chunk(struct vfs_async_req *r, int slot)
+async_acall_simple(int cap, uint64 cookie, uint64 tag, uint64 d0)
 {
-  uint32 chunk = r->total - r->done;
-  if(chunk > STAGE_SZ)
-    chunk = STAGE_SZ;
-  r->cur_chunk = chunk;
-
-  int cap = fs_cap_for(r->fstype);
-  if(cap < 0 || !vp_is_live(r->vp))
-    return -1;
-
   struct ipc_request_msg freq;
-  struct ipc_grant g;
   memset(&freq, 0, sizeof(freq));
-  freq.tag = FS_OP_READ;
-  freq.data[0] = r->vp->inum;
-  freq.data[1] = (r->kind == VFS_ASYNC_EXEC_READ)
-                 ? (uint64)r->file_off
-                 : (uint64)vfiles[r->vf_idx].off;
-  freq.data[2] = (uint64)chunk;
-  g.va = (uint64)async_bufs[slot];
-  g.len = chunk;
-  g.flags = IPC_GRANT_W;
-
-  int rc = ipc_acall(cap, vfs_recv_cap, r->cookie, &freq, &g, 1);
-  if(rc == EIPC_DEAD)
-    vfs_mark_mount_dead(r->mnt);
-  return (rc == EIPC_OK) ? 0 : -1;
+  freq.tag = tag;
+  freq.data[0] = d0;
+  return ipc_acall(cap, vfs_recv_cap, cookie, &freq, 0, 0);
 }
 
 static int
-async_submit_getdents_chunk(struct vfs_async_req *r, int slot)
+async_submit_chunk(struct vfs_async_req *r, int slot, int reload_write)
 {
   uint32 chunk = r->total - r->done;
   if(chunk > STAGE_SZ)
     chunk = STAGE_SZ;
-  if(chunk <= FS_DIRENT_HDR_SIZE)
+  if(r->kind == VFS_ASYNC_GETDENTS && chunk <= FS_DIRENT_HDR_SIZE)
     return -1;
   r->cur_chunk = chunk;
 
-  int cap = fs_cap_for(r->fstype);
-  if(cap < 0 || !vp_is_live(r->vp))
-    return -1;
-
-  struct ipc_request_msg freq;
-  struct ipc_grant g;
-  memset(&freq, 0, sizeof(freq));
-  freq.tag = FS_OP_READDIR;
-  freq.data[0] = r->vp->inum;
-  freq.data[1] = (uint64)vfiles[r->vf_idx].off;
-  freq.data[2] = (uint64)chunk;
-  g.va = (uint64)async_bufs[slot];
-  g.len = chunk;
-  g.flags = IPC_GRANT_W;
-
-  int rc = ipc_acall(cap, vfs_recv_cap, r->cookie, &freq, &g, 1);
-  if(rc == EIPC_DEAD)
-    vfs_mark_mount_dead(r->mnt);
-  return (rc == EIPC_OK) ? 0 : -1;
-}
-
-static int
-async_submit_write_chunk(struct vfs_async_req *r, int slot, int reload_from_caller)
-{
-  uint32 chunk = r->total - r->done;
-  if(chunk > STAGE_SZ)
-    chunk = STAGE_SZ;
-  r->cur_chunk = chunk;
-
-  if(reload_from_caller){
+  if(r->kind == VFS_ASYNC_WRITE && reload_write){
     if(ipc_grant_read(r->rcvid, 0, async_bufs[slot], r->done, chunk) != EIPC_OK)
       return -1;
   }
@@ -267,13 +218,20 @@ async_submit_write_chunk(struct vfs_async_req *r, int slot, int reload_from_call
   struct ipc_request_msg freq;
   struct ipc_grant g;
   memset(&freq, 0, sizeof(freq));
-  freq.tag = FS_OP_WRITE;
+  if(r->kind == VFS_ASYNC_WRITE){
+    freq.tag = FS_OP_WRITE;
+    g.flags = IPC_GRANT_R;
+  } else {
+    freq.tag = (r->kind == VFS_ASYNC_GETDENTS) ? FS_OP_READDIR : FS_OP_READ;
+    g.flags = IPC_GRANT_W;
+  }
   freq.data[0] = r->vp->inum;
-  freq.data[1] = (uint64)vfiles[r->vf_idx].off;
+  freq.data[1] = (r->kind == VFS_ASYNC_EXEC_READ)
+                 ? (uint64)r->file_off
+                 : (uint64)vfiles[r->vf_idx].off;
   freq.data[2] = (uint64)chunk;
   g.va = (uint64)async_bufs[slot];
   g.len = chunk;
-  g.flags = IPC_GRANT_R;
 
   int rc = ipc_acall(cap, vfs_recv_cap, r->cookie, &freq, &g, 1);
   if(rc == EIPC_DEAD)
@@ -283,100 +241,80 @@ async_submit_write_chunk(struct vfs_async_req *r, int slot, int reload_from_call
 
 // ---- Async entry points invoked from vfsd.c handlers ----
 
-int
-vfs_async_start_read(const struct ipc_request_msg *req, int vf_idx, uint32 n)
+static int
+async_start_vfile_op(const struct ipc_request_msg *req, enum vfs_async_kind kind,
+                     int vf_idx, uint32 n)
 {
   struct vfs_file *vf = &vfiles[vf_idx];
-  if(vf->io_busy || vf->vp->write_busy > 0)
-    return (vfs_async_park_req(req) == 0) ? VFS_DEFERRED : -1;
+  int busy = (vf->vp->write_busy > 0) ||
+             (kind != VFS_ASYNC_FSTAT && vf->io_busy) ||
+             (kind == VFS_ASYNC_WRITE && vf->vp->io_inflight > 0);
+  if(busy)
+    return async_park_or_fail(req);
+  if(kind == VFS_ASYNC_GETDENTS && n <= FS_DIRENT_HDR_SIZE)
+    return -1;
+
+  int cap = fs_cap_for(vf->vp->mnt->fstype);
+  if(cap < 0)
+    return -1;
 
   int slot = -1;
-  struct vfs_async_req *r = async_alloc(VFS_ASYNC_READ, &slot);
+  struct vfs_async_req *r = async_alloc(kind, &slot);
   if(r == 0)
-    return (vfs_async_park_req(req) == 0) ? VFS_DEFERRED : -1;
+    return async_park_or_fail(req);
 
   vf->refcnt++;
-  vf->io_busy = 1;
+  if(kind != VFS_ASYNC_FSTAT)
+    vf->io_busy = 1;
   r->rcvid = req->rcvid;
   r->pid = req->sender_pid;
   r->vf_idx = vf_idx;
   r->vp = vdup(vf->vp);
   r->vp->io_inflight++;
+  if(kind == VFS_ASYNC_WRITE)
+    r->vp->write_busy++;
   r->mnt = r->vp->mnt;
   r->fstype = r->vp->mnt->fstype;
   r->total = n;
-  r->done = 0;
 
-  if(async_submit_read_chunk(r, slot) < 0){
+  int ok;
+  if(kind == VFS_ASYNC_FSTAT){
+    int rc = async_acall_simple(cap, r->cookie, FS_OP_STAT, r->vp->inum);
+    if(rc == EIPC_DEAD)
+      vfs_mark_mount_dead(r->mnt);
+    ok = (rc == EIPC_OK);
+  } else {
+    ok = (async_submit_chunk(r, slot, 1) == 0);
+  }
+  if(!ok){
     async_release(r, 0, -1);
     return -1;
   }
   return VFS_DEFERRED;
+}
+
+int
+vfs_async_start_read(const struct ipc_request_msg *req, int vf_idx, uint32 n)
+{
+  return async_start_vfile_op(req, VFS_ASYNC_READ, vf_idx, n);
 }
 
 int
 vfs_async_start_write(const struct ipc_request_msg *req, int vf_idx, uint32 n)
 {
-  struct vfs_file *vf = &vfiles[vf_idx];
-  if(vf->io_busy || vf->vp->io_inflight > 0 || vf->vp->write_busy > 0)
-    return (vfs_async_park_req(req) == 0) ? VFS_DEFERRED : -1;
-
-  int slot = -1;
-  struct vfs_async_req *r = async_alloc(VFS_ASYNC_WRITE, &slot);
-  if(r == 0)
-    return (vfs_async_park_req(req) == 0) ? VFS_DEFERRED : -1;
-
-  vf->refcnt++;
-  vf->io_busy = 1;
-  r->rcvid = req->rcvid;
-  r->pid = req->sender_pid;
-  r->vf_idx = vf_idx;
-  r->vp = vdup(vf->vp);
-  r->vp->io_inflight++;
-  r->vp->write_busy++;
-  r->mnt = r->vp->mnt;
-  r->fstype = r->vp->mnt->fstype;
-  r->total = n;
-  r->done = 0;
-
-  if(async_submit_write_chunk(r, slot, 1) < 0){
-    async_release(r, 0, -1);
-    return -1;
-  }
-  return VFS_DEFERRED;
+  return async_start_vfile_op(req, VFS_ASYNC_WRITE, vf_idx, n);
 }
 
 int
 vfs_async_start_getdents(const struct ipc_request_msg *req, int vf_idx, uint32 n)
 {
-  struct vfs_file *vf = &vfiles[vf_idx];
-  if(vf->io_busy || vf->vp->write_busy > 0)
-    return (vfs_async_park_req(req) == 0) ? VFS_DEFERRED : -1;
-  if(n <= FS_DIRENT_HDR_SIZE)
-    return -1;
+  return async_start_vfile_op(req, VFS_ASYNC_GETDENTS, vf_idx, n);
+}
 
-  int slot = -1;
-  struct vfs_async_req *r = async_alloc(VFS_ASYNC_GETDENTS, &slot);
-  if(r == 0)
-    return (vfs_async_park_req(req) == 0) ? VFS_DEFERRED : -1;
-
-  vf->refcnt++;
-  vf->io_busy = 1;
-  r->rcvid = req->rcvid;
-  r->pid = req->sender_pid;
-  r->vf_idx = vf_idx;
-  r->vp = vdup(vf->vp);
-  r->vp->io_inflight++;
-  r->mnt = r->vp->mnt;
-  r->fstype = r->vp->mnt->fstype;
-  r->total = n;
-  r->done = 0;
-
-  if(async_submit_getdents_chunk(r, slot) < 0){
-    async_release(r, 0, -1);
-    return -1;
-  }
-  return VFS_DEFERRED;
+int
+vfs_async_start_fstat(const struct ipc_request_msg *req, int vf_idx)
+{
+  return async_start_vfile_op(req, VFS_ASYNC_FSTAT, vf_idx, 0);
 }
 
 int
@@ -386,64 +324,22 @@ vfs_async_start_exec_read(const struct ipc_request_msg *req,
   if(!vp_is_live(vp))
     return -1;
   if(vp->write_busy > 0)
-    return (vfs_async_park_req(req) == 0) ? VFS_DEFERRED : -1;
+    return async_park_or_fail(req);
 
   int slot = -1;
   struct vfs_async_req *r = async_alloc(VFS_ASYNC_EXEC_READ, &slot);
   if(r == 0)
-    return (vfs_async_park_req(req) == 0) ? VFS_DEFERRED : -1;
+    return async_park_or_fail(req);
 
   r->rcvid = req->rcvid;
-  r->pid = 0; // kernel-originated EXEC_OP_READ
-  r->vf_idx = -1;
   r->vp = vdup(vp);
   r->vp->io_inflight++;
   r->mnt = r->vp->mnt;
   r->fstype = r->vp->mnt->fstype;
   r->file_off = off;
   r->total = n;
-  r->done = 0;
 
-  if(async_submit_read_chunk(r, slot) < 0){
-    async_release(r, 0, -1);
-    return -1;
-  }
-  return VFS_DEFERRED;
-}
-
-int
-vfs_async_start_fstat(const struct ipc_request_msg *req, int vf_idx)
-{
-  struct vfs_file *vf = &vfiles[vf_idx];
-  if(vf->vp->write_busy > 0)
-    return (vfs_async_park_req(req) == 0) ? VFS_DEFERRED : -1;
-
-  int cap = fs_cap_for(vf->vp->mnt->fstype);
-  if(cap < 0)
-    return -1;
-
-  int slot = -1;
-  struct vfs_async_req *r = async_alloc(VFS_ASYNC_FSTAT, &slot);
-  if(r == 0)
-    return (vfs_async_park_req(req) == 0) ? VFS_DEFERRED : -1;
-
-  vf->refcnt++;
-  r->rcvid = req->rcvid;
-  r->pid = req->sender_pid;
-  r->vf_idx = vf_idx;
-  r->vp = vdup(vf->vp);
-  r->vp->io_inflight++;
-  r->mnt = r->vp->mnt;
-  r->fstype = r->vp->mnt->fstype;
-
-  struct ipc_request_msg freq;
-  memset(&freq, 0, sizeof(freq));
-  freq.tag = FS_OP_STAT;
-  freq.data[0] = r->vp->inum;
-  int rc = ipc_acall(cap, vfs_recv_cap, r->cookie, &freq, 0, 0);
-  if(rc != EIPC_OK){
-    if(rc == EIPC_DEAD)
-      vfs_mark_mount_dead(r->mnt);
+  if(async_submit_chunk(r, slot, 0) < 0){
     async_release(r, 0, -1);
     return -1;
   }
@@ -457,34 +353,21 @@ vfs_async_start_mount(const struct ipc_request_msg *req,
   int slot = -1;
   struct vfs_async_req *r = async_alloc(VFS_ASYNC_MOUNT, &slot);
   if(r == 0)
-    return (vfs_async_park_req(req) == 0) ? VFS_DEFERRED : -1;
+    return async_park_or_fail(req);
 
   struct mount *mnt = 0;
-  int brc = vfs_mount_begin(req->sender_pid, fstype_str, path, dev, &mnt);
-  if(brc < 0){
+  if(vfs_mount_begin(req->sender_pid, fstype_str, path, dev, &mnt) < 0){
     async_release(r, 0, -1);
     return -1;
   }
 
   int cap = fs_cap_for(mnt->fstype);
-  if(cap < 0){
-    vfs_mount_abort(mnt);
-    async_release(r, 0, -1);
-    return -1;
-  }
-
   r->rcvid = req->rcvid;
   r->pid = req->sender_pid;
   r->mnt = mnt;
   r->fstype = mnt->fstype;
 
-  struct ipc_request_msg freq;
-  memset(&freq, 0, sizeof(freq));
-  freq.tag = FS_OP_MOUNT;
-  freq.data[0] = (uint64)mnt->dev;
-
-  int rc = ipc_acall(cap, vfs_recv_cap, r->cookie, &freq, 0, 0);
-  if(rc != EIPC_OK){
+  if(cap < 0 || async_acall_simple(cap, r->cookie, FS_OP_MOUNT, (uint64)mnt->dev) != EIPC_OK){
     vfs_mount_abort(mnt);
     async_release(r, 0, -1);
     return -1;
@@ -500,7 +383,7 @@ vfs_async_start_umount(const struct ipc_request_msg *req, char *path)
   if(prc == 1)
     return 0; // dead mount already detached synchronously
   if(prc == -2)
-    return (vfs_async_park_req(req) == 0) ? VFS_DEFERRED : -1;
+    return async_park_or_fail(req);
   if(prc < 0 || mnt == 0)
     return -1;
 
@@ -511,19 +394,15 @@ vfs_async_start_umount(const struct ipc_request_msg *req, char *path)
   int slot = -1;
   struct vfs_async_req *r = async_alloc(VFS_ASYNC_UMOUNT, &slot);
   if(r == 0)
-    return (vfs_async_park_req(req) == 0) ? VFS_DEFERRED : -1;
+    return async_park_or_fail(req);
 
   vfs_umount_detach(mnt);
-
   r->rcvid = req->rcvid;
   r->pid = req->sender_pid;
   r->mnt = mnt;
   r->fstype = mnt->fstype;
 
-  struct ipc_request_msg freq;
-  memset(&freq, 0, sizeof(freq));
-  freq.tag = FS_OP_UNMOUNT;
-  int rc = ipc_acall(cap, vfs_recv_cap, r->cookie, &freq, 0, 0);
+  int rc = async_acall_simple(cap, r->cookie, FS_OP_UNMOUNT, 0);
   if(rc != EIPC_OK){
     memset(mnt, 0, sizeof(*mnt));
     async_release(r, 0, -1);
@@ -537,9 +416,7 @@ vfs_async_start_fsck(const struct ipc_request_msg *req,
                      char *fstype_str, int dev)
 {
   enum fs_type type = FS_NONE;
-  if(vfs_fsck_validate(fstype_str, dev, &type) < 0)
-    return -1;
-  if(fsck_busy[type])
+  if(vfs_fsck_validate(fstype_str, dev, &type) < 0 || fsck_busy[type])
     return -1;
 
   int cap = fs_cap_for(type);
@@ -549,19 +426,14 @@ vfs_async_start_fsck(const struct ipc_request_msg *req,
   int slot = -1;
   struct vfs_async_req *r = async_alloc(VFS_ASYNC_FSCK, &slot);
   if(r == 0)
-    return (vfs_async_park_req(req) == 0) ? VFS_DEFERRED : -1;
+    return async_park_or_fail(req);
 
   fsck_busy[type] = 1;
   r->rcvid = req->rcvid;
   r->pid = req->sender_pid;
   r->fstype = type;
 
-  struct ipc_request_msg freq;
-  memset(&freq, 0, sizeof(freq));
-  freq.tag = FS_OP_FSCK;
-  freq.data[0] = (uint64)(uint)dev;
-  int rc = ipc_acall(cap, vfs_recv_cap, r->cookie, &freq, 0, 0);
-  if(rc != EIPC_OK){
+  if(async_acall_simple(cap, r->cookie, FS_OP_FSCK, (uint64)(uint)dev) != EIPC_OK){
     fsck_busy[type] = 0;
     async_release(r, 0, -1);
     return -1;
@@ -571,32 +443,38 @@ vfs_async_start_fsck(const struct ipc_request_msg *req,
 
 // ---- Completion handlers ----
 
+// Common IPC / mount-death / abort check for vnode I/O completions.
+// Returns 0 to continue processing done->reply, or -1 if already finalized.
+static int
+async_check_io_reply(struct vfs_async_req *r, const struct ipc_async_done *done,
+                     int partial_ok, int abort_early)
+{
+  if(done->ipc_ret == EIPC_DEAD ||
+     (done->ipc_ret == EIPC_OK && done->reply.status == FS_ERR_UNMOUNTED))
+    vfs_mark_mount_dead(r->mnt);
+
+  if(r->aborted && abort_early){
+    async_release(r, 0, -1);
+    return -1;
+  }
+  if(done->ipc_ret != EIPC_OK || done->reply.status == FS_ERR_UNMOUNTED){
+    async_release(r, 1, (partial_ok && r->done > 0) ? (int)r->done : -1);
+    return -1;
+  }
+  return 0;
+}
+
 static void
 on_read_done(struct vfs_async_req *r, int slot, const struct ipc_async_done *done)
 {
-  if(r->aborted){
-    if(done->ipc_ret == EIPC_DEAD ||
-       (done->ipc_ret == EIPC_OK && done->reply.status == FS_ERR_UNMOUNTED))
-      vfs_mark_mount_dead(r->mnt);
-    async_release(r, 0, -1);
+  if(async_check_io_reply(r, done, 1, 1) < 0)
     return;
-  }
 
-  if(done->ipc_ret != EIPC_OK){
-    if(done->ipc_ret == EIPC_DEAD)
-      vfs_mark_mount_dead(r->mnt);
-    async_release(r, 1, (r->done > 0) ? (int)r->done : -1);
-    return;
-  }
-  if(done->reply.status == FS_ERR_UNMOUNTED){
-    vfs_mark_mount_dead(r->mnt);
-    async_release(r, 1, (r->done > 0) ? (int)r->done : -1);
-    return;
-  }
-  if(done->reply.status == FS_ERR_NOSPC &&
+  int is_dir = (r->kind == VFS_ASYNC_GETDENTS);
+  if(!is_dir && done->reply.status == FS_ERR_NOSPC &&
      !r->retried_shrink && d_shrink_mount(r->mnt, 1) > 0){
     r->retried_shrink = 1;
-    if(async_submit_read_chunk(r, slot) == 0)
+    if(async_submit_chunk(r, slot, 0) == 0)
       return;
     async_release(r, 1, (r->done > 0) ? (int)r->done : -1);
     return;
@@ -604,16 +482,9 @@ on_read_done(struct vfs_async_req *r, int slot, const struct ipc_async_done *don
 
   int got = done->reply.status;
   if(r->kind == VFS_ASYNC_EXEC_READ){
-    if(got < 0 || (uint32)got > r->cur_chunk || !vp_is_live(r->vp)){
-      async_release(r, 1, -1);
-      return;
-    }
-    if(got > 0 &&
-       ipc_grant_write(r->rcvid, 0, 0, async_bufs[slot], (uint32)got) != EIPC_OK){
-      async_release(r, 1, -1);
-      return;
-    }
-    async_release(r, 1, got);
+    int ok = (got >= 0 && (uint32)got <= r->cur_chunk && vp_is_live(r->vp)) &&
+             (got == 0 || ipc_grant_write(r->rcvid, 0, 0, async_bufs[slot], (uint32)got) == EIPC_OK);
+    async_release(r, 1, ok ? got : -1);
     return;
   }
 
@@ -623,6 +494,8 @@ on_read_done(struct vfs_async_req *r, int slot, const struct ipc_async_done *don
     return;
   }
   if(got == 0){
+    if(is_dir)
+      vf->off = (uint)done->reply.data[0];
     async_release(r, 1, (int)r->done);
     return;
   }
@@ -631,44 +504,34 @@ on_read_done(struct vfs_async_req *r, int slot, const struct ipc_async_done *don
     return;
   }
 
-  vf->off += (uint)got;
+  vf->off = is_dir ? (uint)done->reply.data[0] : (vf->off + (uint)got);
   r->done += (uint32)got;
   r->retried_shrink = 0;
 
-  if(r->done >= r->total || (uint32)got < r->cur_chunk){
+  if(r->done >= r->total || (!is_dir && (uint32)got < r->cur_chunk)){
     async_release(r, 1, (int)r->done);
     return;
   }
-
-  if(async_submit_read_chunk(r, slot) < 0)
+  if(async_submit_chunk(r, slot, 0) < 0)
     async_release(r, 1, (r->done > 0) ? (int)r->done : -1);
 }
 
 static void
 on_write_done(struct vfs_async_req *r, int slot, const struct ipc_async_done *done)
 {
-  struct vfs_file *vf = &vfiles[r->vf_idx];
+  if(async_check_io_reply(r, done, 1, 0) < 0)
+    return;
 
-  if(done->ipc_ret != EIPC_OK){
-    if(done->ipc_ret == EIPC_DEAD)
-      vfs_mark_mount_dead(r->mnt);
-    async_release(r, 1, (r->done > 0) ? (int)r->done : -1);
-    return;
-  }
-  if(done->reply.status == FS_ERR_UNMOUNTED){
-    vfs_mark_mount_dead(r->mnt);
-    async_release(r, 1, (r->done > 0) ? (int)r->done : -1);
-    return;
-  }
   if(!r->aborted && done->reply.status == FS_ERR_NOSPC &&
      !r->retried_shrink && d_shrink_mount(r->mnt, 1) > 0){
     r->retried_shrink = 1;
-    if(async_submit_write_chunk(r, slot, 0) == 0)
+    if(async_submit_chunk(r, slot, 0) == 0)
       return;
     async_release(r, 1, (r->done > 0) ? (int)r->done : -1);
     return;
   }
 
+  struct vfs_file *vf = &vfiles[r->vf_idx];
   int w = done->reply.status;
   if(w < 0 || (uint32)w > r->cur_chunk){
     async_release(r, 1, (r->done > 0) ? (int)r->done : -1);
@@ -692,85 +555,15 @@ on_write_done(struct vfs_async_req *r, int slot, const struct ipc_async_done *do
     async_release(r, 1, (int)r->done);
     return;
   }
-  if(!vfs_file_inode_ok(vf)){
-    async_release(r, 1, (r->done > 0) ? (int)r->done : -1);
-    return;
-  }
-
-  if(async_submit_write_chunk(r, slot, 1) < 0)
-    async_release(r, 1, (r->done > 0) ? (int)r->done : -1);
-}
-
-static void
-on_getdents_done(struct vfs_async_req *r, int slot, const struct ipc_async_done *done)
-{
-  if(r->aborted){
-    if(done->ipc_ret == EIPC_DEAD ||
-       (done->ipc_ret == EIPC_OK && done->reply.status == FS_ERR_UNMOUNTED))
-      vfs_mark_mount_dead(r->mnt);
-    async_release(r, 0, -1);
-    return;
-  }
-  if(done->ipc_ret != EIPC_OK){
-    if(done->ipc_ret == EIPC_DEAD)
-      vfs_mark_mount_dead(r->mnt);
-    async_release(r, 1, (r->done > 0) ? (int)r->done : -1);
-    return;
-  }
-  if(done->reply.status == FS_ERR_UNMOUNTED){
-    vfs_mark_mount_dead(r->mnt);
-    async_release(r, 1, (r->done > 0) ? (int)r->done : -1);
-    return;
-  }
-
-  struct vfs_file *vf = &vfiles[r->vf_idx];
-  int got = done->reply.status;
-  uint next_off = (uint)done->reply.data[0];
-  if(got < 0 || (uint32)got > r->cur_chunk || !vfs_file_inode_ok(vf)){
-    async_release(r, 1, (r->done > 0) ? (int)r->done : -1);
-    return;
-  }
-  if(got == 0){
-    vf->off = next_off;
-    async_release(r, 1, (int)r->done);
-    return;
-  }
-  if(ipc_grant_write(r->rcvid, 0, r->done, async_bufs[slot], (uint32)got) != EIPC_OK){
-    async_release(r, 1, (r->done > 0) ? (int)r->done : -1);
-    return;
-  }
-
-  vf->off = next_off;
-  r->done += (uint32)got;
-  if(r->done >= r->total){
-    async_release(r, 1, (int)r->done);
-    return;
-  }
-  if(async_submit_getdents_chunk(r, slot) < 0)
+  if(!vfs_file_inode_ok(vf) || async_submit_chunk(r, slot, 1) < 0)
     async_release(r, 1, (r->done > 0) ? (int)r->done : -1);
 }
 
 static void
 on_fstat_done(struct vfs_async_req *r, const struct ipc_async_done *done)
 {
-  if(r->aborted){
-    if(done->ipc_ret == EIPC_DEAD ||
-       (done->ipc_ret == EIPC_OK && done->reply.status == FS_ERR_UNMOUNTED))
-      vfs_mark_mount_dead(r->mnt);
-    async_release(r, 0, -1);
+  if(async_check_io_reply(r, done, 0, 1) < 0)
     return;
-  }
-  if(done->ipc_ret != EIPC_OK){
-    if(done->ipc_ret == EIPC_DEAD)
-      vfs_mark_mount_dead(r->mnt);
-    async_release(r, 1, -1);
-    return;
-  }
-  if(done->reply.status == FS_ERR_UNMOUNTED){
-    vfs_mark_mount_dead(r->mnt);
-    async_release(r, 1, -1);
-    return;
-  }
 
   struct vfs_file *vf = &vfiles[r->vf_idx];
   if(done->reply.status != 0 || !vfs_file_inode_ok(vf)){
@@ -785,40 +578,8 @@ on_fstat_done(struct vfs_async_req *r, const struct ipc_async_done *done)
   st.type = (short)done->reply.data[0];
   st.nlink = (short)done->reply.data[1];
   st.size = done->reply.data[2];
-  if(ipc_grant_write(r->rcvid, 0, 0, &st, sizeof(st)) != EIPC_OK){
-    async_release(r, 1, -1);
-    return;
-  }
-  async_release(r, 1, 0);
-}
-
-static void
-on_mount_done(struct vfs_async_req *r, const struct ipc_async_done *done)
-{
-  struct mount *mnt = r->mnt;
-  int rc = vfs_mount_finish(mnt, done->ipc_ret, &done->reply, r->aborted);
+  int rc = (ipc_grant_write(r->rcvid, 0, 0, &st, sizeof(st)) == EIPC_OK) ? 0 : -1;
   async_release(r, 1, rc);
-}
-
-static void
-on_umount_done(struct vfs_async_req *r, const struct ipc_async_done *done)
-{
-  struct mount *mnt = r->mnt;
-  int ok = (done->ipc_ret == EIPC_DEAD) ||
-           (done->ipc_ret == EIPC_OK &&
-            (done->reply.status == 0 || done->reply.status == FS_ERR_UNMOUNTED));
-  memset(mnt, 0, sizeof(*mnt));
-  async_release(r, 1, ok ? 0 : -1);
-}
-
-static void
-on_fsck_done(struct vfs_async_req *r, const struct ipc_async_done *done)
-{
-  if(r->fstype > FS_NONE && r->fstype < FS_MAX)
-    fsck_busy[r->fstype] = 0;
-  int status = (done->ipc_ret == EIPC_OK && done->reply.status >= 0)
-               ? done->reply.status : -1;
-  async_release(r, 1, status);
 }
 
 void
@@ -838,26 +599,36 @@ vfs_async_pump_completions(void)
       switch(r->kind){
       case VFS_ASYNC_READ:
       case VFS_ASYNC_EXEC_READ:
+      case VFS_ASYNC_GETDENTS:
         on_read_done(r, (int)slot, &done[i]);
         break;
       case VFS_ASYNC_WRITE:
         on_write_done(r, (int)slot, &done[i]);
         break;
-      case VFS_ASYNC_GETDENTS:
-        on_getdents_done(r, (int)slot, &done[i]);
-        break;
       case VFS_ASYNC_FSTAT:
         on_fstat_done(r, &done[i]);
         break;
-      case VFS_ASYNC_MOUNT:
-        on_mount_done(r, &done[i]);
+      case VFS_ASYNC_MOUNT: {
+        int rc = vfs_mount_finish(r->mnt, done[i].ipc_ret, &done[i].reply, r->aborted);
+        async_release(r, 1, rc);
         break;
-      case VFS_ASYNC_UMOUNT:
-        on_umount_done(r, &done[i]);
+      }
+      case VFS_ASYNC_UMOUNT: {
+        int ok = (done[i].ipc_ret == EIPC_DEAD) ||
+                 (done[i].ipc_ret == EIPC_OK &&
+                  (done[i].reply.status == 0 || done[i].reply.status == FS_ERR_UNMOUNTED));
+        memset(r->mnt, 0, sizeof(*r->mnt));
+        async_release(r, 1, ok ? 0 : -1);
         break;
-      case VFS_ASYNC_FSCK:
-        on_fsck_done(r, &done[i]);
+      }
+      case VFS_ASYNC_FSCK: {
+        if(r->fstype > FS_NONE && r->fstype < FS_MAX)
+          fsck_busy[r->fstype] = 0;
+        int st = (done[i].ipc_ret == EIPC_OK && done[i].reply.status >= 0)
+                 ? done[i].reply.status : -1;
+        async_release(r, 1, st);
         break;
+      }
       default:
         break;
       }
@@ -884,7 +655,6 @@ vfs_async_on_proc_exit(int pid)
   if(pid <= 0)
     return;
 
-  // Drop any queued pending requests belonging to the exiting process.
   uint n = pending_cnt;
   for(uint i = 0; i < n; i++){
     struct ipc_request_msg saved = pending_q[pending_head];
@@ -894,8 +664,6 @@ vfs_async_on_proc_exit(int pid)
       (void)vfs_async_park_req(&saved);
   }
 
-  // Mark active in-flight async requests from pid as aborted so completion
-  // drops pinned vfile/vnode refs without replying to a dead rcvid.
   for(int i = 0; i < VFS_MAX_ASYNC; i++){
     if(async_reqs[i].kind != VFS_ASYNC_NONE && async_reqs[i].pid == pid)
       async_reqs[i].aborted = 1;

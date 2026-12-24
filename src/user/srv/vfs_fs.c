@@ -251,102 +251,6 @@ fs_dispatch(struct vnode *vp, const struct ipc_request_msg *req,
   return rep->status;
 }
 
-static int
-fs_call_vnode(struct vnode *vp, const struct ipc_request_msg *req,
-              struct ipc_reply_msg *rep, const struct ipc_grant *g, int ngrants)
-{
-  int st = fs_dispatch(vp, req, rep, g, ngrants);
-  return (st < 0) ? -1 : st;
-}
-
-int
-fs_read(struct vnode *vp, void *dst, uint off, uint n)
-{
-  if(n == 0)
-    return 0;
-  if(vp == 0 || vp->mnt == 0)
-    return -1;
-
-  struct ipc_request_msg req;
-  struct ipc_reply_msg rep;
-  struct ipc_grant g;
-  memset(&req, 0, sizeof(req));
-  memset(&rep, 0, sizeof(rep));
-  req.tag = FS_OP_READ;
-  req.data[0] = (uint64)vp->inum;
-  req.data[1] = (uint64)off;
-  req.data[2] = (uint64)n;
-  g.va = (uint64)dst;
-  g.len = n;
-  g.flags = IPC_GRANT_W;
-
-  int st = fs_dispatch(vp, &req, &rep, &g, 1);
-  if(st == FS_ERR_NOSPC && d_shrink_mount(vp->mnt, 1) > 0){
-    memset(&rep, 0, sizeof(rep));
-    st = fs_dispatch(vp, &req, &rep, &g, 1);
-  }
-  return (st < 0 || (uint)st > n) ? -1 : st;
-}
-
-int
-fs_readdir(struct vnode *vp, void *dst, uint *off, uint n)
-{
-  if(off == 0)
-    return -1;
-  if(n == 0)
-    return 0;
-  if(vp == 0 || vp->mnt == 0)
-    return -1;
-
-  struct ipc_request_msg req;
-  struct ipc_reply_msg rep;
-  struct ipc_grant g;
-  memset(&req, 0, sizeof(req));
-  memset(&rep, 0, sizeof(rep));
-  req.tag = FS_OP_READDIR;
-  req.data[0] = (uint64)vp->inum;
-  req.data[1] = (uint64)*off;
-  req.data[2] = (uint64)n;
-  g.va = (uint64)dst;
-  g.len = n;
-  g.flags = IPC_GRANT_W;
-
-  int st = fs_call_vnode(vp, &req, &rep, &g, 1);
-  if(st < 0 || (uint)st > n)
-    return -1;
-  *off = (uint)rep.data[0];
-  return st;
-}
-
-int
-fs_write(struct vnode *vp, const void *src, uint off, uint n)
-{
-  if(n == 0)
-    return 0;
-  if(vp == 0 || vp->mnt == 0)
-    return -1;
-
-  struct ipc_request_msg req;
-  struct ipc_reply_msg rep;
-  struct ipc_grant g;
-  memset(&req, 0, sizeof(req));
-  memset(&rep, 0, sizeof(rep));
-  req.tag = FS_OP_WRITE;
-  req.data[0] = (uint64)vp->inum;
-  req.data[1] = (uint64)off;
-  req.data[2] = (uint64)n;
-  g.va = (uint64)src;
-  g.len = n;
-  g.flags = IPC_GRANT_R;
-
-  int st = fs_dispatch(vp, &req, &rep, &g, 1);
-  if(st == FS_ERR_NOSPC && d_shrink_mount(vp->mnt, 1) > 0){
-    memset(&rep, 0, sizeof(rep));
-    st = fs_dispatch(vp, &req, &rep, &g, 1);
-  }
-  return (st < 0 || (uint)st > n) ? -1 : st;
-}
-
 int
 fs_stat(struct vnode *vp, struct stat *st)
 {
@@ -384,7 +288,7 @@ fs_trunc(struct vnode *vp)
   memset(&rep, 0, sizeof(rep));
   req.tag = FS_OP_TRUNC;
   req.data[0] = (uint64)vp->inum;
-  return (fs_call_vnode(vp, &req, &rep, 0, 0) == 0) ? 0 : -1;
+  return (fs_dispatch(vp, &req, &rep, 0, 0) == 0) ? 0 : -1;
 }
 
 struct vnode *
@@ -553,33 +457,6 @@ fs_mount_rpc(struct mount *mnt, struct ipc_reply_msg *rep)
 }
 
 int
-fs_mount_volume(struct mount *mnt)
-{
-  if(mnt->root != 0)
-    return -1;
-
-  struct ipc_reply_msg rep;
-  if(fs_mount_rpc(mnt, &rep) != EIPC_OK || rep.status != 0)
-    return -1;
-
-  struct vnode *rvp = fs_attach(mnt, rep.data[0],
-                                (short)rep.data[1], (short)rep.data[2],
-                                (short)rep.data[3]);
-  if(rvp == 0){
-    (void)fs_unmount_volume(mnt);
-    return -1;
-  }
-
-  mnt->root = d_alloc_root(mnt, rvp);
-  vput(rvp);
-  if(mnt->root == 0){
-    (void)fs_unmount_volume(mnt);
-    return -1;
-  }
-  return 0;
-}
-
-int
 fs_unmount_volume(struct mount *mnt)
 {
   int cap = fs_cap_for(mnt->fstype);
@@ -597,23 +474,4 @@ fs_unmount_volume(struct mount *mnt)
   if(rc != EIPC_OK)
     return -1;
   return (rep.status == 0 || rep.status == FS_ERR_UNMOUNTED) ? 0 : -1;
-}
-
-int
-fs_fsck_volume(enum fs_type fstype, uint dev)
-{
-  int cap = fs_cap_for(fstype);
-  if(cap < 0)
-    return -1;
-
-  struct ipc_request_msg req;
-  struct ipc_reply_msg rep;
-  memset(&req, 0, sizeof(req));
-  memset(&rep, 0, sizeof(rep));
-  req.tag = FS_OP_FSCK;
-  req.data[0] = (uint64)dev;
-  int rc = ipc_call(cap, &req, &rep);
-  if(rc != EIPC_OK || rep.status < 0)
-    return -1;
-  return rep.status;
 }

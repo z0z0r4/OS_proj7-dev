@@ -1110,18 +1110,6 @@ vfs_mount_finish(struct mount *mnt, int ipc_ret,
 }
 
 int
-vfs_do_mount(int pid, char *fstype_str, char *path, int dev)
-{
-  struct mount *mnt = 0;
-  if(vfs_mount_begin(pid, fstype_str, path, dev, &mnt) < 0)
-    return -1;
-
-  struct ipc_reply_msg rep;
-  int rc = fs_mount_rpc(mnt, &rep);
-  return vfs_mount_finish(mnt, rc, &rep, 0);
-}
-
-int
 vfs_umount_prepare(int pid, char *path, struct mount **mnt_out)
 {
   if(path == 0 || path[0] == '\0' || (path[0] == '/' && path[1] == '\0'))
@@ -1184,22 +1172,6 @@ vfs_umount_detach(struct mount *mnt)
 }
 
 int
-vfs_do_umount(int pid, char *path)
-{
-  struct mount *mnt = 0;
-  int prc = vfs_umount_prepare(pid, path, &mnt);
-  if(prc == 1)
-    return 0;
-  if(prc < 0 || mnt == 0)
-    return -1;
-
-  vfs_umount_detach(mnt);
-  int um_rc = fs_unmount_volume(mnt);
-  memset(mnt, 0, sizeof(*mnt));
-  return (um_rc == 0) ? 0 : -1;
-}
-
-int
 vfs_fsck_validate(char *fstype_str, int dev, enum fs_type *type_out)
 {
   if(fstype_str == 0 || !vfs_valid_mount_dev(dev))
@@ -1219,13 +1191,4 @@ vfs_fsck_validate(char *fstype_str, int dev, enum fs_type *type_out)
   if(type_out)
     *type_out = type;
   return 0;
-}
-
-int
-vfs_do_fsck(char *fstype_str, int dev)
-{
-  enum fs_type type = FS_NONE;
-  if(vfs_fsck_validate(fstype_str, dev, &type) < 0)
-    return -1;
-  return fs_fsck_volume(type, (uint)dev);
 }

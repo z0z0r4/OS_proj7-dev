@@ -220,9 +220,6 @@ int           vfs_mount_busy(struct mount *mnt);
 int           vfs_mount_busy_live(struct mount *mnt);
 int           vfs_mount_has_extra_refs(struct mount *mnt);
 
-int           fs_read(struct vnode *vp, void *dst, uint off, uint n);
-int           fs_readdir(struct vnode *vp, void *dst, uint *off, uint n);
-int           fs_write(struct vnode *vp, const void *src, uint off, uint n);
 int           fs_stat(struct vnode *vp, struct stat *st);
 int           fs_trunc(struct vnode *vp);
 struct vnode *fs_lookup(struct vnode *dp, const char *name);
@@ -233,9 +230,7 @@ struct vnode *fs_create(struct vnode *dp, const char *name, short type,
 int           fs_unlink(struct vnode *dp, const char *name);
 int           fs_link(struct vnode *ip, struct vnode *dp, const char *name);
 int           fs_mount_rpc(struct mount *mnt, struct ipc_reply_msg *rep);
-int           fs_mount_volume(struct mount *mnt);
 int           fs_unmount_volume(struct mount *mnt);
-int           fs_fsck_volume(enum fs_type fstype, uint dev);
 
 // vfs_dcache.c: Tree-based directory entry cache (dcache)
 void           dcache_init(void);
@@ -273,9 +268,6 @@ struct vnode *vfs_create_path(int pid, char *path, short type,
                               short major, short minor, int open_existing);
 int           vfs_unlink_path(int pid, char *path);
 int           vfs_link_path(int pid, char *oldpath, char *newpath);
-int           vfs_do_mount(int pid, char *fstype_str, char *path, int dev);
-int           vfs_do_umount(int pid, char *path);
-int           vfs_do_fsck(char *fstype_str, int dev);
 int           vfs_mount_begin(int pid, char *fstype_str, char *path, int dev,
                               struct mount **mnt_out);
 void          vfs_mount_abort(struct mount *mnt);
