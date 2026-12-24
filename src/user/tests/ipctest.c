@@ -2401,6 +2401,18 @@ static uchar acall_in_buf[NIPC_ASYNC_PER_PROC][256];
 static uchar acall_out_buf[NIPC_ASYNC_PER_PROC][256];
 static uchar acall_cow_page[4096] __attribute__((aligned(4096)));
 
+static int
+acall_recv_reap(int rep_r, struct ipc_async_done *out, int max_n)
+{
+  struct ipc_request_msg ev;
+  ASSERT_EQ(ipc_recv(rep_r, &ev), EIPC_OK, "acall recv notify");
+  ASSERT_EQ(ev.tag, IPC_TAG_NOTIFY, "acall event is notify");
+  ASSERT_EQ((ev.notify & IPC_NOTIFY_ASYNC) != 0, 1, "acall IPC_NOTIFY_ASYNC set");
+  int n = ipc_areap(rep_r, out, max_n);
+  ASSERT_EQ(n > 0 && n <= max_n, 1, "acall areap count");
+  return n;
+}
+
 // 16. Test kernel AsyncCall primitive (ipc_acall / ipc_areap):
 //   - Concurrent 16x out-of-order replies + bidirectional grants + CAP_R-only reply_ep
 //   - Partial ipc_areap() level-triggered re-arm + ipc_grant_cap rejection on async rcvid
@@ -2540,15 +2552,8 @@ test_async_call_primitive(void)
   memset(seen, 0, sizeof(seen));
   int reaped_total = 0;
   while(reaped_total < NIPC_ASYNC_PER_PROC){
-    struct ipc_request_msg ev;
-    memset(&ev, 0, sizeof(ev));
-    ASSERT_EQ(ipc_recv(rep_r, &ev), EIPC_OK, "acall recv notify on CAP_R-only ep");
-    ASSERT_EQ(ev.tag, IPC_TAG_NOTIFY, "acall event is notify");
-    ASSERT_EQ((ev.notify & IPC_NOTIFY_ASYNC) != 0, 1, "acall IPC_NOTIFY_ASYNC set");
-
     struct ipc_async_done done[3];
-    int n = ipc_areap(rep_r, done, 3);
-    ASSERT_EQ(n > 0 && n <= 3, 1, "acall partial areap count");
+    int n = acall_recv_reap(rep_r, done, 3);
     for(int k = 0; k < n; k++){
       int idx = (int)(done[k].cookie - 0x1000ULL);
       ASSERT_EQ(idx >= 0 && idx < NIPC_ASYNC_PER_PROC, 1, "acall cookie range");
@@ -2579,12 +2584,8 @@ test_async_call_primitive(void)
   memset(cseen, 0, sizeof(cseen));
   int creaped = 0;
   while(creaped < crash_n){
-    struct ipc_request_msg ev;
-    ASSERT_EQ(ipc_recv(rep_r, &ev), EIPC_OK, "acall recv crash notify");
-    ASSERT_EQ(ev.tag, IPC_TAG_NOTIFY, "acall crash event notify");
     struct ipc_async_done done[6];
-    int n = ipc_areap(rep_r, done, 6);
-    ASSERT_EQ(n > 0, 1, "acall crash areap > 0");
+    int n = acall_recv_reap(rep_r, done, 6);
     for(int k = 0; k < n; k++){
       int idx = (int)(done[k].cookie - 0x2000ULL);
       ASSERT_EQ(idx >= 0 && idx < crash_n, 1, "acall crash cookie range");
@@ -2683,11 +2684,8 @@ test_async_call_primitive(void)
   }
   int got_lazy = 0;
   while(got_lazy < 8){
-    struct ipc_request_msg ev;
-    ASSERT_EQ(ipc_recv(r2_r, &ev), EIPC_OK, "acall lazy recv");
     struct ipc_async_done done[8];
-    int n = ipc_areap(r2_r, done, 8);
-    ASSERT_EQ(n > 0, 1, "acall lazy areap");
+    int n = acall_recv_reap(r2_r, done, 8);
     for(int k = 0; k < n; k++){
       ASSERT_EQ(done[k].ipc_ret, EIPC_OK, "acall lazy ipc_ret");
       ASSERT_EQ(done[k].reply.status, EIPC_OK, "acall lazy copy OK");
@@ -2725,10 +2723,8 @@ test_async_call_primitive(void)
     // Parent also writes second half of the same page concurrently while server writes first half!
     acall_cow_page[2048] = 0x22;
 
-    struct ipc_request_msg ev;
-    ASSERT_EQ(ipc_recv(r2_r, &ev), EIPC_OK, "acall cow recv");
     struct ipc_async_done done;
-    ASSERT_EQ(ipc_areap(r2_r, &done, 1), 1, "acall cow areap");
+    ASSERT_EQ(acall_recv_reap(r2_r, &done, 1), 1, "acall cow areap");
     ASSERT_EQ(done.ipc_ret, EIPC_OK, "acall cow ipc_ret");
     ASSERT_EQ(done.reply.status, EIPC_OK, "acall cow reply OK");
     for(int b = 0; b < 1024; b++)
@@ -2815,12 +2811,8 @@ test_async_call_primitive(void)
                 EIPC_OK, "full quota after reply_cap close");
     int got = 0;
     while(got < NIPC_ASYNC_PER_PROC){
-      struct ipc_request_msg ev;
-      ASSERT_EQ(ipc_recv(r2_r, &ev), EIPC_OK, "reap full quota notify");
       struct ipc_async_done done[8];
-      int n = ipc_areap(r2_r, done, 8);
-      ASSERT_EQ(n > 0, 1, "reap full quota count");
-      got += n;
+      got += acall_recv_reap(r2_r, done, 8);
     }
   }
 
