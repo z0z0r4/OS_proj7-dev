@@ -1,6 +1,6 @@
-# 单线程异步 IPC（`AsyncCall`）与文件系统无阻塞化交接方案
+# 单线程异步 IPC（`AsyncCall`）与文件系统无阻塞化方案与落地记录
 
-本文档整理全链路文件与 I/O 子系统的阻塞审计结论、已完成的两项前置基础改造，以及后续交接实现的 **`AsyncCall` 内核原语 + 文件系统单线程异步化** 完整技术规范。
+本文档记录全链路文件与 I/O 子系统的阻塞审计结论、前置基础改造，以及已落地实现的 **`AsyncCall` 内核原语 + 文件系统与 VFS 单线程异步化** 完整技术规范与关键实现调整。
 
 ---
 
@@ -158,3 +158,21 @@
    ```bash
    make verify-all
    ```
+
+---
+
+## 七、落地实现状态与关键工程调整
+
+上述三项任务已全部在 `feat/async-ipc-and-fs` 上分步原子实现并通过双架构全量回归：
+
+1. **任务 1：内核 `AsyncCall` 原语（[ipc.h](../../src/kernel/include/ipc.h)、[ipc.c](../../src/kernel/ipc/ipc.c)、[ipctest.c](../../src/user/tests/ipctest.c)）**
+   - 采用方案 A（`SYS_ipc_acall = 61` + `SYS_ipc_areap = 62` + `IPC_NOTIFY_ASYNC = (1ULL << 63)` + 56 B `struct ipc_async_done`），静态槽池 `NIPC_ASYNC = 128`、单进程上限 `NIPC_ASYNC_PER_PROC = 16`；
+   - 统一 8 位低位 `rcvid` 编码（`bit 0` 区分同步/异步，`bits 1..7` 统一承载 `0..127` 索引，高位保留 56 位 `ipc_reply_gen`），`ep->sendq` 使用轻量 `ipc_sq_node` 统一维护同步与异步请求严格 FIFO；
+   - 确立严格单端点锁序 `ep->lock -> async_lock -> p->lock`（绝不同时持有两把 `ep->lock`），引入 `ASYNC_COMPLETING` / `ASYNC_DETACHING` 两阶段交接彻底消除锁反转与丢失唤醒；
+   - `ep_has_potential_producers_locked()` 纳入 `async_inflight_refs` 与 `compq_head`，使纯 `CAP_R` 私有回复端点可直接等待 `ipc_acall` 而不误报 `EIPC_DEAD`；`ipc_areap()` 在部分收割后自动重装 `IPC_NOTIFY_ASYNC`、排空后清除该位防止空转；`ipc_close(reply_cap)` 与 `ipc_proc_clear_image()` 同步取消并排空绑定槽位与 `grant_in_use`，即刻归还配额。
+2. **任务 2：`*fsd`（`bcache` + `xv6fs_log` + `fs_server`）异步化（[bcache.c](../../src/user/lib/bcache.c)、[xv6fs_log.c](../../src/user/srv/xv6fs_log.c)、[fs_server.c](../../src/user/srv/fs_server.c)、[bcachetest.c](../../src/user/tests/bcachetest.c)）**
+   - 为 `bcache` 提供双通道异步挂载 `bcache_attach_async(bc, event_cap, pipe_cap)`：专用 `pipe_cap` 支撑 `bcache_flush()` / `bcache_write_contig()` / `bcache_write_runs()` 及 `xv6fs_log.c` `write_log()` / `install_trans()` 阶段内最多 `BCACHE_PIPE_SLOTS = 8` 批并发写流水线（严格保持 WAL 四阶段屏障）；`event_cap`（即 `fs_srv->recv_cap`）支撑 `bcache_try_read()` / `bcache_prefetch()` 非阻塞冷读、同块去重与临时 `B_ERROR` 错误传播（避免错误重试死循环）；
+   - `fs_server` 增加 `FS_ERR_AGAIN` 挂起表 `waiters[32]` 与 `deferred[32]` FIFO 写屏障队列，使三大后端（`xv6fsd` / `ext2d` / `fat32d`）的并发 `FS_OP_READ`（及 `xv6fsd` `FS_OP_LOOKUP`）异步推进且缓存命中 / `FS_OP_STAT` / `FS_OP_PING` 可插队响应，写/变更/卸载操作则无丢失有序等待活跃读批完成后原子执行。
+3. **任务 3：`vfsd` 异步解耦（[vfs_async.c](../../src/user/srv/vfs_async.c)、[vfsd.c](../../src/user/srv/vfsd.c)、[vfs_mount.c](../../src/user/srv/vfs_mount.c)、[fdtest.c](../../src/user/tests/fdtest.c)）**
+   - 拆分独立模块 `vfs_async.c`（16 个并发异步槽 + 独立 16 KiB 暂存缓冲 + 64 槽背压/串行等待队列 `pending_q`），将 `VFS_OP_READ` / `VFS_OP_WRITE` / `VFS_OP_GETDENTS` / `EXEC_OP_READ` / `VFS_OP_FSTAT` / `VFS_OP_MOUNT` / `VFS_OP_UMOUNT` / `VFS_OP_FSCK` 全部改为基于 `ipc_acall` + `VFS_DEFERRED` 的非阻塞推进；
+   - 保留每 `vfs_file` `io_busy`（共享 FD 偏移顺序）、每 `vnode` `write_busy` / `io_inflight`（写原子性与 `O_TRUNC`/`stat` 一致性）、每卷 `fsck_busy` / `MOUNTING`（挂载点防删与卷级互斥），并在进程中途被杀后由 `vfs_umount_prepare()` 对仅剩排空态 `aborted` 请求的挂载点自动挂起重试，避免 `kill + wait + umount` 误报 `EBUSY`。
