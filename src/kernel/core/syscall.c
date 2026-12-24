@@ -126,6 +126,8 @@ extern uint64 sys_execve(void);
 extern uint64 sys_ipc_cap_set_name(void);
 extern uint64 sys_ipc_cap_get_name(void);
 extern uint64 sys_ipc_cap_find(void);
+extern uint64 sys_ipc_acall(void);
+extern uint64 sys_ipc_areap(void);
 
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
@@ -176,6 +178,8 @@ static uint64 (*syscalls[])(void) = {
 [SYS_ipc_cap_set_name]     sys_ipc_cap_set_name,
 [SYS_ipc_cap_get_name]     sys_ipc_cap_get_name,
 [SYS_ipc_cap_find]         sys_ipc_cap_find,
+[SYS_ipc_acall]            sys_ipc_acall,
+[SYS_ipc_areap]            sys_ipc_areap,
 };
 
 void

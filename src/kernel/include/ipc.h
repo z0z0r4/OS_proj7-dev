@@ -22,7 +22,10 @@
 #define CAP_NAME_SELF   "self"
 
 // Asynchronous notification tag bit (placed in ipc_msg.tag)
-#define IPC_TAG_NOTIFY  (1ULL << 63)
+#define IPC_TAG_NOTIFY   (1ULL << 63)
+
+// Kernel-delivered notification bit signalling completed AsyncCall items
+#define IPC_NOTIFY_ASYNC (1ULL << 63)
 
 // Capability access rights
 #define CAP_R           (1U << 0)   // Exclusive receive right (at most 1 per endpoint; non-inheritable)
@@ -67,9 +70,18 @@ struct ipc_reply_msg {
   uint64 data[IPC_MSG_WORDS];       // Inline reply words
 };
 
+// Fixed-size AsyncCall completion record reaped via ipc_areap()
+struct ipc_async_done {
+  uint64               cookie;      // Caller-supplied correlation identifier
+  int                  ipc_ret;     // EIPC_OK (0) or EIPC_DEAD (-2)
+  int                  reserved;    // Zero padding
+  struct ipc_reply_msg reply;       // Service reply (valid when ipc_ret == EIPC_OK)
+};
+
 _Static_assert(sizeof(struct ipc_grant) == 16, "ipc_grant must be 16 bytes");
 _Static_assert(sizeof(struct ipc_request_msg) == 96, "ipc_request_msg must be 96 bytes");
 _Static_assert(sizeof(struct ipc_reply_msg) == 40, "ipc_reply_msg must be 40 bytes");
+_Static_assert(sizeof(struct ipc_async_done) == 56, "ipc_async_done must be 56 bytes");
 
 struct ipc_endpoint;
 

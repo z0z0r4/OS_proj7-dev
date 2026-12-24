@@ -113,6 +113,12 @@ handle_open(const struct ipc_request_msg *req)
   }
 
   if((omode & O_TRUNC) && vn->type == T_FILE){
+    if(vn->io_inflight > 0){
+      vput(vn);
+      vp->ofile[fd] = -1;
+      vfiles[vf_idx].refcnt = 0;
+      return (vfs_async_park_req(req) == 0) ? VFS_DEFERRED : -1;
+    }
     if(fs_trunc(vn) < 0){
       vput(vn);
       vp->ofile[fd] = -1;
@@ -153,7 +159,8 @@ handle_getdents(const struct ipc_request_msg *req)
   if(vp == 0 || vp->ofile[fd] < 0)
     return -1;
 
-  struct vfs_file *vf = &vfiles[vp->ofile[fd]];
+  int vf_idx = vp->ofile[fd];
+  struct vfs_file *vf = &vfiles[vf_idx];
   if(!vf->readable || vf->type != VF_INODE || vf->vp == 0 || vf->vp->type != T_DIR)
     return -1;
   if(!vfile_inode_ok(vf))
@@ -163,29 +170,7 @@ handle_getdents(const struct ipc_request_msg *req)
   if((req->grant_flags[0] & IPC_GRANT_W) == 0 || req->grant_len[0] < (uint32)n)
     return -1;
 
-  uint32 total = 0;
-  while(total < (uint32)n){
-    uint32 chunk = (uint32)n - total;
-    if(chunk > STAGE_SZ)
-      chunk = STAGE_SZ;
-    if(chunk <= FS_DIRENT_HDR_SIZE)
-      return (total > 0) ? (int)total : -1;
-
-    uint next_off = vf->off;
-    int r = fs_readdir(vf->vp, vfs_stage, &next_off, chunk);
-    if(r < 0 || (uint32)r > chunk || !vfile_inode_ok(vf))
-      return (total > 0) ? (int)total : -1;
-    if(r == 0){
-      vf->off = next_off;
-      break;
-    }
-
-    if(ipc_grant_write(req->rcvid, 0, total, vfs_stage, (uint32)r) != EIPC_OK)
-      return (total > 0) ? (int)total : -1;
-    vf->off = next_off;
-    total += (uint32)r;
-  }
-  return (int)total;
+  return vfs_async_start_getdents(req, vf_idx, (uint32)n);
 }
 
 static int
@@ -234,27 +219,7 @@ handle_read(const struct ipc_request_msg *req)
   if(vf->type == VF_INODE && vf->vp != 0){
     if(!vfile_inode_ok(vf) || vf->vp->type == T_DIR)
       return -1;
-
-    uint32 total = 0;
-    while(total < (uint32)n){
-      uint32 chunk = (uint32)n - total;
-      if(chunk > STAGE_SZ)
-        chunk = STAGE_SZ;
-
-      int r = fs_read(vf->vp, vfs_stage, vf->off, chunk);
-      if(r < 0 || (uint32)r > chunk || !vfile_inode_ok(vf))
-        return (total > 0) ? (int)total : -1;
-      if(r == 0)
-        break;
-
-      if(ipc_grant_write(req->rcvid, 0, total, vfs_stage, (uint32)r) != EIPC_OK)
-        return (total > 0) ? (int)total : -1;
-      vf->off += (uint)r;
-      total += (uint32)r;
-      if((uint32)r < chunk)
-        break;
-    }
-    return (int)total;
+    return vfs_async_start_read(req, vp->ofile[fd], (uint32)n);
   }
 
   return -1;
@@ -319,24 +284,7 @@ handle_write(const struct ipc_request_msg *req)
   if(vf->type == VF_INODE && vf->vp != 0){
     if(!vfile_inode_ok(vf))
       return -1;
-    uint32 done = 0;
-    while(done < (uint32)n){
-      uint32 chunk = (uint32)n - done;
-      if(chunk > STAGE_SZ)
-        chunk = STAGE_SZ;
-      if(ipc_grant_read(req->rcvid, 0, vfs_stage, done, chunk) != EIPC_OK)
-        return (done > 0) ? (int)done : -1;
-      int w = fs_write(vf->vp, vfs_stage, vf->off, chunk);
-      if(w < 0 || (uint32)w > chunk)
-        return (done > 0) ? (int)done : -1;
-      if(w > 0){
-        vf->off += (uint)w;
-        done += (uint32)w;
-      }
-      if((uint32)w < chunk)
-        return (done > 0) ? (int)done : -1;
-    }
-    return (int)done;
+    return vfs_async_start_write(req, vp->ofile[fd], (uint32)n);
   }
 
   return -1;
@@ -393,6 +341,10 @@ handle_stat(const struct ipc_request_msg *req)
   struct vnode *vn = vfs_namei(req->sender_pid, path);
   if(vn == 0)
     return -1;
+  if(vn->write_busy > 0){
+    vput(vn);
+    return (vfs_async_park_req(req) == 0) ? VFS_DEFERRED : -1;
+  }
 
   struct stat st;
   int rc = fs_stat(vn, &st);
@@ -419,7 +371,8 @@ handle_fstat(const struct ipc_request_msg *req)
   if(vp == 0 || vp->ofile[fd] < 0)
     return -1;
 
-  struct vfs_file *vf = &vfiles[vp->ofile[fd]];
+  int vf_idx = vp->ofile[fd];
+  struct vfs_file *vf = &vfiles[vf_idx];
   struct stat st;
   if(vf->type == VF_CONSOLE){
     memset(&st, 0, sizeof(st));
@@ -431,8 +384,7 @@ handle_fstat(const struct ipc_request_msg *req)
   } else if(vf->type == VF_INODE && vf->vp != 0){
     if(!vfile_inode_ok(vf))
       return -1;
-    if(fs_stat(vf->vp, &st) < 0 || !vfile_inode_ok(vf))
-      return -1;
+    return vfs_async_start_fstat(req, vf_idx);
   } else {
     return -1;
   }
@@ -576,7 +528,7 @@ handle_mount(const struct ipc_request_msg *req)
   if(extract_path_grant(req, 0, fstype, sizeof(fstype)) < 0 ||
      extract_path_grant(req, 1, path, MAXPATH) < 0)
     return -1;
-  return vfs_do_mount(req->sender_pid, fstype, path, (int)req->data[0]);
+  return vfs_async_start_mount(req, fstype, path, (int)req->data[0]);
 }
 
 static int
@@ -585,7 +537,7 @@ handle_umount(const struct ipc_request_msg *req)
   char path[MAXPATH];
   if(extract_path_grant(req, 0, path, MAXPATH) < 0)
     return -1;
-  return vfs_do_umount(req->sender_pid, path);
+  return vfs_async_start_umount(req, path);
 }
 
 static int
@@ -594,7 +546,7 @@ handle_fsck(const struct ipc_request_msg *req)
   char fstype[VFS_MAX_FSTYPE];
   if(extract_path_grant(req, 0, fstype, sizeof(fstype)) < 0)
     return -1;
-  return vfs_do_fsck(fstype, (int)req->data[0]);
+  return vfs_async_start_fsck(req, fstype, (int)req->data[0]);
 }
 
 // ---- Kernel-only ELF loader handlers (sender_pid == 0 strictly enforced) ----
@@ -655,12 +607,7 @@ handle_exec_read(const struct ipc_request_msg *req)
   if((req->grant_flags[0] & IPC_GRANT_W) == 0 || req->grant_len[0] < (uint32)n)
     return -1;
 
-  int r = fs_read(exec_slots[slot].vp, vfs_stage, (uint)off, (uint)n);
-  if(r < 0 || (uint64)r > n)
-    return -1;
-  if(r > 0 && ipc_grant_write(req->rcvid, 0, 0, vfs_stage, (uint32)r) != EIPC_OK)
-    return -1;
-  return r;
+  return vfs_async_start_exec_read(req, exec_slots[slot].vp, (uint)off, (uint32)n);
 }
 
 static int
@@ -680,6 +627,89 @@ handle_exec_close(const struct ipc_request_msg *req)
   if(vn != 0)
     vput(vn);
   return 0;
+}
+
+void
+vfs_dispatch_request(const struct ipc_request_msg *req)
+{
+  int status;
+  uint64 d0 = 0;
+  switch(req->tag){
+  case VFS_OP_PING:
+    status = 0;
+    break;
+  case VFS_OP_OPEN:
+    status = handle_open(req);
+    break;
+  case VFS_OP_READ:
+    status = handle_read(req);
+    break;
+  case VFS_OP_WRITE:
+    status = handle_write(req);
+    break;
+  case VFS_OP_CLOSE:
+    status = handle_close(req);
+    break;
+  case VFS_OP_DUP:
+    status = handle_dup(req);
+    break;
+  case VFS_OP_FSTAT:
+    status = handle_fstat(req);
+    break;
+  case VFS_OP_PIPE:
+    status = handle_pipe(req);
+    break;
+  case VFS_OP_CHDIR:
+    status = handle_chdir(req);
+    break;
+  case VFS_OP_MKDIR:
+    status = handle_mkdir(req);
+    break;
+  case VFS_OP_MKNOD:
+    status = handle_mknod(req);
+    break;
+  case VFS_OP_UNLINK:
+    status = handle_unlink(req);
+    break;
+  case VFS_OP_LINK:
+    status = handle_link(req);
+    break;
+  case VFS_OP_MOUNT:
+    status = handle_mount(req);
+    break;
+  case VFS_OP_UMOUNT:
+    status = handle_umount(req);
+    break;
+  case VFS_OP_FSCK:
+    status = handle_fsck(req);
+    break;
+  case VFS_OP_GETDENTS:
+    status = handle_getdents(req);
+    break;
+  case VFS_OP_STAT:
+    status = handle_stat(req);
+    break;
+  case EXEC_OP_OPEN:
+    status = handle_exec_open(req, &d0);
+    break;
+  case EXEC_OP_READ:
+    status = handle_exec_read(req);
+    break;
+  case EXEC_OP_CLOSE:
+    status = handle_exec_close(req);
+    break;
+  case PROC_HOOK_FORK:
+    status = handle_hook_fork(req);
+    break;
+  case PROC_HOOK_EXIT:
+    status = handle_hook_exit(req);
+    break;
+  default:
+    status = EIPC_INVAL;
+    break;
+  }
+  if(status != VFS_DEFERRED)
+    vfs_reply_status(req->rcvid, status, d0);
 }
 
 int
@@ -712,6 +742,8 @@ main(void)
   struct ipc_request_msg req;
   while(ipc_loop_next(&vfs_srv_loop, &req) == EIPC_OK){
     if(req.tag == IPC_TAG_NOTIFY){
+      if((req.notify & IPC_NOTIFY_ASYNC) || vfs_async_active_count() > 0)
+        vfs_async_pump_completions();
       if(req.notify & VFS_NOTIFY_ROOT_DOWN)
         vfs_notify_fs_down(FS_XV6);
       if(req.notify & VFS_NOTIFY_EXT2_DOWN)
@@ -728,90 +760,14 @@ main(void)
         pump_console_waiters();
       if(req.notify & VFS_NOTIFY_CONSOLE_TX)
         pump_console_write_waiters();
+      vfs_async_pump_pending();
       continue;
     }
 
     if(req.rcvid == 0)
       continue;
 
-    int status;
-    uint64 d0 = 0;
-    switch(req.tag){
-    case VFS_OP_PING:
-      status = 0;
-      break;
-    case VFS_OP_OPEN:
-      status = handle_open(&req);
-      break;
-    case VFS_OP_READ:
-      status = handle_read(&req);
-      break;
-    case VFS_OP_WRITE:
-      status = handle_write(&req);
-      break;
-    case VFS_OP_CLOSE:
-      status = handle_close(&req);
-      break;
-    case VFS_OP_DUP:
-      status = handle_dup(&req);
-      break;
-    case VFS_OP_FSTAT:
-      status = handle_fstat(&req);
-      break;
-    case VFS_OP_PIPE:
-      status = handle_pipe(&req);
-      break;
-    case VFS_OP_CHDIR:
-      status = handle_chdir(&req);
-      break;
-    case VFS_OP_MKDIR:
-      status = handle_mkdir(&req);
-      break;
-    case VFS_OP_MKNOD:
-      status = handle_mknod(&req);
-      break;
-    case VFS_OP_UNLINK:
-      status = handle_unlink(&req);
-      break;
-    case VFS_OP_LINK:
-      status = handle_link(&req);
-      break;
-    case VFS_OP_MOUNT:
-      status = handle_mount(&req);
-      break;
-    case VFS_OP_UMOUNT:
-      status = handle_umount(&req);
-      break;
-    case VFS_OP_FSCK:
-      status = handle_fsck(&req);
-      break;
-    case VFS_OP_GETDENTS:
-      status = handle_getdents(&req);
-      break;
-    case VFS_OP_STAT:
-      status = handle_stat(&req);
-      break;
-    case EXEC_OP_OPEN:
-      status = handle_exec_open(&req, &d0);
-      break;
-    case EXEC_OP_READ:
-      status = handle_exec_read(&req);
-      break;
-    case EXEC_OP_CLOSE:
-      status = handle_exec_close(&req);
-      break;
-    case PROC_HOOK_FORK:
-      status = handle_hook_fork(&req);
-      break;
-    case PROC_HOOK_EXIT:
-      status = handle_hook_exit(&req);
-      break;
-    default:
-      status = EIPC_INVAL;
-      break;
-    }
-    if(status != VFS_DEFERRED)
-      vfs_reply_status(req.rcvid, status, d0);
+    vfs_dispatch_request(&req);
   }
 
   proc_hook_unregister();

@@ -154,9 +154,73 @@ fs_server_init(struct fs_server *srv, int recv_cap, int blk_cap,
   memset(srv, 0, sizeof(*srv));
   srv->recv_cap = recv_cap;
   srv->blk_cap = blk_cap;
+  srv->pipe_cap = -1;
+  int ep = ipc_ep_create();
+  if(ep >= 0){
+    srv->pipe_cap = ipc_cap_mint(ep, CAP_R, 0);
+    ipc_close(ep);
+  }
   srv->ops = ops;
   srv->ctx = ctx;
   ipc_loop_init(&srv->loop, recv_cap);
+  return 0;
+}
+
+void
+fs_server_attach_bcache(struct fs_server *srv, struct bcache *bc)
+{
+  if(srv == 0)
+    return;
+  srv->bc = bc;
+  if(bc != 0)
+    bcache_attach_async(bc, srv->recv_cap, srv->pipe_cap);
+}
+
+static int
+fs_server_has_inflight(const struct fs_server *srv)
+{
+  return srv->nwaiters > 0 ||
+         (srv->bc != 0 && bcache_inflight_count(srv->bc) > 0);
+}
+
+static int
+fs_op_is_readonly_concurrent(uint64 tag)
+{
+  return tag == FS_OP_READ || tag == FS_OP_LOOKUP || tag == FS_OP_STAT;
+}
+
+static struct fs_waiter *
+fs_alloc_waiter(struct fs_server *srv)
+{
+  for(int i = 0; i < FS_MAX_WAITERS; i++){
+    if(!srv->waiters[i].active){
+      memset(&srv->waiters[i], 0, sizeof(srv->waiters[i]));
+      srv->waiters[i].active = 1;
+      srv->nwaiters++;
+      return &srv->waiters[i];
+    }
+  }
+  return 0;
+}
+
+static void
+fs_free_waiter(struct fs_server *srv, struct fs_waiter *w)
+{
+  if(w == 0 || !w->active)
+    return;
+  memset(w, 0, sizeof(*w));
+  if(srv->nwaiters > 0)
+    srv->nwaiters--;
+}
+
+static int
+fs_enqueue_deferred(struct fs_server *srv, const struct ipc_request_msg *req)
+{
+  if(srv->def_cnt >= FS_MAX_DEFERRED)
+    return -1;
+  uint idx = (srv->def_head + srv->def_cnt) % FS_MAX_DEFERRED;
+  srv->deferred[idx] = *req;
+  srv->def_cnt++;
   return 0;
 }
 
@@ -238,29 +302,69 @@ dispatch_fsck(struct fs_server *srv, const struct ipc_request_msg *req)
   reply_status(srv, req->rcvid, rc);
 }
 
-static void
-dispatch_read_common(struct fs_server *srv, const struct ipc_request_msg *req,
-                     int is_readdir)
+static int
+check_io_args(const struct ipc_request_msg *req, uint16 need_flag,
+              uint *off_out, uint *n_out)
 {
-  if(req->data[1] > 0xffffffffULL || req->data[2] > 0x7fffffffULL){
-    reply_status(srv, req->rcvid, FS_ERR_INVAL);
-    return;
-  }
-  uint off = (uint)req->data[1];
+  if(req->data[1] > 0xffffffffULL || req->data[2] > 0x7fffffffULL)
+    return FS_ERR_INVAL;
   uint n = (uint)req->data[2];
-  if(n > 0 && ((req->grant_flags[0] & IPC_GRANT_W) == 0 || req->grant_len[0] < n)){
-    reply_status(srv, req->rcvid, FS_ERR_INVAL);
-    return;
-  }
+  if(n > 0 && ((req->grant_flags[0] & need_flag) == 0 || req->grant_len[0] < n))
+    return FS_ERR_INVAL;
+  *off_out = (uint)req->data[1];
+  *n_out = n;
+  return FS_OK;
+}
 
-  int (*op)(void *, uint64, uint64, uint *, uint) =
-    is_readdir ? srv->ops->readdir : srv->ops->read;
-  if(op == 0){
+static void
+dispatch_read(struct fs_server *srv, const struct ipc_request_msg *req)
+{
+  uint off = 0, tot = 0, n = 0;
+  if(srv->ops->read == 0){
     reply_status(srv, req->rcvid, FS_ERR_NOSYS);
     return;
   }
-  int rc = op(srv->ctx, req->rcvid, req->data[0], &off, n);
+  if(check_io_args(req, IPC_GRANT_W, &off, &n) != FS_OK){
+    reply_status(srv, req->rcvid, FS_ERR_INVAL);
+    return;
+  }
 
+  int rc = srv->ops->read(srv->ctx, req->rcvid, req->data[0], &off, &tot, n);
+  if(rc == FS_ERR_AGAIN){
+    struct fs_waiter *w = fs_alloc_waiter(srv);
+    if(w == 0){
+      reply_status(srv, req->rcvid, FS_ERR_BUSY);
+      return;
+    }
+    w->rcvid = req->rcvid;
+    w->tag = FS_OP_READ;
+    w->badge = req->badge;
+    w->inum = req->data[0];
+    w->off = off;
+    w->tot = tot;
+    w->n = n;
+    return;
+  }
+
+  if(rc < 0)
+    reply_status(srv, req->rcvid, rc);
+  else
+    reply_read(srv, req->rcvid, rc, off);
+}
+
+static void
+dispatch_readdir(struct fs_server *srv, const struct ipc_request_msg *req)
+{
+  uint off = 0, n = 0;
+  if(srv->ops->readdir == 0){
+    reply_status(srv, req->rcvid, FS_ERR_NOSYS);
+    return;
+  }
+  if(check_io_args(req, IPC_GRANT_W, &off, &n) != FS_OK){
+    reply_status(srv, req->rcvid, FS_ERR_INVAL);
+    return;
+  }
+  int rc = srv->ops->readdir(srv->ctx, req->rcvid, req->data[0], &off, n);
   if(rc < 0)
     reply_status(srv, req->rcvid, rc);
   else
@@ -270,17 +374,12 @@ dispatch_read_common(struct fs_server *srv, const struct ipc_request_msg *req,
 static void
 dispatch_write(struct fs_server *srv, const struct ipc_request_msg *req)
 {
+  uint off = 0, n = 0;
   if(srv->ops->write == 0){
     reply_status(srv, req->rcvid, FS_ERR_NOSYS);
     return;
   }
-  if(req->data[1] > 0xffffffffULL || req->data[2] > 0x7fffffffULL){
-    reply_status(srv, req->rcvid, FS_ERR_INVAL);
-    return;
-  }
-  uint off = (uint)req->data[1];
-  uint n = (uint)req->data[2];
-  if(n > 0 && ((req->grant_flags[0] & IPC_GRANT_R) == 0 || req->grant_len[0] < n)){
+  if(check_io_args(req, IPC_GRANT_R, &off, &n) != FS_OK){
     reply_status(srv, req->rcvid, FS_ERR_INVAL);
     return;
   }
@@ -289,13 +388,269 @@ dispatch_write(struct fs_server *srv, const struct ipc_request_msg *req)
   reply_status(srv, req->rcvid, rc);
 }
 
+static void
+fs_server_dispatch_one(struct fs_server *srv, const struct ipc_request_msg *req)
+{
+  if(req->tag == FS_OP_MOUNT){
+    dispatch_mount(srv, req);
+    return;
+  }
+  if(req->tag == FS_OP_FSCK){
+    dispatch_fsck(srv, req);
+    return;
+  }
+  if(req->tag < FS_OP_UNMOUNT || req->tag > FS_OP_FORGET){
+    reply_status(srv, req->rcvid, EIPC_INVAL);
+    return;
+  }
+
+  int src = check_session(srv, req);
+  if(src < 0){
+    reply_status(srv, req->rcvid, (req->tag == FS_OP_FORGET) ? FS_OK : src);
+    return;
+  }
+
+  switch(req->tag){
+  case FS_OP_UNMOUNT: {
+    if(srv->ops->unmount == 0){
+      reply_status(srv, req->rcvid, FS_ERR_NOSYS);
+      break;
+    }
+    int rc = srv->ops->unmount(srv->ctx);
+    if(rc != FS_ERR_BUSY && rc != FS_ERR_NOSYS)
+      srv->mounted = 0;
+    reply_status(srv, req->rcvid, rc);
+    break;
+  }
+  case FS_OP_LOOKUP: {
+    if(srv->ops->lookup == 0){
+      reply_status(srv, req->rcvid, FS_ERR_NOSYS);
+      break;
+    }
+    uint nlen = 0;
+    int nrc = read_name_grant(srv, req, &nlen);
+    if(nrc != FS_OK){
+      reply_status(srv, req->rcvid, nrc);
+      break;
+    }
+    struct fs_node_info ni;
+    memset(&ni, 0, sizeof(ni));
+    int rc = srv->ops->lookup(srv->ctx, req->data[0],
+                              srv->name_buf, nlen, &ni);
+    if(rc == FS_ERR_AGAIN){
+      struct fs_waiter *w = fs_alloc_waiter(srv);
+      if(w == 0){
+        reply_status(srv, req->rcvid, FS_ERR_BUSY);
+        break;
+      }
+      w->rcvid = req->rcvid;
+      w->tag = FS_OP_LOOKUP;
+      w->badge = req->badge;
+      w->inum = req->data[0];
+      w->name_len = nlen;
+      memmove(w->name, srv->name_buf, nlen + 1);
+      break;
+    }
+    if(rc == FS_OK)
+      reply_node(srv, req->rcvid, &ni);
+    else
+      reply_status(srv, req->rcvid, rc);
+    break;
+  }
+  case FS_OP_CREATE: {
+    if(srv->ops->create == 0){
+      reply_status(srv, req->rcvid, FS_ERR_NOSYS);
+      break;
+    }
+    uint nlen = 0;
+    int nrc = read_name_grant(srv, req, &nlen);
+    if(nrc != FS_OK || is_dot_or_dotdot(srv->name_buf, nlen)){
+      reply_status(srv, req->rcvid, FS_ERR_INVAL);
+      break;
+    }
+    struct fs_node_info ni;
+    memset(&ni, 0, sizeof(ni));
+    int rc = srv->ops->create(srv->ctx, req->data[0],
+                              srv->name_buf, nlen,
+                              (short)req->data[1], (int)req->data[2], &ni);
+    if(rc == FS_OK)
+      reply_node(srv, req->rcvid, &ni);
+    else
+      reply_status(srv, req->rcvid, rc);
+    break;
+  }
+  case FS_OP_MKNOD: {
+    if(srv->ops->mknod == 0){
+      reply_status(srv, req->rcvid, FS_ERR_NOSYS);
+      break;
+    }
+    uint nlen = 0;
+    int nrc = read_name_grant(srv, req, &nlen);
+    if(nrc != FS_OK || is_dot_or_dotdot(srv->name_buf, nlen)){
+      reply_status(srv, req->rcvid, FS_ERR_INVAL);
+      break;
+    }
+    struct fs_node_info ni;
+    memset(&ni, 0, sizeof(ni));
+    int rc = srv->ops->mknod(srv->ctx, req->data[0],
+                             srv->name_buf, nlen,
+                             (short)req->data[1], (short)req->data[2], &ni);
+    if(rc == FS_OK)
+      reply_node(srv, req->rcvid, &ni);
+    else
+      reply_status(srv, req->rcvid, rc);
+    break;
+  }
+  case FS_OP_UNLINK: {
+    if(srv->ops->unlink == 0){
+      reply_status(srv, req->rcvid, FS_ERR_NOSYS);
+      break;
+    }
+    uint nlen = 0;
+    int nrc = read_name_grant(srv, req, &nlen);
+    if(nrc != FS_OK || is_dot_or_dotdot(srv->name_buf, nlen)){
+      reply_status(srv, req->rcvid, FS_ERR_INVAL);
+      break;
+    }
+    int rc = srv->ops->unlink(srv->ctx, req->data[0], srv->name_buf, nlen);
+    reply_status(srv, req->rcvid, rc);
+    break;
+  }
+  case FS_OP_LINK: {
+    if(srv->ops->link == 0){
+      reply_status(srv, req->rcvid, FS_ERR_NOSYS);
+      break;
+    }
+    uint nlen = 0;
+    int nrc = read_name_grant(srv, req, &nlen);
+    if(nrc != FS_OK || is_dot_or_dotdot(srv->name_buf, nlen)){
+      reply_status(srv, req->rcvid, FS_ERR_INVAL);
+      break;
+    }
+    int rc = srv->ops->link(srv->ctx, req->data[0], req->data[1],
+                            srv->name_buf, nlen);
+    reply_status(srv, req->rcvid, rc);
+    break;
+  }
+  case FS_OP_READ:
+    dispatch_read(srv, req);
+    break;
+  case FS_OP_READDIR:
+    dispatch_readdir(srv, req);
+    break;
+  case FS_OP_WRITE:
+    dispatch_write(srv, req);
+    break;
+  case FS_OP_STAT: {
+    if(srv->ops->stat == 0){
+      reply_status(srv, req->rcvid, FS_ERR_NOSYS);
+      break;
+    }
+    struct fs_stat_info st;
+    memset(&st, 0, sizeof(st));
+    int rc = srv->ops->stat(srv->ctx, req->data[0], &st);
+    if(rc == FS_OK)
+      reply_stat(srv, req->rcvid, &st);
+    else
+      reply_status(srv, req->rcvid, rc);
+    break;
+  }
+  case FS_OP_TRUNC: {
+    if(srv->ops->trunc == 0){
+      reply_status(srv, req->rcvid, FS_ERR_NOSYS);
+      break;
+    }
+    int rc = srv->ops->trunc(srv->ctx, req->data[0]);
+    reply_status(srv, req->rcvid, rc);
+    break;
+  }
+  case FS_OP_FORGET:
+    if(srv->ops->forget != 0)
+      srv->ops->forget(srv->ctx, req->data[0], req->data[1]);
+    reply_status(srv, req->rcvid, FS_OK);
+    break;
+  default:
+    reply_status(srv, req->rcvid, EIPC_INVAL);
+    break;
+  }
+}
+
+static void
+fs_server_pump_waiters(struct fs_server *srv)
+{
+  if(srv->nwaiters == 0)
+    return;
+
+  for(int i = 0; i < FS_MAX_WAITERS; i++){
+    struct fs_waiter *w = &srv->waiters[i];
+    if(!w->active)
+      continue;
+    if(!srv->mounted || w->badge == 0 || w->badge != srv->client_badge){
+      uint64 rcvid = w->rcvid;
+      fs_free_waiter(srv, w);
+      reply_status(srv, rcvid, FS_ERR_UNMOUNTED);
+      continue;
+    }
+    if(w->tag == FS_OP_READ){
+      int rc = srv->ops->read(srv->ctx, w->rcvid, w->inum, &w->off, &w->tot, w->n);
+      if(rc == FS_ERR_AGAIN)
+        continue;
+      uint64 rcvid = w->rcvid;
+      uint off = w->off;
+      fs_free_waiter(srv, w);
+      if(rc < 0)
+        reply_status(srv, rcvid, rc);
+      else
+        reply_read(srv, rcvid, rc, off);
+    } else if(w->tag == FS_OP_LOOKUP){
+      struct fs_node_info ni;
+      memset(&ni, 0, sizeof(ni));
+      int rc = srv->ops->lookup(srv->ctx, w->inum, w->name, w->name_len, &ni);
+      if(rc == FS_ERR_AGAIN)
+        continue;
+      uint64 rcvid = w->rcvid;
+      fs_free_waiter(srv, w);
+      if(rc == FS_OK)
+        reply_node(srv, rcvid, &ni);
+      else
+        reply_status(srv, rcvid, rc);
+    }
+  }
+}
+
+static void
+fs_server_pump_deferred(struct fs_server *srv)
+{
+  while(srv->def_cnt > 0){
+    struct ipc_request_msg *head = &srv->deferred[srv->def_head];
+    if(fs_server_has_inflight(srv) && !fs_op_is_readonly_concurrent(head->tag))
+      break;
+    struct ipc_request_msg dreq = *head;
+    srv->def_head = (srv->def_head + 1) % FS_MAX_DEFERRED;
+    srv->def_cnt--;
+    fs_server_dispatch_one(srv, &dreq);
+  }
+}
+
 void
 fs_server_run(struct fs_server *srv)
 {
   struct ipc_request_msg req;
+  struct ipc_async_done done[16];
   while(ipc_loop_next(&srv->loop, &req) == EIPC_OK){
-    if(req.tag == IPC_TAG_NOTIFY)
+    if(req.tag == IPC_TAG_NOTIFY){
+      if((req.notify & IPC_NOTIFY_ASYNC) && srv->bc != 0){
+        int n;
+        while((n = ipc_areap(srv->recv_cap, done, 16)) > 0){
+          for(int i = 0; i < n; i++)
+            (void)bcache_complete_async(srv->bc, &done[i]);
+        }
+        fs_server_pump_waiters(srv);
+        bcache_clear_errors(srv->bc);
+        fs_server_pump_deferred(srv);
+      }
       continue;
+    }
     if(req.rcvid == 0)
       continue;
 
@@ -303,173 +658,14 @@ fs_server_run(struct fs_server *srv)
       reply_status(srv, req.rcvid, FS_OK);
       continue;
     }
-    if(req.tag == FS_OP_MOUNT){
-      dispatch_mount(srv, &req);
-      continue;
-    }
-    if(req.tag == FS_OP_FSCK){
-      dispatch_fsck(srv, &req);
-      continue;
-    }
-    if(req.tag < FS_OP_UNMOUNT || req.tag > FS_OP_FORGET){
-      reply_status(srv, req.rcvid, EIPC_INVAL);
+
+    if(srv->def_cnt > 0 ||
+       (fs_server_has_inflight(srv) && !fs_op_is_readonly_concurrent(req.tag))){
+      if(fs_enqueue_deferred(srv, &req) < 0)
+        reply_status(srv, req.rcvid, FS_ERR_BUSY);
       continue;
     }
 
-    int src = check_session(srv, &req);
-    if(src < 0){
-      reply_status(srv, req.rcvid, (req.tag == FS_OP_FORGET) ? FS_OK : src);
-      continue;
-    }
-
-    switch(req.tag){
-    case FS_OP_UNMOUNT: {
-      if(srv->ops->unmount == 0){
-        reply_status(srv, req.rcvid, FS_ERR_NOSYS);
-        break;
-      }
-      int rc = srv->ops->unmount(srv->ctx);
-      if(rc != FS_ERR_BUSY && rc != FS_ERR_NOSYS)
-        srv->mounted = 0;
-      reply_status(srv, req.rcvid, rc);
-      break;
-    }
-    case FS_OP_LOOKUP: {
-      if(srv->ops->lookup == 0){
-        reply_status(srv, req.rcvid, FS_ERR_NOSYS);
-        break;
-      }
-      uint nlen = 0;
-      int nrc = read_name_grant(srv, &req, &nlen);
-      if(nrc != FS_OK){
-        reply_status(srv, req.rcvid, nrc);
-        break;
-      }
-      struct fs_node_info ni;
-      memset(&ni, 0, sizeof(ni));
-      int rc = srv->ops->lookup(srv->ctx, req.data[0],
-                                srv->name_buf, nlen, &ni);
-      if(rc == FS_OK)
-        reply_node(srv, req.rcvid, &ni);
-      else
-        reply_status(srv, req.rcvid, rc);
-      break;
-    }
-    case FS_OP_CREATE: {
-      if(srv->ops->create == 0){
-        reply_status(srv, req.rcvid, FS_ERR_NOSYS);
-        break;
-      }
-      uint nlen = 0;
-      int nrc = read_name_grant(srv, &req, &nlen);
-      if(nrc != FS_OK || is_dot_or_dotdot(srv->name_buf, nlen)){
-        reply_status(srv, req.rcvid, FS_ERR_INVAL);
-        break;
-      }
-      struct fs_node_info ni;
-      memset(&ni, 0, sizeof(ni));
-      int rc = srv->ops->create(srv->ctx, req.data[0],
-                                srv->name_buf, nlen,
-                                (short)req.data[1], (int)req.data[2], &ni);
-      if(rc == FS_OK)
-        reply_node(srv, req.rcvid, &ni);
-      else
-        reply_status(srv, req.rcvid, rc);
-      break;
-    }
-    case FS_OP_MKNOD: {
-      if(srv->ops->mknod == 0){
-        reply_status(srv, req.rcvid, FS_ERR_NOSYS);
-        break;
-      }
-      uint nlen = 0;
-      int nrc = read_name_grant(srv, &req, &nlen);
-      if(nrc != FS_OK || is_dot_or_dotdot(srv->name_buf, nlen)){
-        reply_status(srv, req.rcvid, FS_ERR_INVAL);
-        break;
-      }
-      struct fs_node_info ni;
-      memset(&ni, 0, sizeof(ni));
-      int rc = srv->ops->mknod(srv->ctx, req.data[0],
-                               srv->name_buf, nlen,
-                               (short)req.data[1], (short)req.data[2], &ni);
-      if(rc == FS_OK)
-        reply_node(srv, req.rcvid, &ni);
-      else
-        reply_status(srv, req.rcvid, rc);
-      break;
-    }
-    case FS_OP_UNLINK: {
-      if(srv->ops->unlink == 0){
-        reply_status(srv, req.rcvid, FS_ERR_NOSYS);
-        break;
-      }
-      uint nlen = 0;
-      int nrc = read_name_grant(srv, &req, &nlen);
-      if(nrc != FS_OK || is_dot_or_dotdot(srv->name_buf, nlen)){
-        reply_status(srv, req.rcvid, FS_ERR_INVAL);
-        break;
-      }
-      int rc = srv->ops->unlink(srv->ctx, req.data[0], srv->name_buf, nlen);
-      reply_status(srv, req.rcvid, rc);
-      break;
-    }
-    case FS_OP_LINK: {
-      if(srv->ops->link == 0){
-        reply_status(srv, req.rcvid, FS_ERR_NOSYS);
-        break;
-      }
-      uint nlen = 0;
-      int nrc = read_name_grant(srv, &req, &nlen);
-      if(nrc != FS_OK || is_dot_or_dotdot(srv->name_buf, nlen)){
-        reply_status(srv, req.rcvid, FS_ERR_INVAL);
-        break;
-      }
-      int rc = srv->ops->link(srv->ctx, req.data[0], req.data[1],
-                              srv->name_buf, nlen);
-      reply_status(srv, req.rcvid, rc);
-      break;
-    }
-    case FS_OP_READ:
-      dispatch_read_common(srv, &req, 0);
-      break;
-    case FS_OP_READDIR:
-      dispatch_read_common(srv, &req, 1);
-      break;
-    case FS_OP_WRITE:
-      dispatch_write(srv, &req);
-      break;
-    case FS_OP_STAT: {
-      if(srv->ops->stat == 0){
-        reply_status(srv, req.rcvid, FS_ERR_NOSYS);
-        break;
-      }
-      struct fs_stat_info st;
-      memset(&st, 0, sizeof(st));
-      int rc = srv->ops->stat(srv->ctx, req.data[0], &st);
-      if(rc == FS_OK)
-        reply_stat(srv, req.rcvid, &st);
-      else
-        reply_status(srv, req.rcvid, rc);
-      break;
-    }
-    case FS_OP_TRUNC: {
-      if(srv->ops->trunc == 0){
-        reply_status(srv, req.rcvid, FS_ERR_NOSYS);
-        break;
-      }
-      int rc = srv->ops->trunc(srv->ctx, req.data[0]);
-      reply_status(srv, req.rcvid, rc);
-      break;
-    }
-    case FS_OP_FORGET:
-      if(srv->ops->forget != 0)
-        srv->ops->forget(srv->ctx, req.data[0], req.data[1]);
-      reply_status(srv, req.rcvid, FS_OK);
-      break;
-    default:
-      reply_status(srv, req.rcvid, EIPC_INVAL);
-      break;
-    }
+    fs_server_dispatch_one(srv, &req);
   }
 }

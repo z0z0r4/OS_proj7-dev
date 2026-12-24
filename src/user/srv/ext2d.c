@@ -798,6 +798,49 @@ ext2_bmap(struct ext2_inode *ei, uint bn, int alloc, uint *bno_out)
 }
 
 static int
+ext2_read_u32_try(uint bno, uint idx, uint *val_out)
+{
+  int st = 0;
+  struct bbuf *bp = bcache_try_read(&bc, bno, &st);
+  if(bp == 0)
+    return (st > 0) ? FS_ERR_AGAIN : FS_ERR_IO;
+  *val_out = ((uint *)bp->data)[idx];
+  bcache_relse(&bc, bp);
+  return FS_OK;
+}
+
+static int
+ext2_bmap_try(struct ext2_inode *ei, uint bn, uint *bno_out)
+{
+  *bno_out = 0;
+  if(bn < EXT2_NDIRECT){
+    *bno_out = ei->addrs[bn];
+    return FS_OK;
+  }
+
+  bn -= EXT2_NDIRECT;
+  uint nind = ext2fs.block_size / sizeof(uint);
+  if(bn < nind){
+    if(ei->addrs[EXT2_NDIRECT] == 0)
+      return FS_OK;
+    return ext2_read_u32_try(ei->addrs[EXT2_NDIRECT], bn, bno_out);
+  }
+
+  bn -= nind;
+  uint outer_idx = bn / nind;
+  uint inner_idx = bn % nind;
+  if(outer_idx >= nind)
+    return FS_OK;
+  if(ei->addrs[EXT2_NDIRECT + 1] == 0)
+    return FS_OK;
+  uint inner = 0;
+  int rc = ext2_read_u32_try(ei->addrs[EXT2_NDIRECT + 1], outer_idx, &inner);
+  if(rc != FS_OK || inner == 0)
+    return rc;
+  return ext2_read_u32_try(inner, inner_idx, bno_out);
+}
+
+static int
 ext2_free_indirect(uint ind_bno)
 {
   uint nind = ext2fs.block_size / sizeof(uint);
@@ -1878,6 +1921,7 @@ ext2_load_volume_meta(uint64 vol_blocks)
 {
   if(bcache_init(&bc, bbufs, NBUF, blk_cap) < 0)
     return FS_ERR_IO;
+  fs_server_attach_bcache(&fs_srv, &bc);
 
   struct ext2_super sb;
   struct ext2_group_desc gd;
@@ -2456,7 +2500,8 @@ ext2_readdir_to_grant(struct ext2_inode *ei, uint64 rcvid, uint *off, uint n)
 }
 
 static int
-ext2_op_read(void *ctx, uint64 rcvid, uint64 inum, uint *off_io, uint n)
+ext2_op_read(void *ctx, uint64 rcvid, uint64 inum,
+             uint *off_io, uint *tot_io, uint n)
 {
   (void)ctx;
   struct ext2_inode *ei = ei_find_pinned(inum);
@@ -2465,26 +2510,48 @@ ext2_op_read(void *ctx, uint64 rcvid, uint64 inum, uint *off_io, uint n)
   if(ei->type == T_DIR)
     return FS_ERR_ISDIR;
 
+  uint tot = *tot_io;
   uint off = *off_io;
-  if(off > ei->size || off + n < off)
-    return 0;
-  if(off + n > ei->size)
-    n = ei->size - off;
+  if(tot >= n || off >= ei->size)
+    return (int)tot;
+  uint rem = n - tot;
+  if(rem > ei->size - off)
+    rem = ei->size - off;
+  uint end_tot = tot + rem;
 
-  uint tot = 0;
-  while(tot < n){
+  while(tot < end_tot){
+    uint bn = off / ext2fs.block_size;
     uint bno = 0;
-    int brc = ext2_bmap(ei, off / ext2fs.block_size, 0, &bno);
-    if(brc != FS_OK)
+    int brc = ext2_bmap_try(ei, bn, &bno);
+    if(brc != FS_OK){
+      *off_io = off;
+      *tot_io = tot;
       return brc;
-    uint m = ext2_min(n - tot, ext2fs.block_size - (off % ext2fs.block_size));
+    }
+    uint m = ext2_min(end_tot - tot, ext2fs.block_size - (off % ext2fs.block_size));
     int rc;
     if(bno == 0){
       rc = ipc_grant_write(rcvid, 0, tot, zero_block, m);
     } else {
-      struct bbuf *bp = bcache_read(&bc, bno);
-      if(bp == 0)
+      int st = 0;
+      struct bbuf *bp = bcache_try_read(&bc, bno, &st);
+      if(bp == 0){
+        if(st > 0){
+          uint end_off = off + (end_tot - tot);
+          uint last_bn = (end_off - 1) / ext2fs.block_size;
+          for(uint pbn = bn + 1; pbn <= last_bn && pbn < bn + BCACHE_PIPE_SLOTS; pbn++){
+            uint pbno = 0;
+            if(ext2_bmap_try(ei, pbn, &pbno) != FS_OK)
+              break;
+            if(pbno != 0)
+              bcache_prefetch(&bc, pbno);
+          }
+          *off_io = off;
+          *tot_io = tot;
+          return FS_ERR_AGAIN;
+        }
         return FS_ERR_IO;
+      }
       rc = ipc_grant_write(rcvid, 0, tot, bp->data + (off % ext2fs.block_size), m);
       bcache_relse(&bc, bp);
     }
@@ -2495,6 +2562,7 @@ ext2_op_read(void *ctx, uint64 rcvid, uint64 inum, uint *off_io, uint n)
   }
 
   *off_io = off;
+  *tot_io = tot;
   return (int)tot;
 }
 
