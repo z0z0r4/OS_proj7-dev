@@ -40,3 +40,8 @@ plan/
 
 # Logs
 *.log
+
+# Web console dependencies & build outputs
+web/node_modules/
+web/dist/
+web/dist-server/

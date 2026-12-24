@@ -19,3 +19,8 @@ src/mkfs/mkfs
 src/mkfs/mkfat32
 
 **/__pycache__
+
+# Web 控制台依赖与构建产物（镜像内独立安装与构建）
+web/node_modules
+web/dist
+web/dist-server

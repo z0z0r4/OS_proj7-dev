@@ -65,15 +65,17 @@
 
 ### 1. 环境准备
 
-本地开发可通过自检脚本核对双架构交叉工具链与 QEMU（`>= 7.2`，LoongArch64 推荐 `>= 8.2`），或直接使用预装全部依赖的 [`Dockerfile`](Dockerfile)：
+本地开发可通过自检脚本核对双架构交叉工具链与 QEMU（`>= 7.2`，LoongArch64 推荐 `>= 8.2`），如需运行实机 Web 控制台还需 Node.js `>= 20`；或直接使用预装全部依赖的 [`Dockerfile`](Dockerfile)：
 
 ```bash
-# 本地环境检查
+# 本地环境检查与实机 Web 控制台启动
 bash tests/check_env.sh
+make web                                                      # 本地启动 Web 控制台（http://127.0.0.1:4173，支持 RV64 ↔ LA64 切换）
 
-# 或使用 Docker 开箱即用环境
+# 或使用 Docker 开箱即用环境（Windows / macOS / Linux 通用，已预构建双架构镜像与 Web 控制台）
 docker build -t xv6-microkernel .
-docker run --rm -it xv6-microkernel
+docker run --rm -it xv6-microkernel                           # 进入交互开发终端
+docker run --rm -p 4173:4173 xv6-microkernel make web         # 启动实机 Web 控制台，浏览器打开 http://localhost:4173
 ```
 
 ### 2. 双架构构建与交互运行
@@ -124,6 +126,7 @@ make verify-all                                # 全量 28 项双架构并发回
 │   ├── user/           # 运行时库（lib/）、核心服务（srv/）、命令工具（bin/）与测例（tests/）
 │   └── mkfs/           # xv6fs / FAT32 / initramfs 镜像打包工具
 ├── tests/              # 13 套双架构 QEMU 套件、并发调度器（runner/）与测试指南
+├── web/                # 双架构实机 Web 控制台（博朗工业仪表 UI、QEMU 桥接与离线语音放映）
 ├── docs/               # 架构设计、性能基准、基线审计、矢量图示、AI 提示词与合规说明
 ├── .github/            # 双架构 CI 工作流与静态门禁（check_repo.py）
 ├── Dockerfile          # Ubuntu 24.04 双架构参考开发镜像
@@ -137,6 +140,7 @@ make verify-all                                # 全量 28 项双架构并发回
 | [系统架构设计](docs/architecture/README.md) | 微内核分层拓扑、能力化 IPC、硬件 DMA 静默、服务监管自愈与演进方向                                                              |
 | [项目开发日志](docs/development-log.md) | 按开发阶段记录重构过程、代表性提交与 PR、问题修正和阶段性测试运行记录 |
 | [量化性能基准](docs/benchmark.md)           | 双架构宏内核 vs 微内核端到端性能数据、内核体量对比与复现步骤                                                                   |
+| [Web 控制台方案](docs/web-console.md)        | 双架构实机交互控制台、8 进程故障自愈与熔断实验矩阵、离线语音放映架构                                                              |
 | [测试与验证指南](tests/README.md)            | 28 项双架构测试套件说明、并发运行参数与静态门禁                                                                          |
 | [基线审计与陷阱](docs/baseline/README.md)    | 原始基线 57 项缺陷闭环（[`bugs.md`](docs/baseline/bugs.md)）与 21 项双架构陷阱（[`traps.md`](docs/baseline/traps.md)） |
 | [AI 提示词归档](docs/AI_prompts/README.md) | 关键架构取舍、复杂排障与构建改造的原始提示词记录                                                                           |

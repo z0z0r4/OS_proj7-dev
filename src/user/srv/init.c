@@ -793,6 +793,9 @@ main(void)
       }
     }
 
+    if(has_pending_services())
+      continue;
+
     int wpid = wait((int *) 0);
     if(wpid < 0){
       pause(10);

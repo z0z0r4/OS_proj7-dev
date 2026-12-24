@@ -4,6 +4,9 @@ XV6_DIR := src
 STATE_FILE := .last-test
 ARCH_STATE_FILE := .last-test-arch
 TEST_ARCH ?= riscv
+WEB_PORT ?= 4173
+WEB_HOST ?= 127.0.0.1
+WEB_ARCH ?= loongarch
 BUILD_JOBS ?= $(shell nproc 2>/dev/null || echo 4)
 PARALLEL_ARGS = $(if $(JOBS),--jobs $(JOBS),) $(if $(SUITES),--suites $(SUITES),)
 
@@ -12,7 +15,7 @@ PARALLEL_ARGS = $(if $(JOBS),--jobs $(JOBS),) $(if $(SUITES),--suites $(SUITES),
 	loongarch_baseline loongarch_public_vfs loongarch_ext2 loongarch_fat32 loongarch_error \
 	loongarch_semantics loongarch_persist loongarch_smp loongarch_mount_lifecycle \
 	loongarch_remount_io loongarch_mount_storm loongarch_microkernel loongarch_fsck \
-	test_public_vfs test_ext2 test_fat32 test_error_path run test-parallel verify-all clean
+	test_public_vfs test_ext2 test_fat32 test_error_path run test-parallel verify-all web clean
 
 define prepare_case
 	@set -eu; \
@@ -220,6 +223,39 @@ verify-all:
 	@bash tests/check_env.sh
 	@python3 tests/runner/run_parallel.py $(PARALLEL_ARGS)
 	@echo "verify-all: ALL GREEN"
+
+web:
+	@set -eu; \
+	command -v node >/dev/null 2>&1 || { echo "ERROR: Node.js >= 20 is required for make web" >&2; exit 1; }; \
+	NODE_MAJOR="$$(node -p 'Number(process.versions.node.split(".")[0])')"; \
+	if [ "$$NODE_MAJOR" -lt 20 ]; then \
+		echo "ERROR: Node.js >= 20 required (found $$(node -v))" >&2; \
+		exit 1; \
+	fi; \
+	for a in riscv loongarch; do \
+		if [ ! -f "build/$$a/kernel/kernel" ] || [ ! -f "build/$$a/fs.img" ]; then \
+			echo "[web] building missing $$a kernel and fs.img..."; \
+			MAKEFLAGS= $(MAKE) -C "$(XV6_DIR)" -j"$(BUILD_JOBS)" ARCH="$$a" kernel/kernel fs.img; \
+		fi; \
+	done; \
+	if [ ! -d "web/node_modules" ]; then \
+		echo "[web] installing npm dependencies..."; \
+		npm --prefix web ci --no-audit --no-fund 2>/dev/null || npm --prefix web install --no-audit --no-fund; \
+	fi; \
+	NEED_BUILD=0; \
+	if [ ! -f "web/dist/index.html" ] || [ ! -f "web/dist-server/server/index.js" ]; then \
+		NEED_BUILD=1; \
+	elif [ -n "$$(find web/src web/server web/shared web/public web/index.html web/vite.config.ts web/package.json -type f -newer web/dist-server/server/index.js 2>/dev/null | head -n 1)" ]; then \
+		NEED_BUILD=1; \
+	fi; \
+	if [ "$$NEED_BUILD" -eq 1 ]; then \
+		echo "[web] building frontend & server bundle..."; \
+		npm --prefix web run build; \
+	fi; \
+	DISPLAY_HOST="$(WEB_HOST)"; \
+	if [ "$$DISPLAY_HOST" = "0.0.0.0" ]; then DISPLAY_HOST="localhost"; fi; \
+	echo "[web] starting HN-xv6 Web Console -> http://$$DISPLAY_HOST:$(WEB_PORT) (bind $(WEB_HOST):$(WEB_PORT), ARCH=$(WEB_ARCH))"; \
+	exec env HOST="$(WEB_HOST)" PORT="$(WEB_PORT)" ARCH="$(WEB_ARCH)" node web/dist-server/server/index.js
 
 clean:
 	$(MAKE) -C $(XV6_DIR) ARCH=riscv clean
