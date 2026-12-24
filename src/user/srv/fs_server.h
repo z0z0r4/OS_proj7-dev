@@ -16,6 +16,12 @@
 #include "kernel/include/types.h"
 #include "abi/fs_abi.h"
 #include "user/lib/ipc_loop.h"
+#include "user/lib/bcache.h"
+
+// Internal non-blocking return code from read/lookup callbacks (never sent on wire).
+#define FS_ERR_AGAIN     (-24)
+#define FS_MAX_WAITERS   32
+#define FS_MAX_DEFERRED  32
 
 // Pack one backend-neutral directory record into dst (caller guarantees at least
 // FS_DIRENT_RECLEN(namelen) bytes of space). Returns the 8-byte aligned reclen.
@@ -67,8 +73,10 @@ struct fs_ops {
 
   // Read / readdir write payload directly to caller grant slot 0 via rcvid
   // (readdir packs backend-neutral struct fs_dirent records).
+  // read may return FS_ERR_AGAIN after issuing async bcache reads, updating
+  // *off_io and *tot_io so fs_server can resume it on completion.
   // Return byte count (>= 0) and update *off_io on success, or FS_ERR_*.
-  int  (*read)(void *ctx, uint64 rcvid, uint64 inum, uint *off_io, uint n);
+  int  (*read)(void *ctx, uint64 rcvid, uint64 inum, uint *off_io, uint *tot_io, uint n);
   int  (*readdir)(void *ctx, uint64 rcvid, uint64 inum, uint *off_io, uint n);
 
   // Write reads payload from caller grant slot 0 via rcvid.
@@ -80,21 +88,44 @@ struct fs_ops {
   void (*forget)(void *ctx, uint64 inum, uint64 nlookup);
 };
 
+struct fs_waiter {
+  int    active;
+  uint64 rcvid;
+  uint64 tag;
+  uint64 badge;
+  uint64 inum;
+  uint   off;
+  uint   tot;
+  uint   n;
+  uint   name_len;
+  char   name[FS_MAXNAME + 1];
+};
+
 struct fs_server {
   int                 recv_cap;
   int                 blk_cap;
+  int                 pipe_cap;
   int                 mounted;
   uint64              client_badge;
   const struct fs_ops *ops;
   void               *ctx;
+  struct bcache      *bc;
   struct ipc_loop     loop;
-  // Kept inside server struct (static BSS) rather than on the 4 KiB user stack.
+  struct fs_waiter    waiters[FS_MAX_WAITERS];
+  int                 nwaiters;
+  struct ipc_request_msg deferred[FS_MAX_DEFERRED];
+  uint                def_head;
+  uint                def_cnt;
+  // Kept inside server struct (static BSS) rather than on the user stack.
   char                name_buf[FS_MAXNAME + 1];
 };
 
 // Initialize a filesystem daemon server instance. Returns 0 on success, -1 on error.
 int fs_server_init(struct fs_server *srv, int recv_cap, int blk_cap,
                    const struct fs_ops *ops, void *ctx);
+
+// Attach the daemon's bcache instance to fs_server's async event & write pipeline.
+void fs_server_attach_bcache(struct fs_server *srv, struct bcache *bc);
 
 // Query virtio_diskd via BLK_OP_INFO, verifying BLK_BSIZE and expected logical
 // volume id (req.data[0]). Returns FS_OK and sets *vol_blocks_out on success.

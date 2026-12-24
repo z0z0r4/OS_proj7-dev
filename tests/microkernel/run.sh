@@ -38,6 +38,7 @@ python3 "$ROOT_DIR/tests/runner/run_qemu_case.py" \
   --expect "ALL FDTESTS PASSED [TOKEN:FD_CENTRAL_VFSD_OK_9481]" \
   --expect "constest: ASYNC_TX_OK=6000" \
   --expect "constest: ALL_OK" \
+  --expect "bcachetest: async_pipeline_and_try_read ok" \
   --expect "bcachetest: ALL_OK" \
   --expect "envtest: ALL_OK [TOKEN:ENV_PATH_7391]" \
   --expect "vfsrecovertest: ALL_OK" \

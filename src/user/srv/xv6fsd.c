@@ -400,6 +400,31 @@ xv6_bmap(struct xv6_inode *xi, uint bn, int alloc, uint *addr_out)
 }
 
 static int
+xv6_bmap_try(struct xv6_inode *xi, uint bn, uint *addr_out)
+{
+  *addr_out = 0;
+  if(bn < NDIRECT){
+    *addr_out = xi->addrs[bn];
+    return FS_OK;
+  }
+  bn -= NDIRECT;
+  if(bn < NINDIRECT){
+    uint ind = xi->addrs[NDIRECT];
+    if(ind == 0)
+      return FS_OK;
+    int st = 0;
+    struct bbuf *bp = bcache_try_read(&bc, ind, &st);
+    if(bp == 0)
+      return (st > 0) ? FS_ERR_AGAIN : FS_ERR_IO;
+    uint *a = (uint *)bp->data;
+    *addr_out = a[bn];
+    bcache_relse(&bc, bp);
+    return FS_OK;
+  }
+  return FS_OK;
+}
+
+static int
 xv6_itrunc_tx(struct xv6_inode *xi)
 {
   for(int i = 0; i < NDIRECT; i++){
@@ -677,6 +702,7 @@ xv6_op_mount(void *ctx, uint dev, uint64 vblocks, struct fs_node_info *root_out)
 
   if(bcache_init(&bc, bbufs, NBUF, blk_cap) < 0)
     return FS_ERR_IO;
+  fs_server_attach_bcache(&fs_srv, &bc);
   memset(itable, 0, sizeof(itable));
 
   struct bbuf *sbp = bcache_read(&bc, 1);
@@ -708,6 +734,44 @@ xv6_op_mount(void *ctx, uint dev, uint64 vblocks, struct fs_node_info *root_out)
 }
 
 static int
+xv6_dirlookup_try(struct xv6_inode *dp, const char name[DIRSIZ], uint *inum_out)
+{
+  if(dp->type != T_DIR)
+    return FS_ERR_NOTDIR;
+
+  for(uint off = 0; off < dp->size; ){
+    uint addr = 0;
+    int brc = xv6_bmap_try(dp, off / BSIZE, &addr);
+    if(brc != FS_OK)
+      return brc;
+    if(addr == 0)
+      return FS_ERR_IO;
+    int st = 0;
+    struct bbuf *bp = bcache_try_read(&bc, addr, &st);
+    if(bp == 0)
+      return (st > 0) ? FS_ERR_AGAIN : FS_ERR_IO;
+
+    uint boff = off % BSIZE;
+    uint blk_end = min_u(dp->size - (off - boff), BSIZE);
+    while(boff + sizeof(struct dirent) <= blk_end){
+      struct dirent *de = (struct dirent *)(bp->data + boff);
+      if(de->inum != 0 && xv6_namecmp(name, de->name) == 0){
+        if(inum_out)
+          *inum_out = de->inum;
+        bcache_relse(&bc, bp);
+        return FS_OK;
+      }
+      boff += sizeof(struct dirent);
+      off += sizeof(struct dirent);
+    }
+    bcache_relse(&bc, bp);
+    if(boff < blk_end)
+      return FS_ERR_IO;
+  }
+  return FS_ERR_NOENT;
+}
+
+static int
 xv6_op_lookup(void *ctx, uint64 dir_inum, const char *raw_name, uint nlen,
               struct fs_node_info *out)
 {
@@ -726,9 +790,18 @@ xv6_op_lookup(void *ctx, uint64 dir_inum, const char *raw_name, uint nlen,
     return FS_ERR_INVAL;
 
   uint inum = 0;
-  int lrc = xv6_dirlookup(dp, name, &inum, 0);
+  int lrc = xv6_dirlookup_try(dp, name, &inum);
   if(lrc != FS_OK)
     return lrc;
+
+  // Ensure target inode block is resident before allocating/pinning an itable slot.
+  if(xi_find(inum) == 0){
+    int st = 0;
+    struct bbuf *ibp = bcache_try_read(&bc, IBLOCK(inum, sb), &st);
+    if(ibp == 0)
+      return (st > 0) ? FS_ERR_AGAIN : FS_ERR_IO;
+    bcache_relse(&bc, ibp);
+  }
 
   struct xv6_inode *xi = 0;
   int xrc = xi_load(inum, 1, &xi);
@@ -1043,7 +1116,8 @@ xv6_op_link(void *ctx, uint64 target_inum, uint64 dir_inum,
 }
 
 static int
-xv6_op_read(void *ctx, uint64 rcvid, uint64 inum, uint *off_io, uint n)
+xv6_op_read(void *ctx, uint64 rcvid, uint64 inum,
+            uint *off_io, uint *tot_io, uint n)
 {
   (void)ctx;
   struct xv6_inode *xi = 0;
@@ -1053,25 +1127,46 @@ xv6_op_read(void *ctx, uint64 rcvid, uint64 inum, uint *off_io, uint n)
   if(xi->type == T_DIR)
     return FS_ERR_ISDIR;
 
-  uint off = *off_io;
-  if(off > xi->size || off + n < off)
-    return 0;
-  if(off + n > xi->size)
-    n = xi->size - off;
+  uint tot = *tot_io;
+  uint cur_off = *off_io;
+  if(tot >= n || cur_off >= xi->size)
+    return (int)tot;
+  uint rem = n - tot;
+  if(rem > xi->size - cur_off)
+    rem = xi->size - cur_off;
+  uint end_tot = tot + rem;
 
-  uint tot = 0;
-  uint cur_off = off;
-  while(tot < n){
+  while(tot < end_tot){
+    uint bn = cur_off / BSIZE;
     uint addr = 0;
-    int brc = xv6_bmap(xi, cur_off / BSIZE, 0, &addr);
-    if(brc != FS_OK)
+    int brc = xv6_bmap_try(xi, bn, &addr);
+    if(brc != FS_OK){
+      *off_io = cur_off;
+      *tot_io = tot;
       return brc;
+    }
     if(addr == 0)
       break;
-    struct bbuf *bp = bcache_read(&bc, addr);
-    if(bp == 0)
+    int st = 0;
+    struct bbuf *bp = bcache_try_read(&bc, addr, &st);
+    if(bp == 0){
+      if(st > 0){
+        // Lookahead prefetch subsequent known blocks in this read request.
+        uint end_off = cur_off + (end_tot - tot);
+        uint last_bn = (end_off - 1) / BSIZE;
+        for(uint pbn = bn + 1; pbn <= last_bn && pbn < bn + BCACHE_PIPE_SLOTS; pbn++){
+          uint paddr = 0;
+          if(xv6_bmap_try(xi, pbn, &paddr) != FS_OK || paddr == 0)
+            break;
+          bcache_prefetch(&bc, paddr);
+        }
+        *off_io = cur_off;
+        *tot_io = tot;
+        return FS_ERR_AGAIN;
+      }
       return FS_ERR_IO;
-    uint m = min_u(n - tot, BSIZE - (cur_off % BSIZE));
+    }
+    uint m = min_u(end_tot - tot, BSIZE - (cur_off % BSIZE));
     int rc = ipc_grant_write(rcvid, 0, tot, bp->data + (cur_off % BSIZE), m);
     bcache_relse(&bc, bp);
     if(rc != EIPC_OK)
@@ -1081,6 +1176,7 @@ xv6_op_read(void *ctx, uint64 rcvid, uint64 inum, uint *off_io, uint n)
   }
 
   *off_io = cur_off;
+  *tot_io = tot;
   return (int)tot;
 }
 

@@ -82,89 +82,89 @@ write_head(struct xv6_log *lg)
   return rc;
 }
 
-// Static batch buffer for contiguous WAL log writes (off the 4 KiB user stack).
-static uchar log_io_batch[BLK_MAX_IO_BLOCKS * BSIZE];
+// Static batch buffer for full-transaction pipelined WAL writes (off the 8 KiB user stack).
+static uchar log_io_batch[LOGBLOCKS * BSIZE];
+static struct bbuf *install_dbufs[LOGBLOCKS];
+static struct bcache_write_run install_runs[LOGBLOCKS];
 
 static int
 write_log(struct xv6_log *lg)
 {
-  int tail = 0;
-  while(tail < lg->lh.n){
-    uint run = (uint)(lg->lh.n - tail);
-    if(run > BLK_MAX_IO_BLOCKS)
-      run = BLK_MAX_IO_BLOCKS;
+  if(lg->lh.n <= 0)
+    return 0;
 
-    for(uint k = 0; k < run; k++){
-      struct bbuf *from = bcache_read(lg->bc, (uint64)(uint)lg->lh.block[tail + (int)k]);
-      if(from == 0)
-        return -1;
-      memmove(log_io_batch + (uint64)k * BSIZE, from->data, BSIZE);
-      bcache_relse(lg->bc, from);
-    }
-
-    if(bcache_write_contig(lg->bc, (uint64)(lg->start + (uint)tail + 1),
-                           log_io_batch, run) < 0)
+  for(int i = 0; i < lg->lh.n; i++){
+    struct bbuf *from = bcache_read(lg->bc, (uint64)(uint)lg->lh.block[i]);
+    if(from == 0)
       return -1;
-
-    tail += (int)run;
+    memmove(log_io_batch + (uint64)i * BSIZE, from->data, BSIZE);
+    bcache_relse(lg->bc, from);
   }
+
+  // Pipeline all contiguous 8-block log batches concurrently while keeping
+  // strict barrier completion before write_head() commits the transaction.
+  if(bcache_write_contig(lg->bc, (uint64)(lg->start + 1),
+                         log_io_batch, (uint)lg->lh.n) < 0)
+    return -1;
   return 0;
 }
 
 static int
 install_trans(struct xv6_log *lg, int recovering)
 {
-  struct bbuf *dbufs[BLK_MAX_IO_BLOCKS];
-  for(int tail = 0; tail < lg->lh.n; ){
+  int n = lg->lh.n;
+  if(n <= 0)
+    return 0;
+
+  int got = 0;
+  for(; got < n; got++){
+    uint64 dst_blk = (uint64)(uint)lg->lh.block[got];
+    struct bbuf *dbuf = bcache_get(lg->bc, dst_blk);
+    if(dbuf == 0)
+      goto fail_prep;
+    install_dbufs[got] = dbuf;
+    if(recovering || !dbuf->valid){
+      struct bbuf *lbuf = bcache_read(lg->bc, (uint64)(lg->start + (uint)got + 1));
+      if(lbuf == 0){
+        got++;
+        goto fail_prep;
+      }
+      memmove(dbuf->data, lbuf->data, BSIZE);
+      bcache_relse(lg->bc, lbuf);
+    }
+    memmove(log_io_batch + (uint64)got * BSIZE, dbuf->data, BSIZE);
+  }
+
+  // Group into contiguous home-block runs (each <= BLK_MAX_IO_BLOCKS) and
+  // pipeline all runs concurrently via bcache_write_runs() before clearing header.
+  uint nruns = 0;
+  for(int tail = 0; tail < n; ){
     uint64 start_blk = (uint64)(uint)lg->lh.block[tail];
     uint run = 1;
-    while(tail + (int)run < lg->lh.n && run < BLK_MAX_IO_BLOCKS &&
+    while(tail + (int)run < n && run < BLK_MAX_IO_BLOCKS &&
           (uint64)(uint)lg->lh.block[tail + (int)run] == start_blk + run)
       run++;
-
-    uint got = 0;
-    int fail = 0;
-    for(; got < run; got++){
-      struct bbuf *dbuf = bcache_get(lg->bc, start_blk + got);
-      if(dbuf == 0){
-        fail = 1;
-        break;
-      }
-      dbufs[got] = dbuf;
-      if(recovering || !dbuf->valid){
-        struct bbuf *lbuf = bcache_read(lg->bc, (uint64)(lg->start + (uint)tail + 1 + got));
-        if(lbuf == 0){
-          got++;
-          fail = 1;
-          break;
-        }
-        memmove(dbuf->data, lbuf->data, BSIZE);
-        bcache_relse(lg->bc, lbuf);
-      }
-      memmove(log_io_batch + (uint64)got * BSIZE, dbuf->data, BSIZE);
-    }
-    if(fail){
-      for(uint j = 0; j < got; j++)
-        bcache_relse(lg->bc, dbufs[j]);
-      if(!recovering)
-        unpin_range(lg, tail, 1);
-      return -1;
-    }
-
-    int rc = bcache_write_contig(lg->bc, start_blk, log_io_batch, run);
-    for(uint k = 0; k < run; k++){
-      if(!recovering)
-        bcache_unpin(lg->bc, dbufs[k]);
-      bcache_relse(lg->bc, dbufs[k]);
-    }
-    if(rc < 0){
-      if(!recovering)
-        unpin_range(lg, tail + (int)run, 1);
-      return -1;
-    }
+    install_runs[nruns].start_blk = start_blk;
+    install_runs[nruns].nblocks = run;
+    install_runs[nruns].src = log_io_batch + (uint64)tail * BSIZE;
+    nruns++;
     tail += (int)run;
   }
-  return 0;
+
+  int rc = bcache_write_runs(lg->bc, install_runs, nruns);
+  for(int i = 0; i < n; i++){
+    if(!recovering)
+      bcache_unpin(lg->bc, install_dbufs[i]);
+    bcache_relse(lg->bc, install_dbufs[i]);
+  }
+  return rc;
+
+fail_prep:
+  for(int j = 0; j < got; j++)
+    bcache_relse(lg->bc, install_dbufs[j]);
+  if(!recovering)
+    unpin_range(lg, 0, 1);
+  return -1;
 }
 
 int

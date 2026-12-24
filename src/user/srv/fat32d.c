@@ -409,6 +409,21 @@ fat32_read_fat(uint clus, uint *val)
 }
 
 static int
+fat32_read_fat_try(uint clus, uint *val)
+{
+  if(clus < 2 || clus > fat32fs.nclus + 1)
+    return FS_ERR_IO;
+  uint64 foff = fat32_fat_offset(0, clus);
+  int st = 0;
+  struct bbuf *bp = bcache_try_read(&bc, foff / BLK_BSIZE, &st);
+  if(bp == 0)
+    return (st > 0) ? FS_ERR_AGAIN : FS_ERR_IO;
+  *val = fat32_get32(bp->data + (foff % BLK_BSIZE)) & FAT32_MASK;
+  bcache_relse(&bc, bp);
+  return FS_OK;
+}
+
+static int
 fat32_get_clean_state(int *clean_out)
 {
   int all_clean = 1;
@@ -734,6 +749,46 @@ static int
 fat32_cluster_at(struct fat32_node *fn, uint index, int alloc, uint *clus_out)
 {
   return fat32_cluster_at_opt(fn, index, alloc, 1, clus_out, 0);
+}
+
+static int
+fat32_cluster_at_try(struct fat32_node *fn, uint index, uint *clus_out)
+{
+  *clus_out = 0;
+  uint clus, cur, hops = 0;
+  if(fn->cache_clus_no >= 2 && fn->cache_clus_idx <= index){
+    clus = fn->cache_clus_no;
+    cur = fn->cache_clus_idx;
+  } else {
+    clus = fn->first_clus;
+    cur = 0;
+  }
+  if(clus == 0)
+    return FS_OK;
+  if(clus < 2 || clus > fat32fs.nclus + 1)
+    return FS_ERR_IO;
+
+  while(cur < index){
+    if(++hops > fat32fs.nclus)
+      return FS_ERR_IO;
+    uint next = 0;
+    int frc = fat32_read_fat_try(clus, &next);
+    if(frc != FS_OK)
+      return frc;
+    if(fat32_is_eoc(next))
+      return FS_OK;
+    if(next < 2 || next > fat32fs.nclus + 1)
+      return FS_ERR_IO;
+    clus = next;
+    cur++;
+    fn->cache_clus_idx = cur;
+    fn->cache_clus_no = clus;
+  }
+
+  fn->cache_clus_idx = cur;
+  fn->cache_clus_no = clus;
+  *clus_out = clus;
+  return FS_OK;
 }
 
 static int
@@ -1903,6 +1958,7 @@ fat32_load_volume_meta(uint64 vol_blocks)
 {
   if(bcache_init(&bc, bbufs, NBUF, blk_cap) < 0)
     return FS_ERR_IO;
+  fs_server_attach_bcache(&fs_srv, &bc);
 
   uchar boot[BLK_BSIZE];
   struct fat32_fs fs;
@@ -2442,8 +2498,11 @@ fat32_readdir_to_grant(struct fat32_node *fn, uint64 rcvid, uint *off, uint n)
   return (int)tot;
 }
 
+static uchar fat32_zero_blk[BLK_BSIZE];
+
 static int
-fat32_op_read(void *ctx, uint64 rcvid, uint64 inum, uint *off_io, uint n)
+fat32_op_read(void *ctx, uint64 rcvid, uint64 inum,
+              uint *off_io, uint *tot_io, uint n)
 {
   (void)ctx;
   struct fat32_node *fn = fn_find_pinned(inum);
@@ -2452,35 +2511,63 @@ fat32_op_read(void *ctx, uint64 rcvid, uint64 inum, uint *off_io, uint n)
   if(fn->type == T_DIR)
     return FS_ERR_ISDIR;
 
+  uint tot = *tot_io;
   uint off = *off_io;
-  if(off > fn->size || off + n < off)
-    return 0;
-  if(off + n > fn->size)
-    n = fn->size - off;
+  if(tot >= n || off >= fn->size)
+    return (int)tot;
+  uint rem = n - tot;
+  if(rem > fn->size - off)
+    rem = fn->size - off;
+  uint end_tot = tot + rem;
 
-  uchar buf[BLK_BSIZE];
-  uint tot = 0;
-  while(tot < n){
+  while(tot < end_tot){
     uint clus = 0;
-    int crc = fat32_cluster_at(fn, off / fat32fs.cluster_size, 0, &clus);
-    if(crc != FS_OK)
+    int crc = fat32_cluster_at_try(fn, off / fat32fs.cluster_size, &clus);
+    if(crc != FS_OK){
+      *off_io = off;
+      *tot_io = tot;
       return crc;
-    uint m = fat32_min(n - tot, fat32fs.cluster_size - (off % fat32fs.cluster_size));
-    m = fat32_min(m, BLK_BSIZE);
-    if(clus == 0){
-      memset(buf, 0, m);
-    } else if(bcache_read_bytes(&bc,
-                                fat32_clus_offset(clus) + (off % fat32fs.cluster_size),
-                                buf, m) != (int)m){
-      return FS_ERR_IO;
     }
-    if(ipc_grant_write(rcvid, 0, tot, buf, m) != EIPC_OK)
-      return FS_ERR_INVAL;
+    uint coff = off % fat32fs.cluster_size;
+    uint m = fat32_min(end_tot - tot, fat32fs.cluster_size - coff);
+    if(clus == 0){
+      m = fat32_min(m, BLK_BSIZE);
+      if(ipc_grant_write(rcvid, 0, tot, fat32_zero_blk, m) != EIPC_OK)
+        return FS_ERR_INVAL;
+    } else {
+      uint64 byte_off = fat32_clus_offset(clus) + coff;
+      uint64 blk = byte_off / BLK_BSIZE;
+      uint boff = (uint)(byte_off % BLK_BSIZE);
+      m = fat32_min(m, BLK_BSIZE - boff);
+
+      int st = 0;
+      struct bbuf *bp = bcache_try_read(&bc, blk, &st);
+      if(bp == 0){
+        if(st > 0){
+          uint clus_rem = fat32_min(end_tot - tot, fat32fs.cluster_size - coff);
+          uint64 last_blk = (byte_off + clus_rem - 1) / BLK_BSIZE;
+          for(uint64 pblk = blk + 1;
+              pblk <= last_blk && pblk < blk + BCACHE_PIPE_SLOTS;
+              pblk++){
+            bcache_prefetch(&bc, pblk);
+          }
+          *off_io = off;
+          *tot_io = tot;
+          return FS_ERR_AGAIN;
+        }
+        return FS_ERR_IO;
+      }
+      int rc = ipc_grant_write(rcvid, 0, tot, bp->data + boff, m);
+      bcache_relse(&bc, bp);
+      if(rc != EIPC_OK)
+        return FS_ERR_INVAL;
+    }
     tot += m;
     off += m;
   }
 
   *off_io = off;
+  *tot_io = tot;
   return (int)tot;
 }
 
