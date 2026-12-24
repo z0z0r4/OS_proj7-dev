@@ -94,11 +94,12 @@ export class FsBridge {
 
   async writeFile(filePath: string, content: string): Promise<{ path: string; bytes: number }> {
     const safe = validateGuestPath(filePath);
-    if (content.length > 8192) {
-      throw new Error('在线编辑内容上限为 8192 字节');
+    const byteLen = Buffer.byteLength(content, 'utf8');
+    if (byteLen > 8192) {
+      throw new Error(`在线编辑内容超过 8192 字节上限（当前 ${byteLen} 字节）`);
     }
     await this.session.writeFileViaCat(safe, content);
-    return { path: safe, bytes: Buffer.byteLength(content, 'utf8') };
+    return { path: safe, bytes: byteLen };
   }
 
   async makeDir(dirPath: string): Promise<{ path: string; raw: string }> {

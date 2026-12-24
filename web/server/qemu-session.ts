@@ -513,6 +513,7 @@ export class QemuSession extends EventEmitter {
     this.bootedAt = Date.now();
     this.busy = true;
     this.busyLabel = `启动 ${arch === 'riscv' ? 'RV64' : 'LA64'} QEMU...`;
+    this.queue = Promise.resolve();
     this.suppressTerminal = false;
     this.pendingKillStart.clear();
 
@@ -710,8 +711,9 @@ export class QemuSession extends EventEmitter {
   }
 
   private enqueue<T>(label: string, task: () => Promise<T>): Promise<T> {
+    const enqueueGen = this.generation;
     const run = async (): Promise<T> => {
-      if (!this.ready || !this.proc?.stdin) {
+      if (this.generation !== enqueueGen || !this.ready || !this.proc?.stdin) {
         throw new Error('QEMU session is not ready');
       }
       this.busy = true;
@@ -720,9 +722,11 @@ export class QemuSession extends EventEmitter {
       try {
         return await task();
       } finally {
-        this.busy = false;
-        this.busyLabel = null;
-        this.emitSnapshot();
+        if (this.generation === enqueueGen) {
+          this.busy = false;
+          this.busyLabel = null;
+          this.emitSnapshot();
+        }
       }
     };
 

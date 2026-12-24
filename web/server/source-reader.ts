@@ -25,6 +25,8 @@ export function readRepoSource(
     endLine?: number;
     highlightStart?: number;
     highlightEnd?: number;
+    anchor?: string;
+    span?: number;
   }
 ): SourceResponse {
   if (!relPath || typeof relPath !== 'string' || relPath.includes('\0')) {
@@ -69,6 +71,20 @@ export function readRepoSource(
   const allLines = text.split(/\r?\n/);
   const totalLines = allLines.length;
 
+  let highlightStart = opts?.highlightStart;
+  let highlightEnd = opts?.highlightEnd;
+
+  // Dynamic symbol anchor resolution keeps source highlights accurate across upstream edits.
+  const anchor = opts?.anchor?.trim();
+  if (anchor && anchor.length <= 128) {
+    const idx = allLines.findIndex((line) => line.includes(anchor));
+    if (idx >= 0) {
+      const span = Math.max(1, Math.min(200, Math.floor(opts?.span ?? 32)));
+      highlightStart = idx + 1;
+      highlightEnd = Math.min(totalLines, highlightStart + span - 1);
+    }
+  }
+
   let startLine = Math.max(1, Math.floor(opts?.startLine ?? 1));
   let endLine = Math.min(totalLines, Math.floor(opts?.endLine ?? totalLines));
 
@@ -77,10 +93,10 @@ export function readRepoSource(
     opts?.startLine === undefined &&
     opts?.endLine === undefined &&
     totalLines > 260 &&
-    opts?.highlightStart !== undefined
+    highlightStart !== undefined
   ) {
-    startLine = Math.max(1, opts.highlightStart - 35);
-    endLine = Math.min(totalLines, (opts.highlightEnd ?? opts.highlightStart + 40) + 60);
+    startLine = Math.max(1, highlightStart - 35);
+    endLine = Math.min(totalLines, (highlightEnd ?? highlightStart + 40) + 60);
   }
 
   if (endLine < startLine) {
@@ -97,8 +113,8 @@ export function readRepoSource(
     totalLines,
     startLine,
     endLine,
-    highlightStart: opts?.highlightStart,
-    highlightEnd: opts?.highlightEnd,
+    highlightStart,
+    highlightEnd,
     lines,
   };
 }

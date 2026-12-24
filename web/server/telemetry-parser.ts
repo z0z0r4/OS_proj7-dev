@@ -295,7 +295,7 @@ export function parseInvariantOutput(
       return {
         passed: ok,
         summary: ok
-          ? '14/14 项能力授权、单接收者代次与 EIPC_TOPO 截断全部通过'
+          ? '17/17 项能力授权、命名表、EIPC_TOPO 与 AsyncCall 回归全部通过'
           : 'ipctest 未出现全部通过标记，请检查右侧 QEMU 终端输出',
       };
     }

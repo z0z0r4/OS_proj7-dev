@@ -3,6 +3,13 @@
 
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import {
+  KERNEL_SOURCES,
+  SERVICE_CATALOG,
+  SH_SOURCES,
+  TOPO_SOURCE_LINK,
+  type SourceLink,
+} from '../../shared/catalog.js';
 import { validateGuestPath } from '../fs-bridge.js';
 import { extractCommandBody } from '../qemu-session.js';
 import { readRepoSource, SourceAccessError } from '../source-reader.js';
@@ -155,13 +162,33 @@ describe('fs-bridge path validation', () => {
 });
 
 describe('source-reader security whitelist', () => {
-  it('reads legitimate src/ files with line numbers', () => {
-    const res = readRepoSource(REPO_ROOT, 'src/kernel/ipc/ipc.c', {
-      highlightStart: 542,
-      highlightEnd: 552,
-    });
-    expect(res.path).toBe('src/kernel/ipc/ipc.c');
-    expect(res.lines.some((l) => l.text.includes('ipc_check_topo_locked'))).toBe(true);
+  it('resolves dynamic symbol anchors and verifies every catalog SourceLink against live src/', () => {
+    const allLinks: SourceLink[] = [
+      TOPO_SOURCE_LINK,
+      ...SH_SOURCES,
+      ...KERNEL_SOURCES('riscv'),
+      ...KERNEL_SOURCES('loongarch'),
+      ...Object.values(SERVICE_CATALOG).flatMap((svc) => [
+        ...svc.sources('riscv'),
+        ...svc.sources('loongarch'),
+      ]),
+    ];
+
+    for (const link of allLinks) {
+      const res = readRepoSource(REPO_ROOT, link.path, {
+        highlightStart: link.highlightStart,
+        highlightEnd: link.highlightEnd,
+        anchor: link.anchor,
+        span: link.spanLines,
+      });
+      expect(res.path).toBe(link.path);
+      expect(res.lines.length).toBeGreaterThan(0);
+      if (link.anchor) {
+        const hlLine = res.lines.find((l) => l.line === res.highlightStart);
+        expect(hlLine, `${link.label} (${link.path}) anchor "${link.anchor}"`).toBeDefined();
+        expect(hlLine!.text).toContain(link.anchor);
+      }
+    }
   });
 
   it('blocks path traversal and non-src files', () => {

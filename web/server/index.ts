@@ -184,6 +184,16 @@ export function createConsoleServer(opts?: {
           `${fusedList.join(', ')} 处于熔断关闭态，请先点击右下角 RESET 恢复后再运行 ${spec.title}`
         );
       }
+      // fscktest starts with clean offline fsck on dev 2 & 3, which is rejected
+      // if /mnt or /fat is currently mounted (e.g. after mountAll / Theater / vfsbench).
+      if (testId === 'fscktest') {
+        if (snap.volumes.ext2.mounted) {
+          await fsBridge.umountVolume('ext2');
+        }
+        if (snap.volumes.fat32.mounted) {
+          await fsBridge.umountVolume('fat32');
+        }
+      }
       await session.waitCrashWindowCooldown(required);
     }
 
@@ -401,6 +411,8 @@ export function createConsoleServer(opts?: {
             endLine: parseOpt('end'),
             highlightStart: parseOpt('highlightStart'),
             highlightEnd: parseOpt('highlightEnd'),
+            anchor: url.searchParams.get('anchor') ?? undefined,
+            span: parseOpt('span'),
           });
           return sendJson(res, 200, result);
         }

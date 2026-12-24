@@ -7,7 +7,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import type { Arch } from '../../shared/protocol.js';
 import { FsBridge } from '../fs-bridge.js';
 import { QemuSession } from '../qemu-session.js';
-import { parseVfsBenchOutput } from '../telemetry-parser.js';
+import { parseInvariantOutput, parseVfsBenchOutput } from '../telemetry-parser.js';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..', '..');
 const LIVE = process.env.RUN_LIVE_QEMU === '1';
@@ -95,9 +95,12 @@ describe.skipIf(!LIVE)('live dual-arch QEMU bridge', () => {
         const pingEcho = await session.execCommand('echo POST_VFSD_OK');
         expect(pingEcho.body).toContain('POST_VFSD_OK');
 
-        // 6. Run fscktest + svcrecovertest (which print inline `init: restarted ...`
-        // across all 7 services), then immediately kill fat32d and ext2d via
-        // killService to prove PIDs never desync or hang in `recovering`.
+        // 6. Run ipctest (17/17 incl. AsyncCall), fscktest + svcrecovertest (which print
+        // inline `init: restarted ...` across all 7 services), then immediately kill
+        // fat32d and ext2d via killService to prove PIDs never desync or hang in `recovering`.
+        const ipcRun = await session.execCommand('ipctest', { timeoutMs: 45000 });
+        expect(parseInvariantOutput('ipctest', ipcRun.body).passed).toBe(true);
+
         const fsckRun = await session.execCommand('fscktest', {
           timeoutMs: 45000,
           syncProcsAfter: true,
