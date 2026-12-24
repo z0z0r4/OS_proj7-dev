@@ -1218,6 +1218,24 @@ ep_reset_receiver_image(struct proc *p, struct ipc_endpoint *ep)
   irq_unbind_ep(ep, old_epoch);
 }
 
+static inline void
+ep_drop_async_ref_locked(struct ipc_endpoint *ep, uint64 epoch)
+{
+  if(ep->receiver != 0 && ep->receiver_epoch == epoch &&
+     ep->async_inflight_refs > 0)
+    ep->async_inflight_refs--;
+}
+
+static inline int
+async_slot_matches(const struct ipc_async_slot *s, struct proc *p,
+                   struct ipc_endpoint *filter_ep, uint64 filter_epoch)
+{
+  if(s->state == ASYNC_FREE || s->caller != p)
+    return 0;
+  return filter_ep == 0 ||
+         (s->reply_ep == filter_ep && s->reply_ep_epoch == filter_epoch);
+}
+
 // Cancel and drain AsyncCall slots initiated by p (either all slots when
 // filter_ep == 0, or slots bound to (filter_ep, filter_epoch) on reply_cap close).
 // Preserves strict ep->lock -> async_lock -> p->lock order.
@@ -1227,8 +1245,7 @@ cancel_caller_async_slots(struct proc *p, struct ipc_endpoint *filter_ep,
 {
   for(;;){
     struct ipc_endpoint *queued_ep = 0;
-    struct ipc_endpoint *detach_ep = 0;
-    struct ipc_endpoint *comp_ep = 0;
+    struct ipc_endpoint *reply_ep = 0;
     int need_wait = 0;
 
     acquire(&async_lock);
@@ -1239,21 +1256,15 @@ cancel_caller_async_slots(struct proc *p, struct ipc_endpoint *filter_ep,
 
     for(int i = 0; i < NIPC_ASYNC; i++){
       struct ipc_async_slot *s = &async_pool[i];
-      if(s->state == ASYNC_FREE || s->caller != p)
-        continue;
-      if(filter_ep != 0 &&
-         (s->reply_ep != filter_ep || s->reply_ep_epoch != filter_epoch))
+      if(!async_slot_matches(s, p, filter_ep, filter_epoch))
         continue;
       s->cancelled = 1;
       if(s->state == ASYNC_QUEUED){
         if(queued_ep == 0)
           queued_ep = s->target_ep;
-      } else if(s->state == ASYNC_DETACHING){
-        if(detach_ep == 0)
-          detach_ep = s->reply_ep;
-      } else if(s->state == ASYNC_COMPLETED){
-        if(comp_ep == 0)
-          comp_ep = s->reply_ep;
+      } else if(s->state == ASYNC_DETACHING || s->state == ASYNC_COMPLETED){
+        if(reply_ep == 0)
+          reply_ep = s->reply_ep;
       } else if(s->state == ASYNC_IN_SERVICE){
         if(s->grant_in_use > 0){
           need_wait = 1;
@@ -1261,15 +1272,15 @@ cancel_caller_async_slots(struct proc *p, struct ipc_endpoint *filter_ep,
           s->replier = 0;
           s->caller_gen = 0;
           s->state = ASYNC_DETACHING;
-          if(detach_ep == 0)
-            detach_ep = s->reply_ep;
+          if(reply_ep == 0)
+            reply_ep = s->reply_ep;
         }
       } else if(s->state == ASYNC_COMPLETING){
         need_wait = 1;
       }
     }
 
-    if(queued_ep == 0 && detach_ep == 0 && comp_ep == 0){
+    if(queued_ep == 0 && reply_ep == 0){
       if(!need_wait){
         if(filter_ep == 0 && proc_async_cnt[p->slot] != 0)
           panic("cancel_caller_async_slots: quota leak");
@@ -1292,54 +1303,37 @@ cancel_caller_async_slots(struct proc *p, struct ipc_endpoint *filter_ep,
       acquire(&async_lock);
       for(int i = 0; i < NIPC_ASYNC; i++){
         struct ipc_async_slot *s = &async_pool[i];
-        if(s->caller == p && s->state == ASYNC_QUEUED &&
-           s->target_ep == queued_ep &&
-           (filter_ep == 0 ||
-            (s->reply_ep == filter_ep && s->reply_ep_epoch == filter_epoch))){
+        if(s->state == ASYNC_QUEUED && s->target_ep == queued_ep &&
+           async_slot_matches(s, p, filter_ep, filter_epoch)){
           sendq_remove_node(queued_ep, &s->sq_node);
           s->cancelled = 1;
           s->state = ASYNC_DETACHING;
+          if(reply_ep == 0)
+            reply_ep = s->reply_ep;
         }
       }
       release(&async_lock);
       release(&queued_ep->lock);
     }
 
-    if(detach_ep != 0){
-      acquire(&detach_ep->lock);
+    if(reply_ep != 0){
+      acquire(&reply_ep->lock);
       acquire(&async_lock);
       for(int i = 0; i < NIPC_ASYNC; i++){
         struct ipc_async_slot *s = &async_pool[i];
-        if(s->caller == p && s->state == ASYNC_DETACHING &&
-           s->reply_ep == detach_ep &&
-           (filter_ep == 0 ||
-            (s->reply_ep == filter_ep && s->reply_ep_epoch == filter_epoch))){
-          if(detach_ep->receiver != 0 &&
-             detach_ep->receiver_epoch == s->reply_ep_epoch &&
-             detach_ep->async_inflight_refs > 0)
-            detach_ep->async_inflight_refs--;
+        if(s->reply_ep != reply_ep ||
+           !async_slot_matches(s, p, filter_ep, filter_epoch))
+          continue;
+        if(s->state == ASYNC_DETACHING){
+          ep_drop_async_ref_locked(reply_ep, s->reply_ep_epoch);
+          async_free_slot_locked(s);
+        } else if(s->state == ASYNC_COMPLETED){
+          compq_remove_locked(reply_ep, s);
           async_free_slot_locked(s);
         }
       }
       release(&async_lock);
-      release(&detach_ep->lock);
-    }
-
-    if(comp_ep != 0){
-      acquire(&comp_ep->lock);
-      acquire(&async_lock);
-      for(int i = 0; i < NIPC_ASYNC; i++){
-        struct ipc_async_slot *s = &async_pool[i];
-        if(s->caller == p && s->state == ASYNC_COMPLETED &&
-           s->reply_ep == comp_ep &&
-           (filter_ep == 0 ||
-            (s->reply_ep == filter_ep && s->reply_ep_epoch == filter_epoch))){
-          compq_remove_locked(comp_ep, s);
-          async_free_slot_locked(s);
-        }
-      }
-      release(&async_lock);
-      release(&comp_ep->lock);
+      release(&reply_ep->lock);
     }
   }
 }
@@ -1453,56 +1447,66 @@ drain_and_clear_grants_locked(struct proc *self)
 
 // Core send / call / call_caps / call_grant implementation.
 static int
-do_ipc_send(struct proc *self, struct ipc_endpoint *ep, uint64 badge,
-            uint64 ureq_addr, int is_call, uint64 uresp_addr,
-            uint64 ugrants_addr, int ngrants, int max_caps)
+ipc_copyin_req_and_grants(struct proc *self, uint64 badge,
+                          uint64 ureq, uint64 ugrants, int ngrants,
+                          struct ipc_request_msg *kreq,
+                          struct ipc_grant *kgrants)
 {
-  if(ngrants < 0 || ngrants > NIPC_GRANTS)
+  if(ureq == 0 || ngrants < 0 || ngrants > NIPC_GRANTS)
     return EIPC_INVAL;
-  if(max_caps < 0 || max_caps > NOIPC)
-    return EIPC_INVAL;
-  if(!is_call && (ngrants > 0 || max_caps > 0))
-    return EIPC_INVAL;
-  if(ngrants > 0 && ugrants_addr == 0)
+  if(ngrants > 0 && ugrants == 0)
     return EIPC_INVAL;
 
+  memset(kgrants, 0, sizeof(struct ipc_grant) * NIPC_GRANTS);
   if(ngrants > 0){
-    if(copyin(self->pagetable, (char *)self->ipc_grants, ugrants_addr,
+    if(copyin(self->pagetable, (char *)kgrants, ugrants,
               (uint64)ngrants * sizeof(struct ipc_grant)) < 0)
       return EIPC_INVAL;
     for(int i = 0; i < ngrants; i++){
-      if((self->ipc_grants[i].flags & ~IPC_GRANT_ALL) != 0)
+      if((kgrants[i].flags & ~IPC_GRANT_ALL) != 0)
         return EIPC_INVAL;
-      if(self->ipc_grants[i].flags == IPC_GRANT_NONE){
-        if(self->ipc_grants[i].len != 0)
+      if(kgrants[i].flags == IPC_GRANT_NONE){
+        if(kgrants[i].len != 0)
           return EIPC_INVAL;
-        self->ipc_grants[i].va = 0;
-      } else if(self->ipc_grants[i].len > 0){
-        if(self->ipc_grants[i].va >= MAXVA ||
-           (uint64)self->ipc_grants[i].len > MAXVA - self->ipc_grants[i].va)
+        kgrants[i].va = 0;
+      } else if(kgrants[i].len > 0){
+        if(kgrants[i].va >= MAXVA ||
+           (uint64)kgrants[i].len > MAXVA - kgrants[i].va)
           return EIPC_INVAL;
       }
     }
   }
 
-  if(copyin(self->pagetable, (char *)&self->ipc_buf, ureq_addr,
-            sizeof(self->ipc_buf)) < 0)
+  if(copyin(self->pagetable, (char *)kreq, ureq, sizeof(*kreq)) < 0)
     return EIPC_INVAL;
-  if(self->ipc_buf.tag == IPC_TAG_NOTIFY)
+  if(kreq->tag == IPC_TAG_NOTIFY)
     return EIPC_INVAL;
-  self->ipc_buf.badge = badge;
-  self->ipc_buf.notify = 0;
-  self->ipc_buf.rcvid = 0;
-  self->ipc_buf.sender_pid = self->pid;
+
+  kreq->badge = badge;
+  kreq->notify = 0;
+  kreq->rcvid = 0;
+  kreq->sender_pid = self->pid;
   for(int i = 0; i < NIPC_GRANTS; i++){
-    if(i < ngrants){
-      self->ipc_buf.grant_len[i] = self->ipc_grants[i].len;
-      self->ipc_buf.grant_flags[i] = self->ipc_grants[i].flags;
-    } else {
-      self->ipc_buf.grant_len[i] = 0;
-      self->ipc_buf.grant_flags[i] = 0;
-    }
+    kreq->grant_len[i] = (i < ngrants) ? kgrants[i].len : 0;
+    kreq->grant_flags[i] = (i < ngrants) ? kgrants[i].flags : 0;
   }
+  return EIPC_OK;
+}
+
+static int
+do_ipc_send(struct proc *self, struct ipc_endpoint *ep, uint64 badge,
+            uint64 ureq_addr, int is_call, uint64 uresp_addr,
+            uint64 ugrants_addr, int ngrants, int max_caps)
+{
+  if(max_caps < 0 || max_caps > NOIPC)
+    return EIPC_INVAL;
+  if(!is_call && (ngrants > 0 || max_caps > 0))
+    return EIPC_INVAL;
+
+  int rc = ipc_copyin_req_and_grants(self, badge, ureq_addr, ugrants_addr,
+                                     ngrants, &self->ipc_buf, self->ipc_grants);
+  if(rc != EIPC_OK)
+    return rc;
 
   acquire(&ep->lock);
   // Fail fast whenever no active CAP_R receiver exists, even if CAP_GRANT_R
@@ -2213,12 +2217,27 @@ sys_ipc_call_grant(void)
 }
 
 static int
+ipc_validate_grant(const struct ipc_grant *grants, int ngrants,
+                   int gslot, int dir, uint64 offset, uint64 len,
+                   uint64 *cli_va_out)
+{
+  if(gslot >= ngrants)
+    return EIPC_PERM;
+  const struct ipc_grant *g = &grants[gslot];
+  uint16 req_flag = (dir == IPC_GRANT_TO_CALLER) ? IPC_GRANT_W : IPC_GRANT_R;
+  if((g->flags & req_flag) == 0)
+    return EIPC_PERM;
+  if(offset > (uint64)g->len || len > (uint64)g->len - offset)
+    return EIPC_INVAL;
+  *cli_va_out = g->va + offset;
+  return EIPC_OK;
+}
+
+static int
 do_ipc_grant_copy(struct proc *self, uint64 rcvid, int gslot, int dir,
                   uint64 offset, uint64 srv_va, uint64 len)
 {
-  if(rcvid == 0)
-    return EIPC_INVAL;
-  if(gslot < 0 || gslot >= NIPC_GRANTS)
+  if(rcvid == 0 || gslot < 0 || gslot >= NIPC_GRANTS)
     return EIPC_INVAL;
   if(dir != IPC_GRANT_TO_CALLER && dir != IPC_GRANT_FROM_CALLER)
     return EIPC_INVAL;
@@ -2233,99 +2252,46 @@ do_ipc_grant_copy(struct proc *self, uint64 rcvid, int gslot, int dir,
   if(rc != EIPC_OK)
     return rc;
 
+  uint64 cli_va = 0;
+  int is_kgrant = 0;
   if(is_async){
     acquire(&async_lock);
-    if(slot->state != ASYNC_IN_SERVICE ||
-       slot->cancelled ||
-       slot->replier != self ||
-       slot->caller_gen != gen ||
-       slot->caller == 0 ||
-       slot->caller == self ||
+    if(slot->state != ASYNC_IN_SERVICE || slot->cancelled ||
+       slot->replier != self || slot->caller_gen != gen ||
+       slot->caller == 0 || slot->caller == self ||
        READ_ONCE(slot->caller->killed)){
       release(&async_lock);
       return EIPC_DEAD;
     }
-    if(gslot >= slot->ngrants){
+    rc = ipc_validate_grant(slot->grants, slot->ngrants, gslot, dir,
+                            offset, len, &cli_va);
+    if(rc != EIPC_OK || len == 0){
       release(&async_lock);
-      return EIPC_PERM;
-    }
-    struct ipc_grant *g = &slot->grants[gslot];
-    uint16 req_flag = (dir == IPC_GRANT_TO_CALLER) ? IPC_GRANT_W : IPC_GRANT_R;
-    if((g->flags & req_flag) == 0){
-      release(&async_lock);
-      return EIPC_PERM;
-    }
-    if(offset > (uint64)g->len || len > (uint64)g->len - offset){
-      release(&async_lock);
-      return EIPC_INVAL;
-    }
-    if(len == 0){
-      release(&async_lock);
-      return EIPC_OK;
+      return rc;
     }
     caller = slot->caller;
-    uint64 cli_va = g->va + offset;
     slot->grant_in_use++;
     release(&async_lock);
-
-    int copy_rc;
-    if(dir == IPC_GRANT_TO_CALLER)
-      copy_rc = uvm_copy_between(caller, cli_va, self, srv_va, len);
-    else
-      copy_rc = uvm_copy_between(self, srv_va, caller, cli_va, len);
-
-    acquire(&async_lock);
-    slot->grant_in_use--;
-    int need_wake = (slot->grant_in_use == 0 && slot->cancelled)
-      ? async_wake_drain_locked(caller) : 0;
-    release(&async_lock);
-
-    if(need_wake)
-      wakeup_one_idle_cpu();
-
-    if(copy_rc == 0)
-      return EIPC_OK;
-    if(copy_rc == -2)
+  } else {
+    if(caller == self)
       return EIPC_DEAD;
-    return EIPC_INVAL;
-  }
-
-  if(caller == self)
-    return EIPC_DEAD;
-
-  lock_two_procs(self, caller);
-  if(caller->state != BLOCKED_REPLY ||
-     caller->ipc_replier != self ||
-     caller->ipc_caller_gen != gen ||
-     (!caller->ipc_nonintr && caller->killed)){
+    lock_two_procs(self, caller);
+    if(caller->state != BLOCKED_REPLY || caller->ipc_replier != self ||
+       caller->ipc_caller_gen != gen ||
+       (!caller->ipc_nonintr && caller->killed)){
+      unlock_two_procs(self, caller);
+      return EIPC_DEAD;
+    }
+    rc = ipc_validate_grant(caller->ipc_grants, caller->ipc_ngrants, gslot,
+                            dir, offset, len, &cli_va);
+    if(rc != EIPC_OK || len == 0){
+      unlock_two_procs(self, caller);
+      return rc;
+    }
+    is_kgrant = caller->ipc_kgrant;
+    caller->ipc_grant_in_use++;
     unlock_two_procs(self, caller);
-    return EIPC_DEAD;
   }
-
-  if(gslot >= caller->ipc_ngrants){
-    unlock_two_procs(self, caller);
-    return EIPC_PERM;
-  }
-
-  struct ipc_grant *g = &caller->ipc_grants[gslot];
-  uint16 req_flag = (dir == IPC_GRANT_TO_CALLER) ? IPC_GRANT_W : IPC_GRANT_R;
-  if((g->flags & req_flag) == 0){
-    unlock_two_procs(self, caller);
-    return EIPC_PERM;
-  }
-  if(offset > (uint64)g->len || len > (uint64)g->len - offset){
-    unlock_two_procs(self, caller);
-    return EIPC_INVAL;
-  }
-  if(len == 0){
-    unlock_two_procs(self, caller);
-    return EIPC_OK;
-  }
-
-  uint64 cli_va = g->va + offset;
-  int is_kgrant = caller->ipc_kgrant;
-  caller->ipc_grant_in_use++;
-  unlock_two_procs(self, caller);
 
   int copy_rc;
   if(is_kgrant){
@@ -2337,23 +2303,30 @@ do_ipc_grant_copy(struct proc *self, uint64 rcvid, int gslot, int dir,
     copy_rc = uvm_copy_between(self, srv_va, caller, cli_va, len);
   }
 
-  acquire(&caller->lock);
-  caller->ipc_grant_in_use--;
-  int need_wake = (caller->ipc_grant_in_use == 0 &&
-                   caller->state == SLEEPING &&
-                   caller->chan == &caller->ipc_grant_in_use);
-  if(need_wake)
-    caller->state = RUNNABLE;
-  release(&caller->lock);
-
+  int need_wake = 0;
+  if(is_async){
+    acquire(&async_lock);
+    slot->grant_in_use--;
+    if(slot->grant_in_use == 0 && slot->cancelled)
+      need_wake = async_wake_drain_locked(caller);
+    release(&async_lock);
+  } else {
+    acquire(&caller->lock);
+    caller->ipc_grant_in_use--;
+    if(caller->ipc_grant_in_use == 0 &&
+       caller->state == SLEEPING &&
+       caller->chan == &caller->ipc_grant_in_use){
+      caller->state = RUNNABLE;
+      need_wake = 1;
+    }
+    release(&caller->lock);
+  }
   if(need_wake)
     wakeup_one_idle_cpu();
 
   if(copy_rc == 0)
     return EIPC_OK;
-  if(copy_rc == -2)
-    return EIPC_DEAD;
-  return EIPC_INVAL;
+  return (copy_rc == -2) ? EIPC_DEAD : EIPC_INVAL;
 }
 
 uint64
@@ -2566,45 +2539,11 @@ sys_ipc_acall(void)
     return EIPC_BUSY;
 
   struct ipc_grant kgrants[NIPC_GRANTS];
-  memset(kgrants, 0, sizeof(kgrants));
-  if(ngrants > 0){
-    if(copyin(self->pagetable, (char *)kgrants, ugrants,
-              (uint64)ngrants * sizeof(struct ipc_grant)) < 0)
-      return EIPC_INVAL;
-    for(int i = 0; i < ngrants; i++){
-      if((kgrants[i].flags & ~IPC_GRANT_ALL) != 0)
-        return EIPC_INVAL;
-      if(kgrants[i].flags == IPC_GRANT_NONE){
-        if(kgrants[i].len != 0)
-          return EIPC_INVAL;
-        kgrants[i].va = 0;
-      } else if(kgrants[i].len > 0){
-        if(kgrants[i].va >= MAXVA ||
-           (uint64)kgrants[i].len > MAXVA - kgrants[i].va)
-          return EIPC_INVAL;
-      }
-    }
-  }
-
   struct ipc_request_msg kreq;
-  if(copyin(self->pagetable, (char *)&kreq, ureq, sizeof(kreq)) < 0)
-    return EIPC_INVAL;
-  if(kreq.tag == IPC_TAG_NOTIFY)
-    return EIPC_INVAL;
-
-  kreq.badge = badge;
-  kreq.notify = 0;
-  kreq.rcvid = 0;
-  kreq.sender_pid = self->pid;
-  for(int i = 0; i < NIPC_GRANTS; i++){
-    if(i < ngrants){
-      kreq.grant_len[i] = kgrants[i].len;
-      kreq.grant_flags[i] = kgrants[i].flags;
-    } else {
-      kreq.grant_len[i] = 0;
-      kreq.grant_flags[i] = 0;
-    }
-  }
+  rc = ipc_copyin_req_and_grants(self, badge, ureq, ugrants, ngrants,
+                                 &kreq, kgrants);
+  if(rc != EIPC_OK)
+    return rc;
 
   if(READ_ONCE(self->killed))
     return EIPC_INTR;
@@ -2648,12 +2587,8 @@ sys_ipc_acall(void)
 
   if(slot == 0){
     acquire(&reply_ep->lock);
-    if(reply_ep->receiver == self &&
-       reply_ep->receiver_epoch == rep_epoch &&
-       reply_ep->async_inflight_refs > 0){
-      reply_ep->async_inflight_refs--;
-      ep_wake_dead_queues(reply_ep, 0);
-    }
+    ep_drop_async_ref_locked(reply_ep, rep_epoch);
+    ep_wake_dead_queues(reply_ep, 0);
     release(&reply_ep->lock);
     return EIPC_BUSY;
   }
@@ -2672,10 +2607,7 @@ sys_ipc_acall(void)
     release(&target_ep->lock);
     acquire(&reply_ep->lock);
     acquire(&async_lock);
-    if(reply_ep->receiver == self &&
-       reply_ep->receiver_epoch == rep_epoch &&
-       reply_ep->async_inflight_refs > 0)
-      reply_ep->async_inflight_refs--;
+    ep_drop_async_ref_locked(reply_ep, rep_epoch);
     async_free_slot_locked(slot);
     release(&async_lock);
     ep_wake_dead_queues(reply_ep, 0);
