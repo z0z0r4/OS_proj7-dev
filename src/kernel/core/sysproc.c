@@ -49,9 +49,9 @@ sys_sbrk(void)
   argint(1, &t);
   if(t != SBRK_EAGER && t != SBRK_LAZY)
     return -1;
-  addr = myproc()->sz;
-
+  struct proc *p = myproc();
   if(t == SBRK_EAGER || n < 0) {
+    addr = p->sz;
     if(growproc(n) < 0) {
       return -1;
     }
@@ -59,9 +59,14 @@ sys_sbrk(void)
     // Lazily allocate memory for this process: increase its memory
     // size but don't allocate memory. If the processes uses the
     // memory, vmfault() will allocate it.
-    if(addr + n < addr || addr + n > DEV_DMA_BASE)
+    acquire(&p->mm_lock);
+    addr = p->sz;
+    if(addr + n < addr || addr + n > DEV_DMA_BASE){
+      release(&p->mm_lock);
       return -1;
-    myproc()->sz += n;
+    }
+    p->sz = addr + n;
+    release(&p->mm_lock);
   }
   return addr;
 }

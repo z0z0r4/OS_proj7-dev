@@ -178,6 +178,12 @@ struct proc {
   // wait_lock must be held when using this:
   struct proc *parent;         // Parent process
 
+  // Per-process address-space lock serializing live user pagetable, sz,
+  // devmaps[], and pmem_maps[] mutations/faults against cross-process copies.
+  // Lock ordering: ep->lock -> p->lock -> p->mm_lock -> pmem_q_lock / kmem.lock
+  // (when locking two processes' mm_lock, always lock lower proc address first).
+  struct spinlock mm_lock;
+
   // these are private to the process, so p->lock need not be held.
   int slot;                    // Fixed index in proc[NPROC] (ASID = slot + 1)
   uint64 kstack;               // Virtual address of kernel stack

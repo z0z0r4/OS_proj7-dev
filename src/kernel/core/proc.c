@@ -73,6 +73,7 @@ procinit(void)
   memset(proc_hooks.slots, 0, sizeof(proc_hooks.slots));
   for(p = proc; p < &proc[NPROC]; p++) {
       initlock(&p->lock, "proc");
+      initlock(&p->mm_lock, "proc_mm");
       p->state = UNUSED;
       p->slot = (int)(p - proc);
       p->kstack = KSTACK(p->slot);
@@ -321,12 +322,16 @@ growproc(int n)
   uint64 sz;
   struct proc *p = myproc();
 
+  acquire(&p->mm_lock);
   sz = p->sz;
   if(n > 0){
     uint64 inc = (uint64)n;
-    if(sz + inc < sz || sz + inc > DEV_DMA_BASE)
+    if(sz + inc < sz || sz + inc > DEV_DMA_BASE){
+      release(&p->mm_lock);
       return -1;
+    }
     if((sz = uvmalloc(p->pagetable, sz, sz + inc, PTE_W | PTE_NX)) == 0) {
+      release(&p->mm_lock);
       return -1;
     }
   } else if(n < 0){
@@ -335,6 +340,7 @@ growproc(int n)
       sz = uvmdealloc(p->pagetable, sz, sz - dec);
   }
   p->sz = sz;
+  release(&p->mm_lock);
   return 0;
 }
 
@@ -521,13 +527,17 @@ do_fork(int svc_flags)
     return -1;
   }
 
-  // Copy user memory from parent to child.
+  // Copy user memory from parent to child under parent mm_lock so concurrent
+  // cross-process grant copies cannot race with COW PTE demotion.
+  acquire(&p->mm_lock);
   if(uvmcopy(p->pagetable, np->pagetable, p->sz) < 0){
+    release(&p->mm_lock);
     freeproc(np);
     release(&np->lock);
     return -1;
   }
   np->sz = p->sz;
+  release(&p->mm_lock);
 
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);
@@ -701,6 +711,7 @@ kexit(int status)
   // Free the exiting process's own user address space and trapframe in
   // parallel here (with no locks held) rather than serializing all zombie
   // page-table teardown onto init/parent inside kwait().
+  acquire(&p->mm_lock);
   struct trapframe *tf = p->trapframe;
   pagetable_t pt = p->pagetable;
   uint64 sz = p->sz;
@@ -709,6 +720,7 @@ kexit(int status)
   p->pagetable = 0;
   p->sz = 0;
   p->mm_gen = 0;
+  release(&p->mm_lock);
   releaseproc_mem(tf, pt, sz);
 
   acquire(&wait_lock);

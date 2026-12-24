@@ -384,11 +384,13 @@ kexec(char *path, char **argv, char **envp)
   // Commit to the user image.
   ipc_proc_clear_image(p);
 
+  acquire(&p->mm_lock);
   oldpagetable = p->pagetable;
   p->pagetable = pagetable;
   p->sz = sz;
   p->mm_gen = uvm_alloc_mm_gen();
   uvm_invalidate_proc_slot(p);
+  release(&p->mm_lock);
 #ifdef ARCH_LOONGARCH
   p->trapframe->era = entry;  // initial program counter = main
 #else
