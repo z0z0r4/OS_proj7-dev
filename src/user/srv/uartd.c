@@ -26,6 +26,7 @@
 #define UART_IRQ_NOTIFY_BIT (1ULL << 1)
 #define RX_BUF_SZ           1024
 #define TX_BUF_SZ           4096
+#define TX_LOW_WM           (TX_BUF_SZ / 2)
 
 static volatile uchar *uart_regs;
 static int uart_irq;
@@ -39,10 +40,7 @@ static uint rx_w;
 static uchar tx_buf[TX_BUF_SZ];
 static uint tx_r;
 static uint tx_w;
-
-static uint64 pending_tx_rcvid;
-static uint32 pending_tx_len;
-static uint32 pending_tx_off;
+static int tx_notify_armed;
 
 static inline uchar
 reg_read(int r)
@@ -91,50 +89,6 @@ pump_hw_tx(void)
 static struct ipc_loop srv_loop;
 
 static void
-resume_pending_tx(void)
-{
-  if(pending_tx_rcvid == 0)
-    return;
-
-  uchar stage[128];
-  while(pending_tx_off < pending_tx_len && (tx_w - tx_r) < TX_BUF_SZ){
-    uint32 space = TX_BUF_SZ - (tx_w - tx_r);
-    uint32 rem = pending_tx_len - pending_tx_off;
-    uint32 chunk = rem < space ? rem : space;
-    if(chunk > sizeof(stage))
-      chunk = sizeof(stage);
-
-    int rc = ipc_grant_read(pending_tx_rcvid, 0, stage, pending_tx_off, chunk);
-    if(rc != EIPC_OK){
-      struct ipc_reply_msg rep;
-      memset(&rep, 0, sizeof(rep));
-      rep.status = (pending_tx_off > 0) ? (int)pending_tx_off : -1;
-      ipc_loop_reply(&srv_loop, pending_tx_rcvid, &rep);
-      pending_tx_rcvid = 0;
-      pending_tx_len = 0;
-      pending_tx_off = 0;
-      pump_hw_tx();
-      return;
-    }
-
-    for(uint32 i = 0; i < chunk; i++)
-      tx_buf[tx_w++ % TX_BUF_SZ] = stage[i];
-    pending_tx_off += chunk;
-    pump_hw_tx();
-  }
-
-  if(pending_tx_off >= pending_tx_len){
-    struct ipc_reply_msg rep;
-    memset(&rep, 0, sizeof(rep));
-    rep.status = (int)pending_tx_len;
-    ipc_loop_reply(&srv_loop, pending_tx_rcvid, &rep);
-    pending_tx_rcvid = 0;
-    pending_tx_len = 0;
-    pending_tx_off = 0;
-  }
-}
-
-static void
 service_uart_hw(int ack_irq)
 {
   (void)reg_read(ISR);
@@ -151,10 +105,15 @@ service_uart_hw(int ack_irq)
     pump_hw_tx();
   }
 
-  resume_pending_tx();
-
-  if((got_rx || rx_r != rx_w) && console_notify_cap >= 0)
-    ipc_notify(console_notify_cap, CONSOLE_NOTIFY_UART_RX);
+  uint64 notify_bits = 0;
+  if(got_rx || rx_r != rx_w)
+    notify_bits |= CONSOLE_NOTIFY_UART_RX;
+  if(tx_notify_armed && (TX_BUF_SZ - (tx_w - tx_r)) >= TX_LOW_WM){
+    tx_notify_armed = 0;
+    notify_bits |= CONSOLE_NOTIFY_UART_TX;
+  }
+  if(notify_bits != 0 && console_notify_cap >= 0)
+    ipc_notify(console_notify_cap, notify_bits);
 }
 
 static void
@@ -174,31 +133,50 @@ handle_write(const struct ipc_request_msg *req)
     ipc_loop_reply(&srv_loop, req->rcvid, &rep);
     return;
   }
-  if(pending_tx_rcvid != 0){
-    pump_hw_tx();
-    resume_pending_tx();
-  }
-  if(pending_tx_rcvid != 0){
-    // If tx_buf is full, resume_pending_tx() ran 0 iterations; probe whether
-    // the stalled caller already died so a new writer is not stuck on EIPC_BUSY.
-    uchar probe = 0;
-    if(ipc_grant_read(pending_tx_rcvid, 0, &probe, 0, 0) == EIPC_DEAD){
-      pending_tx_rcvid = 0;
-      pending_tx_len = 0;
-      pending_tx_off = 0;
-    }
-  }
-  if(pending_tx_rcvid != 0){
-    rep.status = EIPC_BUSY;
+
+  pump_hw_tx();
+  if((tx_w - tx_r) >= TX_BUF_SZ){
+    tx_notify_armed = 1;
+    rep.status = UART_AGAIN;
     ipc_loop_reply(&srv_loop, req->rcvid, &rep);
     return;
   }
 
-  pending_tx_rcvid = req->rcvid;
-  pending_tx_len = n;
-  pending_tx_off = 0;
-  pump_hw_tx();
-  resume_pending_tx();
+  uchar stage[128];
+  uint32 copied = 0;
+  while(copied < n && (tx_w - tx_r) < TX_BUF_SZ){
+    uint32 space = TX_BUF_SZ - (tx_w - tx_r);
+    uint32 rem = n - copied;
+    uint32 chunk = rem < space ? rem : space;
+    if(chunk > sizeof(stage))
+      chunk = sizeof(stage);
+
+    if(ipc_grant_read(req->rcvid, 0, stage, copied, chunk) != EIPC_OK){
+      pump_hw_tx();
+      if(tx_notify_armed && (TX_BUF_SZ - (tx_w - tx_r)) >= TX_LOW_WM &&
+         console_notify_cap >= 0){
+        tx_notify_armed = 0;
+        ipc_notify(console_notify_cap, CONSOLE_NOTIFY_UART_TX);
+      }
+      rep.status = (copied > 0) ? (int)copied : -1;
+      ipc_loop_reply(&srv_loop, req->rcvid, &rep);
+      return;
+    }
+
+    for(uint32 i = 0; i < chunk; i++)
+      tx_buf[tx_w++ % TX_BUF_SZ] = stage[i];
+    copied += chunk;
+    pump_hw_tx();
+  }
+
+  if(tx_notify_armed && (TX_BUF_SZ - (tx_w - tx_r)) >= TX_LOW_WM &&
+     console_notify_cap >= 0){
+    tx_notify_armed = 0;
+    ipc_notify(console_notify_cap, CONSOLE_NOTIFY_UART_TX);
+  }
+
+  rep.status = (int)copied;
+  ipc_loop_reply(&srv_loop, req->rcvid, &rep);
 }
 
 static void

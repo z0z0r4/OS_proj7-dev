@@ -137,6 +137,7 @@ struct vfs_pipe {
 enum wait_kind {
   WAIT_NONE = 0,
   WAIT_CONSOLE_READ,
+  WAIT_CONSOLE_WRITE,
   WAIT_PIPE_READ,
   WAIT_PIPE_WRITE
 };
@@ -289,6 +290,8 @@ int              pipe_step_write(struct vfs_pipe *pi, uint64 rcvid, uint32 n, ui
 void             pump_pipe(int pipe_id);
 int              console_step_read(uint64 rcvid, uint32 len);
 void             pump_console_waiters(void);
+int              console_step_write(uint64 rcvid, uint32 len, uint32 *io_off);
+void             pump_console_write_waiters(void);
 int              handle_hook_fork(const struct ipc_request_msg *req);
 int              handle_hook_exit(const struct ipc_request_msg *req);
 
