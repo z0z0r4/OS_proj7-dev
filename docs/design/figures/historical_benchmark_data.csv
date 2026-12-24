@@ -1,0 +1,11 @@
+﻿benchmark,architecture,workload,macro_baseline_c4efc2f,microkernel_historical_report,unit,evidence_level,source
+vfsbench,RV64,xv6fs 3x128KiB,7.04,1.62,seconds,DOC,docs/benchmark.md:37-45
+vfsbench,RV64,ext2 3x256KiB,10.11,2.38,seconds,DOC,docs/benchmark.md:37-45
+vfsbench,RV64,FAT32 3x256KiB,14.23,2.61,seconds,DOC,docs/benchmark.md:37-45
+vfsbench,LA64,xv6fs 3x128KiB,2.22,0.95,seconds,DOC,docs/benchmark.md:37-45
+vfsbench,LA64,ext2 3x256KiB,3.11,1.37,seconds,DOC,docs/benchmark.md:37-45
+vfsbench,LA64,FAT32 3x256KiB,4.38,1.56,seconds,DOC,docs/benchmark.md:37-45
+usertests -q,RV64,full suite,55.22,10.3,seconds,DOC,docs/benchmark.md:37-45
+usertests -q,LA64,full suite,35.51,9.12,seconds,DOC,docs/benchmark.md:37-45
+cold boot,RV64,to shell,0.36,0.18,seconds,DOC,docs/benchmark.md:37-45
+cold boot,LA64,to shell,0.24,0.16,seconds,DOC,docs/benchmark.md:37-45
