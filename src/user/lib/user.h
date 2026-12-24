@@ -4,6 +4,7 @@ struct stat;
 struct ipc_grant;
 struct ipc_request_msg;
 struct ipc_reply_msg;
+struct ipc_async_done;
 struct dev_info;
 
 // system calls
@@ -53,6 +54,10 @@ int ipc_grant_cap(uint64 rcvid, int src_cap, uint32 rights, uint64 badge);
 int ipc_reply(uint64 rcvid, const struct ipc_reply_msg *reply);
 int ipc_reply_recv(int recv_cap, uint64 rcvid, const struct ipc_reply_msg *reply, struct ipc_request_msg *next_req);
 int ipc_notify(int cap, uint64 bits);
+int ipc_acall(int target_cap, int reply_cap, uint64 cookie,
+              const struct ipc_request_msg *req,
+              const struct ipc_grant *grants, int ngrants);
+int ipc_areap(int reply_cap, struct ipc_async_done *out, int max_n);
 
 static inline int
 ipc_grant_write(uint64 rcvid, int slot, uint64 dst_off, const void *src, uint64 len)

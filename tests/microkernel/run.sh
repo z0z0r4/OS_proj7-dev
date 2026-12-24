@@ -33,6 +33,7 @@ python3 "$ROOT_DIR/tests/runner/run_qemu_case.py" \
   --cmd-timeout 180 \
   --expect "[14/15] testing IPC dependency topology tier truncation... OK" \
   --expect "[15/15] testing capability name table & fork/exec inheritance... OK" \
+  --expect "[16/16] testing AsyncCall (ipc_acall/ipc_areap) & grant safety... OK" \
   --expect "=== ALL IPC TESTS PASSED! ===" \
   --expect "ALL FDTESTS PASSED [TOKEN:FD_CENTRAL_VFSD_OK_9481]" \
   --expect "constest: ASYNC_TX_OK=6000" \

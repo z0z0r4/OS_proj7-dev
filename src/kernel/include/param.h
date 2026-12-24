@@ -20,6 +20,8 @@
 #define NOIPC          16                  // max IPC capabilities per process
 #define NCAPNAME       32                  // max IPC capability name length (including NUL)
 #define NIPC_EP        64                  // max active IPC endpoints system-wide
+#define NIPC_ASYNC     128                 // max system-wide static AsyncCall slots
+#define NIPC_ASYNC_PER_PROC 16             // max concurrent AsyncCall slots per process
 #define NIRQ           64                  // system-wide IRQ routing table slots
 #define NDEVMAP         8                  // max concurrent user-space MMIO mappings per process
 #define NPMEM           8                  // max concurrent pinned physical memory mappings per process

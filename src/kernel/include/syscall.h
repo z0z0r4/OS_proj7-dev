@@ -45,3 +45,5 @@
 #define SYS_ipc_cap_set_name     58
 #define SYS_ipc_cap_get_name     59
 #define SYS_ipc_cap_find         60
+#define SYS_ipc_acall            61
+#define SYS_ipc_areap            62
