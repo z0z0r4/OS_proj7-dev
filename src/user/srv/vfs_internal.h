@@ -14,10 +14,8 @@
 #include "include/file.h"
 #include "kernel/include/ipc.h"
 #include "abi/console_abi.h"
-#include "abi/proc_hook_abi.h"
 #include "abi/fs_abi.h"
 #include "abi/vfs_abi.h"
-#include "abi/exec_abi.h"
 #include "user/lib/user.h"
 #include "user/lib/ipc_loop.h"
 
@@ -28,10 +26,10 @@
 #define DFLAGS_ROOT            0x02
 
 _Static_assert(MAXPATH >= FS_MAXNAME + 2, "MAXPATH must accommodate '/' + FS_MAXNAME");
-_Static_assert(VFS_OP_GETDENTS < PROC_HOOK_FORK,
-               "VFS_OP_* must not overlap PROC_HOOK_*");
-_Static_assert(PROC_HOOK_EXIT < EXEC_OP_OPEN,
-               "PROC_HOOK_* must not overlap EXEC_OP_*");
+_Static_assert(VFS_OP_FSCK < VFS_OP_PM_FORK,
+               "VFS_OP_* must not overlap VFS_OP_PM_FORK/EXIT");
+_Static_assert(VFS_OP_PM_EXIT < VFS_OP_PM_EXEC_OPEN,
+               "VFS_OP_PM_FORK/EXIT must not overlap VFS_OP_PM_EXEC_*");
 
 enum fs_type {
   FS_NONE  = 0,
@@ -302,8 +300,9 @@ void          vfs_async_pump_completions(void);
 void          vfs_async_pump_pending(void);
 void          vfs_async_on_proc_exit(int pid);
 
-// vfs_fd.c: Process / FD / Pipe / Console pumps & lifecycle hooks
+// vfs_fd.c: Process / FD / Pipe / Console pumps & lifecycle coordination
 void             vfs_reply_status(uint64 rcvid, int status, uint64 d0);
+void             vfs_reply_status2(uint64 rcvid, int status, uint64 d0, uint64 d1);
 struct vfs_proc *find_proc(int pid);
 struct vfs_proc *find_or_alloc_proc(int pid);
 int              alloc_fd(struct vfs_proc *vp, int vf_idx);

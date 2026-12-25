@@ -15,9 +15,8 @@
 #include "include/stat.h"
 #include "include/fcntl.h"
 #include "kernel/include/ipc.h"
-#include "abi/proc_hook_abi.h"
+#include "abi/pm_abi.h"
 #include "abi/vfs_abi.h"
-#include "abi/exec_abi.h"
 #include "user/lib/user.h"
 
 static void
@@ -479,77 +478,195 @@ test_unlinkopen_crash_and_badptr(void)
 static void
 test_privilege_isolation(void)
 {
-  printf("[6/6] privilege & hook-spoofing isolation... ");
+  printf("[6/6] privilege, PM/VFS badge isolation & mid-exec OOM... ");
 
   int vcap = vfs_cap();
   if(vcap < 0 || vcap != ipc_cap_find(CAP_NAME_VFSD))
     fail("failed to resolve CAP_NAME_VFSD");
+  int pcap = procd_cap();
+  if(pcap < 0 || pcap != ipc_cap_find(CAP_NAME_PROCD))
+    fail("failed to resolve CAP_NAME_PROCD");
 
-  if(fork_frozen(FORK_SVC) != -1)
-    fail("ordinary process allowed fork_frozen(FORK_SVC)");
-  if(fork_frozen(FORK_SVC | FORK_CLEAN_CAPS) != -1)
-    fail("ordinary process allowed fork_frozen(FORK_SVC|FORK_CLEAN_CAPS)");
-  if(fork_frozen(0x100) != -1)
-    fail("invalid fork_frozen flags accepted");
+  int pm_pid = findpid("procd");
+  if(pm_pid <= 1)
+    fail("failed to resolve live procd PID");
+  if(kill(1) != -1 || kill(pm_pid) != -1)
+    fail("ordinary process allowed to kill init or procd");
+
+  // Privileged kernel task/VM/PM syscalls must be strictly rejected for ordinary users.
+  if(fork_frozen(0, 0) != -1 || fork_frozen(0, FORK_SVC) != -1)
+    fail("ordinary process allowed direct fork_frozen()");
+  if(proc_fork_cfg(FORK_SVC, 0, 0, 0) != -1 ||
+     proc_fork_cfg(FORK_SVC | FORK_CLEAN_CAPS, 0, 0, 0) != -1 ||
+     proc_fork_cfg(0x100, 0, 0, 0) != -1)
+    fail("procd accepted invalid proc_fork_cfg flags");
   if(proc_resume(1) != -1 || proc_resume(getpid()) != -1)
-    fail("proc_resume on non-FROZEN non-child succeeded");
-  if(proc_hook_register(vcap) != -1)
-    fail("ordinary process allowed proc_hook_register()");
-  if(proc_hook_unregister() != -1)
-    fail("ordinary process allowed proc_hook_unregister()");
-  if(exec_bind(vcap) != -1)
-    fail("ordinary process allowed exec_bind()");
+    fail("ordinary process allowed proc_resume()");
+  if(ipc_cap_grant(0, getpid(), vcap, CAP_W, 0, 0) != EIPC_PERM)
+    fail("ordinary process allowed ipc_cap_grant()");
+  if(pm_grant(getpid()) != -1)
+    fail("ordinary process allowed pm_grant()");
+  struct proc_exit_event ev;
+  if(proc_reap(&ev, 1) != -1)
+    fail("ordinary process allowed proc_reap()");
+  if(proc_ctl(getpid(), PROC_CTL_GET_TIER) != -1 ||
+     proc_ctl(getpid(), PROC_CTL_KILL) != -1)
+    fail("ordinary process allowed proc_ctl()");
+  if(proc_vm_reset(1) != -1 || proc_vm_alloc(1, 0, 4096, PROC_VM_PROT_READ) != -1 ||
+     proc_vm_write(1, 0, &ev, 0) != -1 || proc_exec_abort(1) != -1)
+    fail("ordinary process allowed proc_vm_* / proc_exec_abort");
 
   int priv_ep = ipc_ep_create();
   int priv_r = (priv_ep >= 0) ? ipc_cap_mint(priv_ep, CAP_R, 0) : -1;
   if(priv_ep < 0 || priv_r < 0)
-    fail("failed to create local CAP_R for hook privilege test");
-  if(proc_hook_register(priv_r) != -1)
-    fail("ordinary process allowed proc_hook_register(CAP_R)");
-  if(exec_bind(priv_r) != -1)
-    fail("ordinary process allowed exec_bind(CAP_R)");
+    fail("failed to create local CAP_R for pm_bind privilege test");
+  if(pm_bind(priv_r, PM_NOTIFY_EXIT) != EIPC_PERM)
+    fail("ordinary process allowed pm_bind()");
   ipc_close(priv_r);
   ipc_close(priv_ep);
 
+  // Spoofed VFS_OP_PM_* requests without VFS_BADGE_PM must be rejected by vfsd.
   struct ipc_request_msg req;
   struct ipc_reply_msg resp;
   memset(&req, 0, sizeof(req));
   memset(&resp, 0, sizeof(resp));
-  req.tag = EXEC_OP_OPEN;
+  req.tag = VFS_OP_PM_EXEC_OPEN;
   req.data[0] = 1;
   if(ipc_call(vcap, &req, &resp) != EIPC_OK || resp.status != -1)
-    fail("spoofed EXEC_OP_OPEN was not rejected");
-  memset(&req, 0, sizeof(req));
-  memset(&resp, 0, sizeof(resp));
-  req.tag = PROC_HOOK_EXIT;
-  req.data[0] = 1; // Attempt to wipe init's FDs!
-  if(ipc_call(vcap, &req, &resp) != EIPC_OK || resp.status != -1)
-    fail("spoofed PROC_HOOK_EXIT was not rejected");
+    fail("spoofed VFS_OP_PM_EXEC_OPEN was not rejected");
 
   memset(&req, 0, sizeof(req));
   memset(&resp, 0, sizeof(resp));
-  req.tag = PROC_HOOK_FORK;
+  req.tag = VFS_OP_PM_EXIT;
+  req.data[0] = 1;
+  if(ipc_call(vcap, &req, &resp) != EIPC_OK || resp.status != -1)
+    fail("spoofed VFS_OP_PM_EXIT was not rejected");
+
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = VFS_OP_PM_FORK;
   req.data[0] = 1;
   req.data[1] = getpid();
   if(ipc_call(vcap, &req, &resp) != EIPC_OK || resp.status != -1)
-    fail("spoofed PROC_HOOK_FORK was not rejected");
+    fail("spoofed VFS_OP_PM_FORK was not rejected");
   if(ipc_notify(vcap, VFS_NOTIFY_CONSOLE_RX) != EIPC_PERM)
     fail("ordinary process allowed ipc_notify() on CAP_W-only CAP_NAME_VFSD");
+
+  // Spoofed PM_OP_REGISTER_SVC / PM_OP_PUBLISH_SVC without PM_BADGE_INIT must fail.
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = PM_OP_REGISTER_SVC;
+  req.data[0] = getpid();
+  if(ipc_call(pcap, &req, &resp) != EIPC_OK || resp.status != -1)
+    fail("spoofed PM_OP_REGISTER_SVC was not rejected");
+
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = PM_OP_PUBLISH_SVC;
+  req.data[0] = getpid();
+  if(ipc_call(pcap, &req, &resp) != EIPC_OK || resp.status != -1)
+    fail("spoofed PM_OP_PUBLISH_SVC was not rejected");
 
   int bpid = fork();
   if(bpid < 0)
     fail("fork for /boot exec isolation check failed");
   if(bpid == 0){
     char *bargv[] = { "init", 0 };
+    if(exec_boot("/boot/init", bargv) != -1)
+      exit(1);
     if(exec("/boot/init", bargv) != -1)
       exit(2);
-    if(exec("/boot/vfsd", bargv) != -1)
+    if(exec("/boot/procd", bargv) != -1)
       exit(3);
+    if(exec("/boot/vfsd", bargv) != -1)
+      exit(4);
     exit(0);
   }
   int bst = -1;
   if(wait(&bst) != bpid || bst != 0)
-    fail("ordinary process bypassed vfsd into /boot initramfs");
+    fail("ordinary process bypassed vfsd/procd into /boot initramfs");
+
+  // Mid-exec OOM test across point_of_no_return:
+  // Sibling holds nearly all physical RAM so a tiny victim child has enough
+  // pages to fork and validate /usertests ELF headers, crosses proc_vm_reset(),
+  // then hits OOM in proc_vm_alloc() and must be terminated cleanly (xstate == -1)
+  // without leaking VFS exec handles or physical pages.
+  int rdy[2], rel[2];
+  if(pipe(rdy) < 0 || pipe(rel) < 0)
+    fail("pipe for mid-exec OOM test failed");
+
+  int hog = fork();
+  if(hog < 0)
+    fail("fork RAM hog failed");
+  if(hog == 0){
+    close(rdy[0]);
+    close(rel[1]);
+    const int steps[] = { 256, 16, 1 };
+    for(int si = 0; si < 3; si++){
+      int np = steps[si];
+      for(;;){
+        char *a = sbrk(np * 4096);
+        if(a == SBRK_ERROR)
+          break;
+        for(int p = 0; p < np; p++)
+          *(a + (uint64)(p + 1) * 4096 - 1) = 1;
+      }
+    }
+    // Leave 12 pages free: enough to fork victim (~4 pages), leaving <16 pages
+    // even after victim's old image is freed—far short of /usertests (~45+ pages).
+    sbrk(-12 * 4096);
+    char ch = 'R';
+    (void)write(rdy[1], &ch, 1);
+    (void)read(rel[0], &ch, 1);
+    exit(0);
+  }
+  close(rdy[1]);
+  close(rel[0]);
+  char sig = 0;
+  if(read(rdy[0], &sig, 1) != 1 || sig != 'R')
+    fail("RAM hog failed to signal readiness");
+  close(rdy[0]);
+
+  int victim = fork();
+  if(victim < 0){
+    (void)write(rel[1], "X", 1);
+    close(rel[1]);
+    wait(0);
+    fail("fork mid-exec OOM victim failed");
+  }
+  if(victim == 0){
+    close(rel[1]);
+    char *uargv[] = { "usertests", 0 };
+    exec("/usertests", uargv);
+    exit(99);
+  }
+  int vst = 0;
+  if(wait(&vst) != victim || vst != -1){
+    (void)write(rel[1], "X", 1);
+    close(rel[1]);
+    wait(0);
+    fail("mid-exec OOM victim did not terminate with xstate == -1");
+  }
+
+  (void)write(rel[1], "X", 1);
+  close(rel[1]);
+  int hst = -1;
+  if(wait(&hst) != hog || hst != 0)
+    fail("RAM hog did not exit cleanly");
+
+  // Confirm procd + vfsd exec pipeline remains healthy after mid-exec OOM abort.
+  int check_pid = fork();
+  if(check_pid < 0)
+    fail("post-OOM fork failed");
+  if(check_pid == 0){
+    close(1);
+    char *eargv[] = { "echo", "ok", 0 };
+    exec("/echo", eargv);
+    exit(7);
+  }
+  int cst = -1;
+  if(wait(&cst) != check_pid || cst != 0)
+    fail("post-OOM exec /echo failed");
 
   printf("OK\n");
 }

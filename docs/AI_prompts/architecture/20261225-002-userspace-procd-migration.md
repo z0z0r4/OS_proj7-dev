@@ -1,0 +1,39 @@
+# 用户态进程管理服务（`procd`）分层落地方案与权限边界决策
+
+- **日期**：2026-12-25
+- **作者**：z0z0r4
+- **工具**：Antigravity
+- **模型**：Gemini Carbon
+
+## 任务说明
+
+在完成一等公民 `FROZEN` 预启动装配机制（PR #96）基础上，进一步敲定用户态进程管理服务（`/boot/procd`，`tier = 105`）的两步堆叠 PR 拆分与关键设计边界，并完成第一步（PR-A）落地（见 [微内核架构说明](../../architecture/README.md)）：
+1. **分步演进**：PR-A 先基于 `feat/frozen-proc-assembly` 落地 `/boot/procd`，将进程树、`fork` / `proc_fork_cfg`、磁盘 `exec` / `execve`、`wait`、`kill`、`findpid` 迁入用户态，翻转 `procd(105) -> vfsd(110)` 为严格单向 `VFS_BADGE_PM` + `ipc_acall` 协同，彻底删除内核 `proc_hook_*`、`exec_bind`、`strvec_arena` 与全部 `ipc_kcall*`；后续 PR-B 再将核心服务 CPIO 迁入 `init` 并收口冷任务创建。
+2. **用户态参数打包与消除跨地址空间直读后门**：澄清原版 xv6 `badarg` / `envtest` 向 `exec` 传入野 `argv`/`envp` 指针断言返回 `-1` 系宏内核实现形态遗留惯性，采用 `ulib` 两级参数序列化（`<= 512 B` 栈缓冲零分配快路径 + `sbrk` 回退）配合标准 `ipc_call_grant`，无需新增 `SYS_proc_vm_read` 后门系统调用，并将相关测试升级为“用户态野指针隔离自毁 + 2000 次裸非法 Grant `PM_OP_EXEC` 零泄漏校验”。
+3. **`procd` 独占 `FROZEN` 原子装配与不可杀用户态 TCB**：将所有跨进程内核控制原语统一收紧至 `pm_authorized`（`initproc` 与 `procd`），普通用户进程通过 `proc_fork_cfg` 由 `procd` 原子完成 `FROZEN` 装配，实现非特权用户态零 `pid` 内核系统调用；同时确认 `procd` 与 `init` 共同作为防杀用户态 TCB（`NPROC_SVC` 扩至 `10`），不伪造无后备存储的进程树崩溃重建。
+
+## Prompt
+
+```text
+那么现在你的两个方案更新一下？我要再继续决定如何处理
+```
+
+```text
+分两步 PR 吧，但是你有问题一定要问我，不可以像之前那样默认采用了显然不合理的限制，如果你需要扩充设计才能优雅实现的话，应该暂停并给出方案
+```
+
+```text
+Side Question: usertests.c 的 pgbug / badarg / copyinstr2 和 envtest.c 会故意传入野指针（0xffffffff、0xdeadbeef、未映射跨页边界）并断言 execve 无损返回 -1 而非崩溃。
+
+原来 xv6 的语义有要求这样吗
+```
+
+```text
+关于 普通用户进程的 FROZEN 装配流程 的问题，你觉得这一步应该谁完成比较好，是父进程自己还是 procd，而不是考虑几次 RPC 的问题
+
+关于 TCB，你觉得 procd 可以被杀死吗？它可重建吗，扩充 NPROC_SVC  当然可以
+```
+
+```text
+继续往下叠
+```

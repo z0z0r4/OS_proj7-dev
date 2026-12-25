@@ -9,6 +9,8 @@
 #include "kernel/include/syscall.h"
 #include "kernel/include/memlayout.h"
 #include "kernel/include/riscv.h"
+#include "kernel/include/ipc.h"
+#include "abi/pm_abi.h"
 
 //
 // Tests xv6 system calls.  usertests without arguments runs them all
@@ -453,7 +455,7 @@ iputtest(char *s)
   }
 }
 
-// does exit() release an unlinked active cwd cleanly via PROC_HOOK_EXIT?
+// does exit() release an unlinked active cwd cleanly via VFS_OP_PM_EXIT?
 void
 exitiputtest(char *s)
 {
@@ -2612,18 +2614,55 @@ sbrk8000(char *s)
 
 
 
-// regression test. test whether exec() leaks memory if one of the
-// arguments is invalid. the test passes if the kernel doesn't panic.
+// regression test. test that wild argv pointers passed to ulib fault cleanly
+// in the caller without harming kernel/procd, and that 2000 raw PM_OP_EXEC
+// RPCs with invalid grant addresses never leak memory or crash procd.
 void
 badarg(char *s)
 {
-  for(int i = 0; i < 2000; i++){
+  int pid = fork();
+  if(pid < 0){
+    printf("%s: fork failed\n", s);
+    exit(1);
+  }
+  if(pid == 0){
     char *argv[2];
     argv[0] = (char*)0xffffffff;
     argv[1] = 0;
     exec("echo", argv);
+    exit(0);
   }
-  
+  int st = 0;
+  if(wait(&st) != pid || st != -1){
+    printf("%s: wild argv child did not fault cleanly (st=%d)\n", s, st);
+    exit(1);
+  }
+
+  int pcap = procd_cap();
+  if(pcap < 0){
+    printf("%s: procd_cap failed\n", s);
+    exit(1);
+  }
+  for(int i = 0; i < 2000; i++){
+    struct ipc_request_msg req;
+    struct ipc_reply_msg resp;
+    struct ipc_grant grants[2];
+    memset(&req, 0, sizeof(req));
+    memset(&resp, 0, sizeof(resp));
+    req.tag = PM_OP_EXEC;
+    grants[0].va = (uint64)"echo";
+    grants[0].len = 5;
+    grants[0].flags = IPC_GRANT_R;
+    grants[1].va = 0xffffffffULL;
+    grants[1].len = sizeof(struct pm_exec_hdr) + 8;
+    grants[1].flags = IPC_GRANT_R;
+    if(ipc_call_grant(pcap, &req, &resp, grants, 2) != EIPC_OK ||
+       resp.status != -1){
+      printf("%s: raw bad grant PM_OP_EXEC unexpected result\n", s);
+      exit(1);
+    }
+  }
+
   exit(0);
 }
 

@@ -5,10 +5,13 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "irq.h"
-#include "abi/proc_hook_abi.h"
+#include "abi/pm_abi.h"
 #include "defs.h"
 
 #define READ_ONCE(x) (*(const volatile __typeof__(x) *)&(x))
+
+_Static_assert(PM_CAP_NAME_MAX == NCAPNAME, "PM_CAP_NAME_MAX must match NCAPNAME");
+_Static_assert(PM_PROC_NAME_MAX == NPROCNAME, "PM_PROC_NAME_MAX must match NPROCNAME");
 
 struct cpu cpus[NCPU];
 
@@ -26,23 +29,135 @@ static void freeproc(struct proc *p);
 extern char trampoline[]; // trampoline.S
 #endif
 
-// helps ensure that wakeups of wait()ing
-// parents are not lost. helps obey the
-// memory model when using p->parent.
-// must be acquired before any p->lock.
-struct spinlock wait_lock;
+// Orthogonal Process Manager (procd) authority & allocation-free dead_queue.
+// Lock ordering: pm_lock -> p->lock (pm_lock is never acquired while holding p->lock).
+static struct spinlock pm_lock;
+static struct proc *pm_owner;
+static int pm_owner_pid;
+static struct ipc_endpoint *pm_ep;
+static uint64 pm_ep_gen;
+static uint64 pm_notify_bit;
+static struct proc *dead_head;
+static struct proc *dead_tail;
 
-#define NPROC_HOOK NPROC_SVC
+static void
+lock_proc_pair(struct proc *a, struct proc *b)
+{
+  if(a == b)
+    panic("lock_proc_pair: same proc");
+  if(a < b){
+    acquire(&a->lock);
+    acquire(&b->lock);
+  } else {
+    acquire(&b->lock);
+    acquire(&a->lock);
+  }
+}
 
-struct proc_hook_entry {
-  struct ipc_endpoint *ep;
-  uint64 ep_gen;
-};
+static void
+unlock_proc_pair(struct proc *a, struct proc *b)
+{
+  if(a < b){
+    release(&b->lock);
+    release(&a->lock);
+  } else {
+    release(&a->lock);
+    release(&b->lock);
+  }
+}
 
-static struct {
-  struct spinlock lock;
-  struct proc_hook_entry slots[NPROC_HOOK];
-} proc_hooks;
+int
+is_pm_owner(struct proc *p)
+{
+  if(p == 0)
+    return 0;
+  return __atomic_load_n(&pm_owner, __ATOMIC_ACQUIRE) == p &&
+         __atomic_load_n(&pm_owner_pid, __ATOMIC_ACQUIRE) ==
+           __atomic_load_n(&p->pid, __ATOMIC_ACQUIRE);
+}
+
+int
+pm_authorized(struct proc *p)
+{
+  return p != 0 && (p == initproc || is_pm_owner(p));
+}
+
+int
+pm_grant_pid(int pid)
+{
+  if(myproc() != initproc || pid <= 0)
+    return -1;
+
+  acquire(&pm_lock);
+  if(pm_owner != 0){
+    release(&pm_lock);
+    return -1;
+  }
+  for(struct proc *p = proc; p < &proc[NPROC]; p++){
+    acquire(&p->lock);
+    if(p->state == FROZEN && p->pid == pid &&
+       p->frozen_owner == initproc &&
+       (p->flags & PFLAG_SERVICE) != 0 && !p->killed){
+      __atomic_store_n(&pm_owner_pid, pid, __ATOMIC_RELEASE);
+      __atomic_store_n(&pm_owner, p, __ATOMIC_RELEASE);
+      release(&p->lock);
+      release(&pm_lock);
+      return 0;
+    }
+    release(&p->lock);
+  }
+  release(&pm_lock);
+  return -1;
+}
+
+int
+pm_bind_ep(int cap, uint64 bit)
+{
+  struct proc *p = myproc();
+  if(!is_pm_owner(p) || cap < 0 || bit == 0)
+    return EIPC_PERM;
+
+  struct ipc_endpoint *ep = 0;
+  uint64 ep_gen = 0;
+  int rc = ipc_cap_resolve(p, cap, CAP_R, &ep, &ep_gen, 0);
+  if(rc < 0)
+    return rc;
+
+  rc = ipc_ep_attach_ksource(ep, ep_gen);
+  if(rc < 0)
+    return rc;
+
+  int has_dead = 0;
+  acquire(&pm_lock);
+  if(pm_ep != 0 && ipc_ep_epoch_alive(pm_ep, pm_ep_gen)){
+    release(&pm_lock);
+    ipc_ep_detach_ksource(ep, ep_gen);
+    return EIPC_BUSY;
+  }
+  pm_ep = ep;
+  pm_ep_gen = ep_gen;
+  pm_notify_bit = bit;
+  has_dead = (dead_head != 0);
+  release(&pm_lock);
+
+  if(has_dead)
+    ipc_ep_notify(ep, ep_gen, bit);
+  return EIPC_OK;
+}
+
+void
+pm_unbind_ep(struct ipc_endpoint *ep, uint64 ep_gen)
+{
+  if(ep == 0 || ep_gen == 0)
+    return;
+  acquire(&pm_lock);
+  if(pm_ep == ep && pm_ep_gen == ep_gen){
+    pm_ep = 0;
+    pm_ep_gen = 0;
+    pm_notify_bit = 0;
+  }
+  release(&pm_lock);
+}
 
 // Allocate a page for each process's kernel stack.
 // Map it high in memory, followed by an invalid
@@ -51,7 +166,7 @@ void
 proc_mapstacks(pagetable_t kpgtbl)
 {
   struct proc *p;
-  
+
   for(p = proc; p < &proc[NPROC]; p++) {
     char *pa = kalloc();
     if(pa == 0)
@@ -66,11 +181,16 @@ void
 procinit(void)
 {
   struct proc *p;
-  
+
   initlock(&pid_lock, "nextpid");
-  initlock(&wait_lock, "wait_lock");
-  initlock(&proc_hooks.lock, "proc_hooks");
-  memset(proc_hooks.slots, 0, sizeof(proc_hooks.slots));
+  initlock(&pm_lock, "pm_lock");
+  pm_owner = 0;
+  pm_owner_pid = 0;
+  pm_ep = 0;
+  pm_ep_gen = 0;
+  pm_notify_bit = 0;
+  dead_head = 0;
+  dead_tail = 0;
   for(p = proc; p < &proc[NPROC]; p++) {
       initlock(&p->lock, "proc");
       initlock(&p->mm_lock, "proc_mm");
@@ -169,6 +289,12 @@ found:
   allocpid(p);
   p->state = USED;
   p->flags = flags;
+  p->frozen_owner = 0;
+  p->dead_next = 0;
+  p->exit_queued = 0;
+  p->reaped_by_pm = 0;
+  p->exec_wip = 0;
+  p->exec_committed = 0;
   __atomic_store_n(&p->killed, 0, __ATOMIC_RELEASE);
   p->xstate = 0;
   p->chan = 0;
@@ -232,12 +358,16 @@ freeproc(struct proc *p)
   p->mm_gen = 0;
   __atomic_store_n(&p->pid, 0, __ATOMIC_RELEASE);
   p->flags = 0;
+  p->frozen_owner = 0;
+  p->dead_next = 0;
+  p->exit_queued = 0;
+  p->reaped_by_pm = 0;
+  p->exec_wip = 0;
+  p->exec_committed = 0;
   p->name[0] = 0;
   p->chan = 0;
   __atomic_store_n(&p->killed, 0, __ATOMIC_RELEASE);
   p->xstate = 0;
-  // Drop any delegated IRQ or device authority before the slot can be reused.
-  // No-op for processes that never held one.
   irq_authority_release(p);
   devmap_exit_cleanup(p);
   ipc_proc_init(p);
@@ -253,16 +383,11 @@ proc_pagetable(struct proc *p)
 {
   pagetable_t pagetable;
 
-  // An empty page table.
   pagetable = uvmcreate();
   if(pagetable == 0)
     return 0;
 
 #ifndef ARCH_LOONGARCH
-  // map the trampoline code (for system call return)
-  // at the highest user virtual address.
-  // only the supervisor uses it, on the way
-  // to/from user space, so not PTE_U.
   if(mappages(pagetable, TRAMPOLINE, PGSIZE,
               (uint64)trampoline, PTE_R | PTE_X) < 0){
     uvmfree(pagetable, 0);
@@ -270,8 +395,6 @@ proc_pagetable(struct proc *p)
   }
 #endif
 
-  // map the trapframe page just below the trampoline page, for
-  // trampoline.S.
 #ifdef ARCH_LOONGARCH
   if(mappages(pagetable, TRAPFRAME, PGSIZE,
               (uint64)(p->trapframe), PTE_P | PTE_W | PTE_MAT | PTE_D | PTE_NX) < 0){
@@ -307,14 +430,14 @@ userinit(void)
 {
   struct proc *p;
 
-  p = allocproc(PFLAG_FORK_HOOKED);
+  p = allocproc(0);
   initproc = p;
   p->state = RUNNABLE;
 
   release(&p->lock);
 }
 
-// Shrink user memory by n bytes.
+// Grow or shrink user memory by n bytes.
 // Return 0 on success, -1 on failure.
 int
 growproc(int n)
@@ -344,360 +467,171 @@ growproc(int n)
   return 0;
 }
 
-static void
-proc_hook_reap_dead(struct ipc_endpoint *ep, uint64 ep_gen)
-{
-  if(ep == 0 || ep_gen == 0)
-    return;
-  acquire(&proc_hooks.lock);
-  for(int i = 0; i < NPROC_HOOK; i++){
-    if(proc_hooks.slots[i].ep == ep && proc_hooks.slots[i].ep_gen == ep_gen){
-      memset(&proc_hooks.slots[i], 0, sizeof(proc_hooks.slots[i]));
-      break;
-    }
-  }
-  release(&proc_hooks.lock);
-}
-
+// Clone either self (when rcvid == 0, e.g., init spawning core services) or
+// the synchronous BLOCKED_REPLY caller identified by rcvid (procd handling
+// PM_OP_FORK) into a new FROZEN task owned by self.
 int
-proc_hook_register(int cap)
+kfork_frozen(uint64 rcvid, int flags)
 {
-  struct proc *p = myproc();
-  if(cap < 0)
+  struct proc *self = myproc();
+  if(!pm_authorized(self))
     return -1;
-  if(!(p->flags & PFLAG_SERVICE) && p != initproc)
+  if((flags & ~(FORK_SVC | FORK_CLEAN_CAPS)) != 0)
     return -1;
-
-  struct ipc_endpoint *ep = 0;
-  uint64 ep_gen = 0;
-  if(ipc_cap_resolve(p, cap, CAP_R, &ep, &ep_gen, 0) != EIPC_OK)
+  if((flags & FORK_SVC) != 0 && (self != initproc || rcvid != 0))
     return -1;
 
-  int free_idx = -1;
-  int dup = 0;
-
-  acquire(&proc_hooks.lock);
-  for(int i = 0; i < NPROC_HOOK; i++){
-    struct proc_hook_entry *s = &proc_hooks.slots[i];
-    if(s->ep != 0 && !ipc_ep_epoch_alive(s->ep, s->ep_gen))
-      memset(s, 0, sizeof(*s));
-    if(s->ep != 0){
-      if(s->ep == ep)
-        dup = 1;
-    } else if(free_idx < 0){
-      free_idx = i;
-    }
+  struct proc *src = self;
+  uint64 gen = 0;
+  if(rcvid != 0){
+    if(ipc_resolve_sync_caller(self, rcvid, &src, &gen) != EIPC_OK)
+      return -1;
   }
 
-  int ok = 0;
-  if(!dup && free_idx >= 0 && ipc_ep_attach_ksource(ep, ep_gen) == EIPC_OK){
-    proc_hooks.slots[free_idx].ep = ep;
-    proc_hooks.slots[free_idx].ep_gen = ep_gen;
-    ok = 1;
-  }
-  release(&proc_hooks.lock);
+  int proc_flags = (flags & FORK_SVC) ? PFLAG_SERVICE : 0;
+  int copy_caps = (flags & FORK_CLEAN_CAPS) ? 0 : 1;
 
-  return ok ? 0 : -1;
-}
-
-int
-proc_hook_unregister(void)
-{
-  struct proc *p = myproc();
-  if(!(p->flags & PFLAG_SERVICE) && p != initproc)
+  struct proc *np = allocproc(proc_flags);
+  if(np == 0)
     return -1;
 
-  struct proc_hook_entry rel[NPROC_HOOK];
-  int nrel = 0;
-
-  for(int c = 0; c < NOIPC; c++){
-    struct ipc_endpoint *ep = 0;
-    uint64 ep_gen = 0;
-    if(ipc_cap_resolve(p, c, CAP_R, &ep, &ep_gen, 0) != EIPC_OK)
-      continue;
-    acquire(&proc_hooks.lock);
-    for(int i = 0; i < NPROC_HOOK; i++){
-      if(proc_hooks.slots[i].ep == ep && proc_hooks.slots[i].ep_gen == ep_gen){
-        rel[nrel++] = proc_hooks.slots[i];
-        memset(&proc_hooks.slots[i], 0, sizeof(proc_hooks.slots[i]));
-        break;
-      }
-    }
-    release(&proc_hooks.lock);
-  }
-
-  for(int i = 0; i < nrel; i++)
-    ipc_ep_detach_ksource(rel[i].ep, rel[i].ep_gen);
-  return (nrel > 0) ? 0 : -1;
-}
-
-static int
-proc_notify_fork(int ppid, int cpid)
-{
-  struct proc_hook_entry active[NPROC_HOOK];
-  int committed[NPROC_HOOK];
-  int n = 0;
-
-  acquire(&proc_hooks.lock);
-  for(int i = 0; i < NPROC_HOOK; i++){
-    struct proc_hook_entry *h = &proc_hooks.slots[i];
-    if(h->ep != 0){
-      active[n] = *h;
-      committed[n] = 0;
-      n++;
-    }
-  }
-  release(&proc_hooks.lock);
-
-  if(n == 0)
-    return 0;
-
-  int status = 0;
-  for(int i = 0; i < n; i++){
-    struct ipc_request_msg req;
-    struct ipc_reply_msg resp;
-    memset(&req, 0, sizeof(req));
-    memset(&resp, 0, sizeof(resp));
-    req.tag = PROC_HOOK_FORK;
-    req.data[0] = (uint64)ppid;
-    req.data[1] = (uint64)cpid;
-
-    int rc = ipc_kcall(active[i].ep, active[i].ep_gen, 0, &req, &resp);
-    if(rc == EIPC_BUSY)
-      continue;
-    if(rc == EIPC_DEAD){
-      proc_hook_reap_dead(active[i].ep, active[i].ep_gen);
-      continue;
-    }
-    if(rc != EIPC_OK || resp.status < 0){
-      status = -1;
-      for(int j = 0; j < i; j++){
-        if(!committed[j])
-          continue;
-        memset(&req, 0, sizeof(req));
-        memset(&resp, 0, sizeof(resp));
-        req.tag = PROC_HOOK_EXIT;
-        req.data[0] = (uint64)cpid;
-        if(ipc_kcall(active[j].ep, active[j].ep_gen, 0, &req, &resp) == EIPC_DEAD)
-          proc_hook_reap_dead(active[j].ep, active[j].ep_gen);
-      }
-      break;
-    }
-    committed[i] = 1;
-  }
-
-  return status;
-}
-
-static void
-proc_notify_exit(int pid)
-{
-  struct proc_hook_entry active[NPROC_HOOK];
-  int n = 0;
-
-  acquire(&proc_hooks.lock);
-  for(int i = 0; i < NPROC_HOOK; i++){
-    struct proc_hook_entry *h = &proc_hooks.slots[i];
-    if(h->ep != 0)
-      active[n++] = *h;
-  }
-  release(&proc_hooks.lock);
-
-  for(int i = 0; i < n; i++){
-    struct ipc_request_msg req;
-    struct ipc_reply_msg resp;
-    memset(&req, 0, sizeof(req));
-    memset(&resp, 0, sizeof(resp));
-    req.tag = PROC_HOOK_EXIT;
-    req.data[0] = (uint64)pid;
-
-    if(ipc_kcall_teardown(active[i].ep, active[i].ep_gen, 0, &req, &resp) == EIPC_DEAD)
-      proc_hook_reap_dead(active[i].ep, active[i].ep_gen);
-  }
-}
-
-static int
-do_fork(int proc_flags, int frozen, int copy_caps)
-{
-  int pid;
-  struct proc *np;
-  struct proc *p = myproc();
-
-  if((np = allocproc(proc_flags)) == 0){
-    return -1;
-  }
-
-  // Copy user memory from parent to child under parent mm_lock so concurrent
-  // cross-process grant copies cannot race with COW PTE demotion.
-  acquire(&p->mm_lock);
-  if(uvmcopy(p->pagetable, np->pagetable, p->sz) < 0){
-    release(&p->mm_lock);
-    freeproc(np);
-    release(&np->lock);
-    return -1;
-  }
-  np->sz = p->sz;
-  release(&p->mm_lock);
-
-  // copy saved user registers.
-  *(np->trapframe) = *(p->trapframe);
-  trapframe_init_kernel(np);
-
-  // Cause fork to return 0 in the child.
-  np->trapframe->a0 = 0;
-
-  safestrcpy(np->name, p->name, sizeof(p->name));
-
-  pid = np->pid;
-
-  // Release np->lock while np is still USED (unschedulable) before copying IPC
-  // caps (preserves ep->lock -> p->lock order) and invoking synchronous hooks.
+  // Release np->lock while np is still USED (unschedulable) before locking
+  // src / copying IPC capabilities.
   release(&np->lock);
 
-  ipc_proc_fork(p, np, copy_caps);
-
-  if(!frozen){
-    if(proc_notify_fork(p->pid, pid) < 0){
-      ipc_proc_close_caps(np);
+  int pinned_src = 0;
+  if(rcvid != 0){
+    lock_proc_pair(self, src);
+    if(src->state != BLOCKED_REPLY || src->ipc_replier != self ||
+       src->ipc_caller_gen != gen || src->exec_wip || src->killed){
+      unlock_proc_pair(self, src);
       acquire(&np->lock);
       freeproc(np);
       release(&np->lock);
       return -1;
     }
+    *(np->trapframe) = *(src->trapframe);
+    safestrcpy(np->name, src->name, sizeof(np->name));
+    src->ipc_grant_in_use++;
+    pinned_src = 1;
+    unlock_proc_pair(self, src);
+  } else {
+    *(np->trapframe) = *(self->trapframe);
+    safestrcpy(np->name, self->name, sizeof(np->name));
   }
 
-  acquire(&wait_lock);
-  np->parent = p;
-  release(&wait_lock);
+  trapframe_init_kernel(np);
+  np->trapframe->a0 = (rcvid != 0) ? PM_FORK_CHILD_RET : 0;
+
+  acquire(&src->mm_lock);
+  if(uvmcopy(src->pagetable, np->pagetable, src->sz) < 0){
+    release(&src->mm_lock);
+    if(pinned_src){
+      int need_wake = 0;
+      acquire(&src->lock);
+      src->ipc_grant_in_use--;
+      if(src->ipc_grant_in_use == 0 &&
+         src->state == SLEEPING &&
+         src->chan == &src->ipc_grant_in_use){
+        src->state = RUNNABLE;
+        need_wake = 1;
+      }
+      release(&src->lock);
+      if(need_wake)
+        wakeup_one_idle_cpu();
+    }
+    acquire(&np->lock);
+    freeproc(np);
+    release(&np->lock);
+    return -1;
+  }
+  np->sz = src->sz;
+  release(&src->mm_lock);
+
+  ipc_proc_fork(src, np, copy_caps);
+
+  if(pinned_src){
+    int need_wake = 0;
+    acquire(&src->lock);
+    src->ipc_grant_in_use--;
+    if(src->ipc_grant_in_use == 0 &&
+       src->state == SLEEPING &&
+       src->chan == &src->ipc_grant_in_use){
+      src->state = RUNNABLE;
+      need_wake = 1;
+    }
+    release(&src->lock);
+    if(need_wake)
+      wakeup_one_idle_cpu();
+  }
 
   acquire(&np->lock);
-  if(frozen){
-    np->state = FROZEN;
-    release(&np->lock);
-  } else {
-    np->flags |= PFLAG_FORK_HOOKED;
-    np->state = RUNNABLE;
-    release(&np->lock);
-    wakeup_one_idle_cpu();
-  }
+  int pid = np->pid;
+  np->frozen_owner = self;
+  np->state = FROZEN;
+  release(&np->lock);
 
   return pid;
 }
 
-// Create a new runnable process from the ordinary user pool (never service slots).
-int
-kfork(void)
-{
-  return do_fork(0, 0, 1);
-}
-
-// Create a child process parked in FROZEN state for pre-start configuration
-// (topology tier, device/IRQ grants, and explicit capability assembly) prior
-// to proc_resume(pid). FORK_SVC is restricted strictly to initproc (PID 1).
-int
-kfork_frozen(int flags)
-{
-  if((flags & ~(FORK_SVC | FORK_CLEAN_CAPS)) != 0)
-    return -1;
-  if((flags & FORK_SVC) != 0 && myproc() != initproc)
-    return -1;
-
-  int proc_flags = (flags & FORK_SVC) ? PFLAG_SERVICE : 0;
-  int copy_caps = (flags & FORK_CLEAN_CAPS) ? 0 : 1;
-  return do_fork(proc_flags, 1, copy_caps);
-}
-
-// Locate a direct FROZEN child of `parent` matching `pid` under wait_lock.
+// Locate a FROZEN task owned by `owner` matching `pid`.
 struct proc*
-proc_find_frozen_child(struct proc *parent, int pid)
+proc_find_frozen_owned(struct proc *owner, int pid)
 {
-  if(parent == 0 || pid <= 0)
+  if(owner == 0 || pid <= 0)
     return 0;
 
-  struct proc *found = 0;
-  acquire(&wait_lock);
   for(struct proc *p = proc; p < &proc[NPROC]; p++){
-    if(p->parent != parent)
+    if(READ_ONCE(p->state) != FROZEN)
       continue;
     acquire(&p->lock);
-    if(p->state == FROZEN && p->pid == pid && !p->killed)
-      found = p;
-    release(&p->lock);
-    if(found != 0)
-      break;
-  }
-  release(&wait_lock);
-  return found;
-}
-
-// Transition a FROZEN direct child to RUNNABLE after notifying subscribed
-// user-space lifecycle hooks.
-int
-kproc_resume(int pid)
-{
-  if(pid <= 0)
-    return -1;
-
-  struct proc *self = myproc();
-  struct proc *target = 0;
-
-  acquire(&wait_lock);
-  for(struct proc *p = proc; p < &proc[NPROC]; p++){
-    if(p->parent != self)
-      continue;
-    acquire(&p->lock);
-    if(p->state == FROZEN && p->pid == pid){
-      if(p->killed){
-        release(&p->lock);
-        release(&wait_lock);
-        return -1;
-      }
-      // Temporarily park in USED so no concurrent resume/grant/tier mutation
-      // can race while locks are dropped across proc_notify_fork().
-      p->state = USED;
-      target = p;
+    if(p->state == FROZEN && p->pid == pid &&
+       p->frozen_owner == owner && !p->killed){
       release(&p->lock);
-      break;
+      return p;
     }
     release(&p->lock);
   }
-  release(&wait_lock);
-
-  if(target == 0)
-    return -1;
-
-  int rc = proc_notify_fork(self->pid, pid);
-
-  acquire(&target->lock);
-  if(rc < 0){
-    if(target->killed){
-      target->state = RUNNABLE;
-      release(&target->lock);
-      wakeup_one_idle_cpu();
-    } else {
-      target->state = FROZEN;
-      release(&target->lock);
-    }
-    return -1;
-  }
-
-  target->flags |= PFLAG_FORK_HOOKED;
-  target->state = RUNNABLE;
-  release(&target->lock);
-  wakeup_one_idle_cpu();
   return 0;
 }
 
+// Transition a FROZEN task owned by self (initproc or procd) to RUNNABLE.
+int
+kproc_resume(int pid)
+{
+  struct proc *self = myproc();
+  if(!pm_authorized(self) || pid <= 0)
+    return -1;
+
+  for(struct proc *p = proc; p < &proc[NPROC]; p++){
+    if(READ_ONCE(p->state) != FROZEN)
+      continue;
+    acquire(&p->lock);
+    if(p->state == FROZEN && p->pid == pid && p->frozen_owner == self){
+      if(p->killed){
+        release(&p->lock);
+        return -1;
+      }
+      p->frozen_owner = 0;
+      p->state = RUNNABLE;
+      release(&p->lock);
+      wakeup_one_idle_cpu();
+      return 0;
+    }
+    release(&p->lock);
+  }
+  return -1;
+}
+
 // Write-once process dependency topology tier assignment:
-// - A process may transition from PROC_TIER_FREE (0) to a non-zero tier AT MOST ONCE
-//   in its lifetime (inherited non-zero tiers across fork/fork_frozen are immutable).
-// - Non-init processes are restricted strictly to [1, PROC_TIER_USER_MAX] (1..99);
-//   system service tiers [PROC_TIER_SVC_MIN, PROC_TIER_MAX] (100..255) are reserved
-//   exclusively for initproc (PID 1), guaranteeing no system service can ever block
-//   on an ordinary user process.
+// - A process may transition from PROC_TIER_FREE (0) to a non-zero tier AT MOST ONCE.
+// - Non-init processes (including procd acting on behalf of user callers) are
+//   restricted strictly to [1, PROC_TIER_USER_MAX] (1..99); system service tiers
+//   [PROC_TIER_SVC_MIN, PROC_TIER_MAX] (100..255) are reserved exclusively for
+//   initproc (PID 1).
 // - pid == 0 or pid == self->pid: self-assignment (rejected for initproc itself).
-// - pid > 0 (direct child): parent may assign child's tier ONLY while child is
-//   in FROZEN pre-start state (zero incoming or outgoing IPC wait edges).
+// - pid > 0: pm_authorized caller (initproc or procd) assigning a FROZEN task
+//   that it owns prior to proc_resume().
 int
 kproc_set_tier(int pid, int tier)
 {
@@ -722,29 +656,26 @@ kproc_set_tier(int pid, int tier)
     return 0;
   }
 
-  if(pid < 0)
+  if(pid < 0 || !pm_authorized(self))
     return -1;
 
-  acquire(&wait_lock);
   for(struct proc *p = proc; p < &proc[NPROC]; p++){
-    if(p->parent != self)
+    if(READ_ONCE(p->state) != FROZEN)
       continue;
     acquire(&p->lock);
-    if(p->state == FROZEN && p->pid == pid && !p->killed){
+    if(p->state == FROZEN && p->pid == pid &&
+       p->frozen_owner == self && !p->killed){
       int cur = __atomic_load_n(&p->topo_tier, __ATOMIC_RELAXED);
       if(cur != PROC_TIER_FREE){
         release(&p->lock);
-        release(&wait_lock);
         return -1;
       }
       __atomic_store_n(&p->topo_tier, tier, __ATOMIC_RELEASE);
       release(&p->lock);
-      release(&wait_lock);
       return 0;
     }
     release(&p->lock);
   }
-  release(&wait_lock);
   return -1;
 }
 
@@ -754,36 +685,336 @@ kproc_get_tier(void)
   return __atomic_load_n(&myproc()->topo_tier, __ATOMIC_RELAXED);
 }
 
-// Pass p's abandoned children to init. Any unresumed FROZEN children cannot
-// be resumed after their creator exits, so mark them killed and runnable to
-// unwind cleanly through forkret() -> kexit(-1) into init's wait() loop.
-// Caller must hold wait_lock.
-void
-reparent(struct proc *p)
+// Non-blocking batch reap of exited tasks from dead_queue for procd.
+int
+kproc_reap(uint64 uout, int max_n)
 {
-  struct proc *pp;
-  int woke_frozen = 0;
+  struct proc *self = myproc();
+  if(!is_pm_owner(self) || uout == 0 || max_n <= 0)
+    return -1;
 
-  for(pp = proc; pp < &proc[NPROC]; pp++){
-    if(pp->parent == p){
-      acquire(&pp->lock);
-      if(pp->state == FROZEN){
-        __atomic_store_n(&pp->killed, 1, __ATOMIC_RELEASE);
-        pp->state = RUNNABLE;
-        woke_frozen++;
-      }
-      release(&pp->lock);
-      pp->parent = initproc;
-      wakeup(initproc);
+  int reaped = 0;
+  while(reaped < max_n){
+    struct proc *d = 0;
+    struct proc_exit_event ev;
+
+    acquire(&pm_lock);
+    d = dead_head;
+    if(d == 0){
+      release(&pm_lock);
+      break;
     }
+    ev.pid = __atomic_load_n(&d->pid, __ATOMIC_ACQUIRE);
+    ev.xstate = d->xstate;
+    release(&pm_lock);
+
+    if(copyout(self->pagetable, uout + (uint64)reaped * sizeof(ev),
+               (char *)&ev, sizeof(ev)) < 0){
+      if(reaped == 0)
+        return -1;
+      break;
+    }
+
+    acquire(&pm_lock);
+    if(dead_head == d){
+      dead_head = d->dead_next;
+      if(dead_head == 0)
+        dead_tail = 0;
+      d->dead_next = 0;
+      acquire(&d->lock);
+      d->exit_queued = 0;
+      d->reaped_by_pm = 1;
+      release(&d->lock);
+    }
+    release(&pm_lock);
+    reaped++;
   }
-  if(woke_frozen > 0)
-    wakeup_n_idle_cpus(woke_frozen);
+
+  struct ipc_endpoint *ep = 0;
+  uint64 ep_gen = 0;
+  uint64 bit = 0;
+  acquire(&pm_lock);
+  if(dead_head != 0 && pm_ep != 0){
+    ep = pm_ep;
+    ep_gen = pm_ep_gen;
+    bit = pm_notify_bit;
+  }
+  release(&pm_lock);
+  if(ep != 0)
+    ipc_ep_notify(ep, ep_gen, bit);
+
+  return reaped;
 }
 
-// Exit the current process.  Does not return.
-// An exited process remains in the zombie state
-// until its parent calls wait().
+// Privileged task lifecycle operations for procd and initproc.
+int
+kproc_ctl(int pid, int op)
+{
+  struct proc *self = myproc();
+  if(!pm_authorized(self) || pid <= 0)
+    return -1;
+
+  if(op == PROC_CTL_KILL)
+    return kkill(pid);
+
+  if(op == PROC_CTL_GET_TIER){
+    for(struct proc *p = proc; p < &proc[NPROC]; p++){
+      acquire(&p->lock);
+      if(p->state != UNUSED && p->pid == pid){
+        int tier = __atomic_load_n(&p->topo_tier, __ATOMIC_ACQUIRE);
+        release(&p->lock);
+        return tier;
+      }
+      release(&p->lock);
+    }
+    return -1;
+  }
+
+  if(op == PROC_CTL_ABORT_FROZEN){
+    for(struct proc *p = proc; p < &proc[NPROC]; p++){
+      if(READ_ONCE(p->state) != FROZEN)
+        continue;
+      acquire(&p->lock);
+      if(p->state == FROZEN && p->pid == pid && p->frozen_owner == self){
+        p->state = USED;
+        p->frozen_owner = 0;
+        release(&p->lock);
+
+        ipc_proc_close_caps(p);
+        irq_proc_exit(p);
+        devmap_exit_cleanup(p);
+
+        acquire(&p->lock);
+        freeproc(p);
+        release(&p->lock);
+        return 0;
+      }
+      release(&p->lock);
+    }
+    return -1;
+  }
+
+  if(op == PROC_CTL_FREE){
+    if(!is_pm_owner(self))
+      return -1;
+    for(struct proc *p = proc; p < &proc[NPROC]; p++){
+      if(__atomic_load_n(&p->pid, __ATOMIC_ACQUIRE) != pid)
+        continue;
+      for(;;){
+        acquire(&p->lock);
+        if(p->pid != pid || !p->reaped_by_pm){
+          release(&p->lock);
+          break;
+        }
+        if(p->state == ZOMBIE){
+          p->reaped_by_pm = 0;
+          freeproc(p);
+          release(&p->lock);
+          return 0;
+        }
+        release(&p->lock);
+      }
+    }
+    return -1;
+  }
+
+  return -1;
+}
+
+static int
+resolve_exec_target(struct proc *self, uint64 rcvid, int expect_wip,
+                    struct proc **target_out, uint64 *gen_out)
+{
+  if(!pm_authorized(self))
+    return -1;
+
+  struct proc *target = 0;
+  uint64 gen = 0;
+  if(ipc_resolve_sync_caller(self, rcvid, &target, &gen) != EIPC_OK)
+    return -1;
+
+  lock_proc_pair(self, target);
+  int ok = (target->state == BLOCKED_REPLY &&
+            target->ipc_replier == self &&
+            target->ipc_caller_gen == gen &&
+            (target->exec_wip != 0) == (expect_wip != 0));
+  if(ok && !expect_wip && (target->killed || target->ipc_grant_in_use != 0))
+    ok = 0;
+  if(ok && !expect_wip){
+    target->ipc_ngrants = 0;
+    memset(target->ipc_grants, 0, sizeof(target->ipc_grants));
+    target->exec_wip = 1;
+  }
+  unlock_proc_pair(self, target);
+  if(!ok)
+    return -1;
+
+  *target_out = target;
+  if(gen_out)
+    *gen_out = gen;
+  return 0;
+}
+
+int
+kproc_vm_reset(uint64 rcvid)
+{
+  struct proc *self = myproc();
+  struct proc *target = 0;
+  if(resolve_exec_target(self, rcvid, 0, &target, 0) < 0)
+    return -1;
+
+  ipc_proc_clear_image(target);
+  uvm_reset_user(target);
+  return 0;
+}
+
+int
+kproc_vm_alloc(uint64 rcvid, uint64 va, uint64 memsz, uint32 vm_flags)
+{
+  struct proc *self = myproc();
+  struct proc *target = 0;
+  if((vm_flags & ~PROC_VM_VALID_FLAGS) != 0)
+    return -1;
+  if((va % PGSIZE) != 0 || memsz == 0 ||
+     va + memsz < va || va + memsz > DEV_DMA_BASE)
+    return -1;
+  if((vm_flags & PROC_VM_MAP_GUARD) != 0 && memsz < 2 * PGSIZE)
+    return -1;
+
+  if(resolve_exec_target(self, rcvid, 1, &target, 0) < 0)
+    return -1;
+  if(READ_ONCE(target->killed))
+    return -1;
+
+  uint64 xperm = 0;
+  if(vm_flags & PROC_VM_PROT_EXEC)
+    xperm |= PTE_X;
+  else
+    xperm |= PTE_NX;
+  if(vm_flags & PROC_VM_PROT_WRITE)
+    xperm |= PTE_W;
+
+  acquire(&target->mm_lock);
+  if(target->pagetable == 0 || va < PGROUNDUP(target->sz)){
+    release(&target->mm_lock);
+    return -1;
+  }
+  uint64 end_va = va + memsz;
+  if(uvmalloc(target->pagetable, va, end_va, xperm) == 0){
+    release(&target->mm_lock);
+    return -1;
+  }
+  if(vm_flags & PROC_VM_MAP_GUARD){
+    uvmclear(target->pagetable, va);
+    target->sz = PGROUNDUP(end_va);
+  } else {
+    target->sz = end_va;
+  }
+  release(&target->mm_lock);
+  return 0;
+}
+
+int
+kproc_vm_write(uint64 rcvid, uint64 dst_va, uint64 src_va, uint64 len)
+{
+  struct proc *self = myproc();
+  struct proc *target = 0;
+  if(resolve_exec_target(self, rcvid, 1, &target, 0) < 0)
+    return -1;
+  if(READ_ONCE(target->killed))
+    return -1;
+  return uvm_write_exec(target, dst_va, self, src_va, len);
+}
+
+int
+kproc_exec_finish(uint64 rcvid, uint64 ucommit)
+{
+  struct proc *self = myproc();
+  if(!pm_authorized(self) || ucommit == 0)
+    return -1;
+
+  struct proc *target = 0;
+  uint64 gen = 0;
+  if(ipc_resolve_sync_caller(self, rcvid, &target, &gen) != EIPC_OK)
+    return -1;
+
+  struct proc_exec_commit cm;
+  if(copyin(self->pagetable, (char *)&cm, ucommit, sizeof(cm)) < 0)
+    return -1;
+  if(cm.entry >= DEV_DMA_BASE || cm.sp > DEV_DMA_BASE || (cm.sp % 16) != 0)
+    return -1;
+  cm.name[PM_PROC_NAME_MAX - 1] = '\0';
+
+  int woke = 0;
+  lock_proc_pair(self, target);
+  if(target->state == BLOCKED_REPLY &&
+     target->ipc_replier == self &&
+     target->ipc_caller_gen == gen &&
+     target->exec_wip){
+#ifdef ARCH_LOONGARCH
+    target->trapframe->era = cm.entry;
+#else
+    target->trapframe->epc = cm.entry;
+#endif
+    target->trapframe->sp = cm.sp;
+    target->trapframe->a0 = cm.argc;
+    target->trapframe->a1 = cm.argv_sp;
+    target->trapframe->a2 = cm.envp_sp;
+    safestrcpy(target->name, cm.name, sizeof(target->name));
+    target->exec_wip = 0;
+    target->exec_committed = 1;
+    target->ipc_replier = 0;
+    target->ipc_caller_gen = 0;
+    target->ipc_ret = EIPC_OK;
+    target->state = RUNNABLE;
+    woke = 1;
+  }
+  unlock_proc_pair(self, target);
+  if(!woke)
+    return -1;
+
+  wakeup_one_idle_cpu();
+  return 0;
+}
+
+int
+kproc_exec_abort(uint64 rcvid)
+{
+  struct proc *self = myproc();
+  if(!pm_authorized(self))
+    return -1;
+
+  struct proc *target = 0;
+  uint64 gen = 0;
+  if(ipc_resolve_sync_caller(self, rcvid, &target, &gen) != EIPC_OK)
+    return -1;
+
+  int woke = 0;
+  lock_proc_pair(self, target);
+  if(target->state == BLOCKED_REPLY &&
+     target->ipc_replier == self &&
+     target->ipc_caller_gen == gen &&
+     target->exec_wip){
+    __atomic_store_n(&target->killed, 1, __ATOMIC_RELEASE);
+    target->exec_wip = 0;
+    target->ipc_replier = 0;
+    target->ipc_caller_gen = 0;
+    target->ipc_ret = EIPC_INTR;
+    target->state = RUNNABLE;
+    woke = 1;
+  }
+  unlock_proc_pair(self, target);
+  if(!woke)
+    return -1;
+
+  wakeup_one_idle_cpu();
+  return 0;
+}
+
+// Exit the current process. Does not return.
+// Releases all capabilities, device/IRQ/DMA authorities, and user memory
+// pages immediately, then enqueues the 0-page ZOMBIE slot onto dead_queue
+// and notifies procd non-blockingly.
 void
 kexit(int status)
 {
@@ -791,27 +1022,17 @@ kexit(int status)
 
   if(p == initproc)
     panic("init exiting");
+  if(is_pm_owner(p))
+    panic("procd exiting");
 
-  // Clear image-bound pending RPCs/epochs and close held capabilities first so
-  // a dying service has zero incoming wait edges before proc_notify_exit().
   ipc_proc_clear_image(p);
   ipc_proc_close_caps(p);
 
-  // Revoke delegated IRQ/device authority, quiesce bus-master DMA, and unmap
-  // MMIO windows immediately before blocking on user-space proc_notify_exit().
-  // freeproc() repeats authority release as an idempotent safety net.
   irq_proc_exit(p);
   pmem_cleanup(p, p->pagetable);
   devmap_cleanup(p, p->pagetable);
   devmap_exit_cleanup(p);
 
-  // Notify subscribed user-space services before waking waiting parent.
-  if(p->flags & PFLAG_FORK_HOOKED)
-    proc_notify_exit(p->pid);
-
-  // Free the exiting process's own user address space and trapframe in
-  // parallel here (with no locks held) rather than serializing all zombie
-  // page-table teardown onto init/parent inside kwait().
   acquire(&p->mm_lock);
   struct trapframe *tf = p->trapframe;
   pagetable_t pt = p->pagetable;
@@ -824,91 +1045,39 @@ kexit(int status)
   release(&p->mm_lock);
   releaseproc_mem(tf, pt, sz);
 
-  acquire(&wait_lock);
+  // Keep interrupts disabled across dead_queue insertion, non-blocking
+  // ipc_ep_notify(), and transition to ZOMBIE so no timer preemption can occur
+  // before sched() switches off p->kstack.
+  push_off();
+  struct ipc_endpoint *ep = 0;
+  uint64 ep_gen = 0;
+  uint64 bit = 0;
 
-  // Give any children to init.
-  reparent(p);
-
-  // Parent might be sleeping in wait().
-  wakeup(p->parent);
-  
+  acquire(&pm_lock);
   acquire(&p->lock);
-
   p->xstate = status;
+  p->dead_next = 0;
+  p->exit_queued = 1;
+  if(dead_tail != 0)
+    dead_tail->dead_next = p;
+  else
+    dead_head = p;
+  dead_tail = p;
+  ep = pm_ep;
+  ep_gen = pm_ep_gen;
+  bit = pm_notify_bit;
+  release(&p->lock);
+  release(&pm_lock);
+
+  if(ep != 0)
+    ipc_ep_notify(ep, ep_gen, bit);
+
+  acquire(&p->lock);
+  pop_off();
   p->state = ZOMBIE;
 
-  release(&wait_lock);
-
-  // Jump into the scheduler, never to return.
   sched();
   panic("zombie exit");
-}
-
-// Wait for a child process to exit and return its pid.
-// Return -1 if this process has no children.
-int
-kwait(uint64 addr)
-{
-  struct proc *pp;
-  int havekids, pid;
-  struct proc *p = myproc();
-
-  acquire(&wait_lock);
-
-  for(;;){
-    // Scan through table looking for exited children.
-    int ptier = __atomic_load_n(&p->topo_tier, __ATOMIC_RELAXED);
-    int upward_live = 0;
-    havekids = 0;
-    for(pp = proc; pp < &proc[NPROC]; pp++){
-      if(pp->parent == p){
-        // make sure the child isn't still in exit() or swtch().
-        acquire(&pp->lock);
-
-        havekids = 1;
-        if(pp->state == ZOMBIE){
-          // Found one. Release locks before copyout() (may trigger lazy vmfault).
-          // User pagetable and trapframe were already released in kexit(),
-          // so freeproc(pp) only resets the proc slot in O(1).
-          int xstate = pp->xstate;
-          pid = pp->pid;
-
-          if(addr != 0){
-            release(&pp->lock);
-            release(&wait_lock);
-            if(copyout(p->pagetable, addr, (char *)&xstate,
-                       sizeof(xstate)) < 0)
-              return -1;
-            acquire(&wait_lock);
-            acquire(&pp->lock);
-            if(pp->parent != p || pp->state != ZOMBIE || pp->pid != pid){
-              release(&pp->lock);
-              continue;
-            }
-          }
-          pp->parent = 0;
-          freeproc(pp);
-          release(&pp->lock);
-          release(&wait_lock);
-          return pid;
-        }
-        if(ptier > PROC_TIER_FREE &&
-           __atomic_load_n(&pp->topo_tier, __ATOMIC_ACQUIRE) < ptier)
-          upward_live = 1;
-        release(&pp->lock);
-      }
-    }
-
-    // No point waiting if we don't have any children or elevated our tier
-    // downstream of a live child.
-    if(!havekids || upward_live || killed(p)){
-      release(&wait_lock);
-      return -1;
-    }
-    
-    // Wait for a child to exit.
-    sleep(p, &wait_lock);  //DOC: wait-sleep
-  }
 }
 
 #define SCHED_HANDOFF_MAX 8
@@ -927,13 +1096,6 @@ sched_set_next(struct proc *target)
 }
 
 // Per-CPU process scheduler.
-// Each CPU calls scheduler() after setting itself up.
-// Scheduler never returns.  It loops, doing:
-//  - check direct local-hart RPC handoff target (c->next_proc) first.
-//  - otherwise scan proc[] from c->last_idx using lockless state pre-filter.
-//  - swtch to start running that process.
-//  - eventually that process transfers control
-//    via swtch back to the scheduler.
 void
 scheduler(void)
 {
@@ -944,11 +1106,6 @@ scheduler(void)
   c->next_proc = 0;
   c->last_idx = 0;
   for(;;){
-    // The most recent process to run may have had interrupts
-    // turned off; enable them to avoid a deadlock if all
-    // processes are waiting. Then turn them back off
-    // to avoid a possible race between an interrupt
-    // and wfi.
     intr_on();
     intr_off();
 
@@ -967,7 +1124,6 @@ scheduler(void)
           c->proc = hp;
           streak++;
           swtch(&c->context, &hp->context);
-          // Don't re-enable interrupts on release.
           c->intena = 0;
           c->proc = 0;
           release(&hp->lock);
@@ -996,9 +1152,6 @@ scheduler(void)
         continue;
       acquire(&p->lock);
       if(p->state == RUNNABLE) {
-        // Switch to chosen process.  It is the process's job
-        // to release its lock and then reacquire it
-        // before jumping back to us.
         c->last_idx = (idx + 1 < NPROC) ? (idx + 1) : 0;
         if(hp != 0 && p != hp && READ_ONCE(hp->state) == RUNNABLE)
           wakeup_one_idle_cpu();
@@ -1007,11 +1160,7 @@ scheduler(void)
         c->proc = p;
         swtch(&c->context, &p->context);
 
-        // Don't re-enable interrupts on release.
         c->intena = 0;
-
-        // Process is done running for now.
-        // It should have changed its p->state before coming back.
         c->proc = 0;
         found = 1;
         release(&p->lock);
@@ -1023,8 +1172,6 @@ scheduler(void)
       wakeup_one_idle_cpu();
 
     if(found == 0) {
-      // nothing to run; stop running on this core until an interrupt.
-      // Store-Load Dekker barrier pairs with wakeup_n_idle_cpus().
       __atomic_store_n(&c->idle, 1, __ATOMIC_RELAXED);
       __atomic_thread_fence(__ATOMIC_SEQ_CST);
       int any_runnable = 0;
@@ -1041,13 +1188,6 @@ scheduler(void)
   }
 }
 
-// Switch to scheduler.  Must hold only p->lock
-// and have changed proc->state. Saves and restores
-// intena because intena is a property of this
-// kernel thread, not this CPU. It should
-// be proc->intena and proc->noff, but that would
-// break in the few places where a lock is held but
-// there's no process.
 void
 sched(void)
 {
@@ -1068,7 +1208,6 @@ sched(void)
   mycpu()->intena = intena;
 }
 
-// Give up the CPU for one scheduling round.
 void
 yield(void)
 {
@@ -1079,8 +1218,6 @@ yield(void)
   release(&p->lock);
 }
 
-// A fork child's very first scheduling by scheduler()
-// will swtch to forkret.
 void
 forkret(void)
 {
@@ -1092,15 +1229,13 @@ forkret(void)
   static int first = 1;
   struct proc *p = myproc();
 
-  // Still holding p->lock from scheduler.
   release(&p->lock);
 
   if (__atomic_load_n(&first, __ATOMIC_ACQUIRE)) {
-    // ensure other cores see first=0.
     __atomic_store_n(&first, 0, __ATOMIC_RELEASE);
 
     // Bootstrap PID 1 directly from the in-memory initramfs archive.
-    p->trapframe->a0 = kexec("/boot/init", (char *[]){ "/init", 0 }, 0);
+    p->trapframe->a0 = kexec_boot("/boot/init", (char *[]){ "/init", 0 });
     if (p->trapframe->a0 == -1) {
       panic("exec");
     }
@@ -1109,7 +1244,6 @@ forkret(void)
   if(killed(p))
     kexit(-1);
 
-  // return to user space, mimicing usertrap()'s return.
 #ifdef ARCH_LOONGARCH
   usertrapret(p);
 #else
@@ -1121,31 +1255,20 @@ forkret(void)
 #endif
 }
 
-// Sleep on channel chan, releasing condition lock lk.
-// Re-acquires lk when awakened.
 void
 sleep(void *chan, struct spinlock *lk)
 {
   struct proc *p = myproc();
-  
-  // Must acquire p->lock in order to
-  // change p->state and then call sched.
-  // Once we hold p->lock, we can be
-  // guaranteed that we won't miss any wakeup
-  // (wakeup locks p->lock),
-  // so it's okay to release lk.
 
-  acquire(&p->lock);  //DOC: sleeplock1
+  acquire(&p->lock);
   p->chan = chan;
   p->state = SLEEPING;
   release(lk);
 
   sched();
 
-  // Tidy up.
   p->chan = 0;
 
-  // Reacquire original lock.
   release(&p->lock);
   acquire(lk);
 }
@@ -1184,8 +1307,6 @@ wakeup_idle_cpus(void)
   wakeup_n_idle_cpus(NCPU);
 }
 
-// Wake up all processes sleeping on channel chan.
-// Caller should hold the condition lock.
 void
 wakeup(void *chan)
 {
@@ -1209,9 +1330,9 @@ wakeup(void *chan)
     wakeup_n_idle_cpus(woke);
 }
 
-// Kill the process with the given pid.
-// The victim won't exit until it tries to return
-// to user space (see usertrap() in trap.c).
+// Mark target process killed and wake any interruptible sleep or IPC wait.
+// Protects PID 1 (init) and procd (non-killable user-space TCB), as well as
+// unresumed FROZEN tasks (which must be aborted via PROC_CTL_ABORT_FROZEN).
 int
 kkill(int pid)
 {
@@ -1222,10 +1343,9 @@ kkill(int pid)
 
   for(p = proc; p < &proc[NPROC]; p++){
     acquire(&p->lock);
-    if(p->state != UNUSED && p->pid == pid){
-      // init is the system supervisor; letting a user kill it would
-      // reach kexit() and panic("init exiting").
-      if(p == initproc){
+    if(p->state != UNUSED && p->state != USED &&
+       p->state != FROZEN && p->pid == pid){
+      if(p == initproc || is_pm_owner(p)){
         release(&p->lock);
         return -1;
       }
@@ -1234,8 +1354,7 @@ kkill(int pid)
                          p->state == BLOCKED_RECV ||
                          p->state == BLOCKED_REPLY);
       int woke_sleep = 0;
-      if(p->state == SLEEPING || p->state == FROZEN){
-        // Wake process from sleep() or abort FROZEN pre-start child via forkret().
+      if(p->state == SLEEPING){
         p->state = RUNNABLE;
         woke_sleep = 1;
       }
@@ -1245,26 +1364,6 @@ kkill(int pid)
       if(ipc_blocked)
         ipc_proc_kill(p, pid);
       return 0;
-    }
-    release(&p->lock);
-  }
-  return -1;
-}
-
-// Return the PID of a live process whose name matches `name`, or -1 if none.
-int
-kfindpid(const char *name)
-{
-  struct proc *p;
-
-  for(p = proc; p < &proc[NPROC]; p++){
-    acquire(&p->lock);
-    if(p->state != UNUSED && p->state != USED && p->state != FROZEN &&
-       p->state != ZOMBIE &&
-       strncmp(p->name, name, sizeof(p->name)) == 0){
-      int pid = p->pid;
-      release(&p->lock);
-      return pid;
     }
     release(&p->lock);
   }
@@ -1285,9 +1384,6 @@ killed(struct proc *p)
   return __atomic_load_n(&p->killed, __ATOMIC_ACQUIRE);
 }
 
-// Copy to either a user address, or kernel address,
-// depending on usr_dst.
-// Returns 0 on success, -1 on error.
 int
 either_copyout(int user_dst, uint64 dst, void *src, uint64 len)
 {
@@ -1300,9 +1396,6 @@ either_copyout(int user_dst, uint64 dst, void *src, uint64 len)
   }
 }
 
-// Copy from either a user address, or kernel address,
-// depending on usr_src.
-// Returns 0 on success, -1 on error.
 int
 either_copyin(void *dst, int user_src, uint64 src, uint64 len)
 {
@@ -1315,9 +1408,7 @@ either_copyin(void *dst, int user_src, uint64 src, uint64 len)
   }
 }
 
-// Print a process listing to console.  For debugging.
-// Runs when user types ^P on console.
-// No lock to avoid wedging a stuck machine further.
+// Print a process listing to console. For debugging (^P).
 void
 procdump(void)
 {

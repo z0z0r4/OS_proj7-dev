@@ -145,7 +145,6 @@ enum procstate {
 };
 
 #define PFLAG_SERVICE     (1 << 0)  // resident microkernel service slot
-#define PFLAG_FORK_HOOKED (1 << 1)  // proc_notify_fork committed; notify exit on teardown
 
 struct devmap {
   uint64 va;      // page-aligned base user VA in [DEV_MMIO_BASE, DEV_MMIO_TOP)
@@ -173,12 +172,15 @@ struct proc {
   enum procstate state;        // Process state
   void *chan;                  // If non-zero, sleeping on chan
   int killed;                  // If non-zero, have been killed
-  int xstate;                  // Exit status to be returned to parent's wait
+  int xstate;                  // Exit status reported to procd via dead_queue
   int pid;                     // Process ID
   int flags;                   // Process role flags (e.g., PFLAG_SERVICE)
-
-  // wait_lock must be held when using this:
-  struct proc *parent;         // Parent process
+  struct proc *frozen_owner;   // Creator (initproc or procd) while state == FROZEN
+  struct proc *dead_next;      // Intrusive link on pm dead_queue (protected by pm_lock)
+  int exit_queued;             // 1 while queued on dead_queue awaiting proc_reap
+  int reaped_by_pm;            // 1 after proc_reap until PROC_CTL_FREE releases slot
+  int exec_wip;                // 1 across point_of_no_return VM reset..finish/abort
+  int exec_committed;          // 1 when woken by proc_exec_finish (skip a0/reply write)
 
   // Per-process address-space lock serializing live user pagetable, sz,
   // devmaps[], and pmem_maps[] mutations/faults against cross-process copies.
@@ -204,14 +206,11 @@ struct proc {
   int ipc_ret;                        // Wakeup status code (0 or EIPC_*)
   int ipc_need_reply;                 // 1 if blocked via ipc_call
   struct ipc_endpoint *ipc_wait_ep;   // Endpoint currently blocked on
-  uint64 ipc_wait_gen;                // Target receiver_epoch for queued ipc_kcall (0 for user send)
   uint64 ipc_reply_gen;               // Monotonic server generation for rcvid minting
   struct proc *ipc_replier;           // Server we are waiting on in BLOCKED_REPLY
   uint64 ipc_caller_gen;              // Minted rcvid generation for our active ipc_call
-  int ipc_nonintr;                    // 1 during non-interruptible kernel lifecycle RPCs
   struct ipc_grant ipc_grants[NIPC_GRANTS]; // Call-scoped memory grants
   int ipc_ngrants;                    // Number of active grant slots (0..NIPC_GRANTS)
-  int ipc_kgrant;                     // 1 if ipc_grants[0].va is a kernel buffer (ipc_kcall_grant)
   int ipc_grant_in_use;               // Active cross-space copies pinning pagetable
 
   // User-space device MMIO mappings (above p->sz, below TRAPFRAME)

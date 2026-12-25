@@ -41,9 +41,7 @@ void            early_uart_putc(int);
 void            early_uart_puts(const char*);
 
 // exec.c
-void            execinit(void);
-int             exec_bind(int);
-int             kexec(char*, char**, char**);
+int             kexec_boot(char*, char**);
 
 // kalloc.c
 void*           kalloc(void);
@@ -60,20 +58,28 @@ void            printfinit(void);
 // proc.c
 int             cpuid(void);
 void            kexit(int);
-int             kfork(void);
-int             kfork_frozen(int);
+int             kfork_frozen(uint64, int);
 int             kproc_resume(int);
-struct proc*    proc_find_frozen_child(struct proc*, int);
+struct proc*    proc_find_frozen_owned(struct proc*, int);
 int             kproc_set_tier(int, int);
 int             kproc_get_tier(void);
-int             proc_hook_register(int);
-int             proc_hook_unregister(void);
+int             pm_authorized(struct proc*);
+int             is_pm_owner(struct proc*);
+int             pm_grant_pid(int);
+int             pm_bind_ep(int, uint64);
+void            pm_unbind_ep(struct ipc_endpoint*, uint64);
+int             kproc_reap(uint64, int);
+int             kproc_ctl(int, int);
+int             kproc_vm_reset(uint64);
+int             kproc_vm_alloc(uint64, uint64, uint64, uint32);
+int             kproc_vm_write(uint64, uint64, uint64, uint64);
+int             kproc_exec_finish(uint64, uint64);
+int             kproc_exec_abort(uint64);
 int             growproc(int);
 void            proc_mapstacks(pagetable_t);
 pagetable_t     proc_pagetable(struct proc *);
 void            proc_freepagetable(pagetable_t, uint64);
 int             kkill(int);
-int             kfindpid(const char*);
 int             killed(struct proc*);
 void            setkilled(struct proc*);
 struct cpu*     mycpu(void);
@@ -84,7 +90,6 @@ void            sched(void);
 void            sched_set_next(struct proc*);
 void            sleep(void*, struct spinlock*);
 void            userinit(void);
-int             kwait(uint64);
 void            wakeup(void*);
 void            wakeup_idle_cpus(void);
 void            wakeup_one_idle_cpu(void);
@@ -160,8 +165,9 @@ uint32          uvm_prepare_user_asid(struct proc *);
 void            uvm_tlb_flush_local_proc(struct proc *, uint64);
 void            uvm_tlb_flush_local_all_proc(struct proc *);
 void            uvm_notify_exec_map(pagetable_t);
+void            uvm_reset_user(struct proc *);
+int             uvm_write_exec(struct proc *, uint64, struct proc *, uint64, uint64);
 int             uvm_copy_between(struct proc *, uint64, struct proc *, uint64, uint64);
-int             uvm_copy_kbuf(struct proc *, uint64, char *, uint64, int);
 int             uvmmap_dev(pagetable_t, uint64, uint64, uint64);
 int             uvmmap_dma_page(pagetable_t, uint64, uint64);
 
@@ -186,9 +192,7 @@ int             ipc_ep_epoch_alive(struct ipc_endpoint *, uint64);
 int             ipc_ep_attach_ksource(struct ipc_endpoint *, uint64);
 void            ipc_ep_detach_ksource(struct ipc_endpoint *, uint64);
 void            ipc_ep_notify(struct ipc_endpoint *, uint64, uint64);
-int             ipc_kcall(struct ipc_endpoint *, uint64, uint64, const struct ipc_request_msg *, struct ipc_reply_msg *);
-int             ipc_kcall_teardown(struct ipc_endpoint *, uint64, uint64, const struct ipc_request_msg *, struct ipc_reply_msg *);
-int             ipc_kcall_grant(struct ipc_endpoint *, uint64, uint64, const struct ipc_request_msg *, struct ipc_reply_msg *, void *, uint32, uint16);
+int             ipc_resolve_sync_caller(struct proc *, uint64, struct proc **, uint64 *);
 
 // irq.c
 void            irqinit(void);

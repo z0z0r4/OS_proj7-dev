@@ -780,36 +780,94 @@ uvm_copy_between(struct proc *dst_p, uint64 dst_va,
   return 0;
 }
 
+// Reset p's user virtual address space in-place across point_of_no_return in
+// execve(), reclaiming all user leaf pages, DMA/MMIO mappings, and lower-half
+// page-table subtrees while keeping root pagetable + TRAMPOLINE/TRAPFRAME with
+// zero kalloc() calls.
+void
+uvm_reset_user(struct proc *p)
+{
+  if(p == 0)
+    return;
+
+  acquire(&p->mm_lock);
+  pagetable_t pt = p->pagetable;
+  uint64 oldsz = p->sz;
+  pmem_cleanup(p, pt);
+  devmap_cleanup(p, pt);
+  if(pt != 0){
+    if(oldsz > 0)
+      uvmunmap(pt, 0, PGROUNDUP(oldsz) / PGSIZE, 1);
+    uint top_lim = PX(VM_PT_TOP_LEVEL, DEV_DMA_BASE);
+    for(uint i = 0; i < top_lim; i++){
+      pte_t pte = pt[i];
+      if(pte & PTE_V){
+        freewalk((pagetable_t)VM_PA2KVA(PTE2PA(pte)));
+        pt[i] = 0;
+      }
+    }
+  }
+  p->sz = 0;
+  p->mm_gen = uvm_alloc_mm_gen();
+  uvm_invalidate_proc_slot(p);
+  release(&p->mm_lock);
+}
+
+// Copy [src_va, src_va + len) from src_p into [dst_va, dst_va + len) of an
+// exec_wip target process dst_p (including read-only .text/.rodata segments,
+// while rejecting non-user guard pages or COW pages).
 int
-uvm_copy_kbuf(struct proc *p, uint64 uva, char *kbuf, uint64 len, int to_user)
+uvm_write_exec(struct proc *dst_p, uint64 dst_va,
+               struct proc *src_p, uint64 src_va, uint64 len)
 {
   if(len == 0)
     return 0;
-  if(p == 0 || kbuf == 0)
+  if(dst_p == 0 || src_p == 0 || dst_p == src_p)
     return -1;
-  if(uva >= MAXVA || len > MAXVA - uva)
+  if(dst_va >= DEV_DMA_BASE || len > DEV_DMA_BASE - dst_va)
+    return -1;
+  if(src_va >= MAXVA || len > MAXVA - src_va)
     return -1;
 
   while(len > 0){
-    uint64 rem = PGSIZE - (uva & (PGSIZE - 1));
-    uint64 n = (len < rem) ? len : rem;
+    if(READ_ONCE(dst_p->killed))
+      return -1;
 
-    acquire(&p->mm_lock);
-    char *u_kva = uvm_resolve_kva_locked(p, p->pagetable, uva, to_user);
-    if(u_kva == 0){
-      release(&p->mm_lock);
+    uint64 dst_rem = PGSIZE - (dst_va & (PGSIZE - 1));
+    uint64 src_rem = PGSIZE - (src_va & (PGSIZE - 1));
+    uint64 n = len;
+    if(n > dst_rem)
+      n = dst_rem;
+    if(n > src_rem)
+      n = src_rem;
+
+    lock_two_mm(dst_p, src_p);
+    if(dst_p->pagetable == 0 || dst_va + n > dst_p->sz){
+      unlock_two_mm(dst_p, src_p);
       return -1;
     }
-    if(to_user)
-      memmove(u_kva, kbuf, n);
-    else
-      memmove(kbuf, u_kva, n);
-    release(&p->mm_lock);
+    pte_t *dpte = walk(dst_p->pagetable, PGROUNDDOWN(dst_va), 0);
+    if(dpte == 0 ||
+       (*dpte & (PTE_V | PTE_U)) != (PTE_V | PTE_U) ||
+       (*dpte & PTE_COW) != 0){
+      unlock_two_mm(dst_p, src_p);
+      return -1;
+    }
+    char *dst_kva = (char *)VM_PA2KVA(PTE2PA(*dpte) + (dst_va & (PGSIZE - 1)));
+    char *src_kva = uvm_resolve_kva_locked(src_p, src_p->pagetable, src_va, 0);
+    if(src_kva == 0){
+      unlock_two_mm(dst_p, src_p);
+      return -1;
+    }
+    memmove(dst_kva, src_kva, n);
+    unlock_two_mm(dst_p, src_p);
 
     len -= n;
-    uva += n;
-    kbuf += n;
+    dst_va += n;
+    src_va += n;
   }
+
+  __atomic_store_n(&icache_synced_cpus[dst_p->slot], 0U, __ATOMIC_RELEASE);
   return 0;
 }
 

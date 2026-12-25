@@ -125,7 +125,7 @@ DETFLAGS = -ffile-prefix-map=$(CURDIR)=.
 
 CFLAGS = -Wall -Werror -O -fno-omit-frame-pointer -ggdb -gdwarf-2
 CFLAGS += $(DETFLAGS)
-CFLAGS += -MD
+CFLAGS += -MD -MP
 CFLAGS += $(ARCH_CFLAGS)
 CFLAGS += -ffreestanding
 CFLAGS += -fno-common -nostdlib
@@ -205,7 +205,7 @@ $(BUILD)/$U/lib/usys.o: $(BUILD)/$U/lib/usys.S
 
 INITRAMFS_CPIO = $(BUILD)/initramfs.cpio
 INITRAMFS_STAGE = $(BUILD)/initramfs_stage
-INITRAMFS_BINS = init uartd consoled vfsd virtio_diskd xv6fsd ext2d fat32d
+INITRAMFS_BINS = init procd uartd consoled vfsd virtio_diskd xv6fsd ext2d fat32d
 INITRAMFS_STAGED = $(addprefix $(INITRAMFS_STAGE)/, $(INITRAMFS_BINS))
 
 initramfs.cpio initramfs: $(INITRAMFS_CPIO)

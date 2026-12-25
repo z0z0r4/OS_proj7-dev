@@ -549,12 +549,12 @@ handle_fsck(const struct ipc_request_msg *req)
   return vfs_async_start_fsck(req, fstype, (int)req->data[0]);
 }
 
-// ---- Kernel-only ELF loader handlers (sender_pid == 0 strictly enforced) ----
+// ---- procd-only ELF byte-stream handlers (req->badge == VFS_BADGE_PM strictly enforced) ----
 
 static int
-handle_exec_open(const struct ipc_request_msg *req, uint64 *d0_out)
+handle_exec_open(const struct ipc_request_msg *req, uint64 *d0_out, uint64 *d1_out)
 {
-  if(req->sender_pid != 0)
+  if(req->badge != VFS_BADGE_PM)
     return -1;
 
   int pid = (int)req->data[0];
@@ -578,19 +578,30 @@ handle_exec_open(const struct ipc_request_msg *req, uint64 *d0_out)
       vput(vn);
     return -1;
   }
+  if(vn->write_busy > 0){
+    vput(vn);
+    return (vfs_async_park_req(req) == 0) ? VFS_DEFERRED : -1;
+  }
+
+  struct stat st;
+  if(fs_stat(vn, &st) < 0){
+    vput(vn);
+    return -1;
+  }
 
   uint64 gen = ++exec_gen_seq;
   exec_slots[slot].used = 1;
   exec_slots[slot].gen = gen;
   exec_slots[slot].vp = vn;
   *d0_out = gen;
+  *d1_out = st.size;
   return slot;
 }
 
 static int
 handle_exec_read(const struct ipc_request_msg *req)
 {
-  if(req->sender_pid != 0)
+  if(req->badge != VFS_BADGE_PM)
     return -1;
 
   int slot = (int)req->data[0];
@@ -613,7 +624,7 @@ handle_exec_read(const struct ipc_request_msg *req)
 static int
 handle_exec_close(const struct ipc_request_msg *req)
 {
-  if(req->sender_pid != 0)
+  if(req->badge != VFS_BADGE_PM)
     return -1;
 
   int slot = (int)req->data[0];
@@ -633,7 +644,37 @@ void
 vfs_dispatch_request(const struct ipc_request_msg *req)
 {
   int status;
-  uint64 d0 = 0;
+  uint64 d0 = 0, d1 = 0;
+
+  if(req->badge == VFS_BADGE_PM){
+    switch(req->tag){
+    case VFS_OP_PING:
+      status = 0;
+      break;
+    case VFS_OP_PM_EXEC_OPEN:
+      status = handle_exec_open(req, &d0, &d1);
+      break;
+    case VFS_OP_PM_EXEC_READ:
+      status = handle_exec_read(req);
+      break;
+    case VFS_OP_PM_EXEC_CLOSE:
+      status = handle_exec_close(req);
+      break;
+    case VFS_OP_PM_FORK:
+      status = handle_hook_fork(req);
+      break;
+    case VFS_OP_PM_EXIT:
+      status = handle_hook_exit(req);
+      break;
+    default:
+      status = EIPC_PERM;
+      break;
+    }
+    if(status != VFS_DEFERRED)
+      vfs_reply_status2(req->rcvid, status, d0, d1);
+    return;
+  }
+
   switch(req->tag){
   case VFS_OP_PING:
     status = 0;
@@ -689,27 +730,19 @@ vfs_dispatch_request(const struct ipc_request_msg *req)
   case VFS_OP_STAT:
     status = handle_stat(req);
     break;
-  case EXEC_OP_OPEN:
-    status = handle_exec_open(req, &d0);
-    break;
-  case EXEC_OP_READ:
-    status = handle_exec_read(req);
-    break;
-  case EXEC_OP_CLOSE:
-    status = handle_exec_close(req);
-    break;
-  case PROC_HOOK_FORK:
-    status = handle_hook_fork(req);
-    break;
-  case PROC_HOOK_EXIT:
-    status = handle_hook_exit(req);
+  case VFS_OP_PM_EXEC_OPEN:
+  case VFS_OP_PM_EXEC_READ:
+  case VFS_OP_PM_EXEC_CLOSE:
+  case VFS_OP_PM_FORK:
+  case VFS_OP_PM_EXIT:
+    status = -1;
     break;
   default:
     status = EIPC_INVAL;
     break;
   }
   if(status != VFS_DEFERRED)
-    vfs_reply_status(req->rcvid, status, d0);
+    vfs_reply_status2(req->rcvid, status, d0, d1);
 }
 
 int
@@ -731,11 +764,6 @@ main(void)
   if(vfs_mount_root() < 0)
     exit(1);
   if(find_or_alloc_proc(1) == 0)
-    exit(1);
-
-  if(proc_hook_register(vfs_recv_cap) < 0)
-    exit(1);
-  if(exec_bind(vfs_recv_cap) < 0)
     exit(1);
 
   ipc_loop_init(&vfs_srv_loop, vfs_recv_cap);
@@ -770,6 +798,5 @@ main(void)
     vfs_dispatch_request(&req);
   }
 
-  proc_hook_unregister();
   exit(0);
 }

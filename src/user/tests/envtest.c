@@ -1,5 +1,7 @@
 #include "kernel/include/types.h"
 #include "kernel/include/param.h"
+#include "kernel/include/ipc.h"
+#include "abi/pm_abi.h"
 #include "include/fcntl.h"
 #include "user/lib/user.h"
 
@@ -190,8 +192,33 @@ child_kernel_bounds(void)
   if(execve("/envtest", argv, many_env) != -1)
     exit(10);
 
-  // 2. Bad envp pointer must fail cleanly.
-  if(execve("/envtest", argv, (char **)0xdeadbeefULL) != -1)
+  // 2. Bad envp pointer: faults cleanly in a child calling ulib execve(), and
+  //    raw PM_OP_EXEC with wild grant address returns -1 cleanly from procd.
+  int wpid = fork();
+  if(wpid < 0)
+    exit(11);
+  if(wpid == 0){
+    execve("/envtest", argv, (char **)0xdeadbeefULL);
+    exit(0);
+  }
+  int wst = 0;
+  if(wait(&wst) != wpid || wst != -1)
+    exit(11);
+
+  struct ipc_request_msg ereq;
+  struct ipc_reply_msg eresp;
+  struct ipc_grant egrants[2];
+  memset(&ereq, 0, sizeof(ereq));
+  memset(&eresp, 0, sizeof(eresp));
+  ereq.tag = PM_OP_EXEC;
+  egrants[0].va = (uint64)"/envtest";
+  egrants[0].len = 9;
+  egrants[0].flags = IPC_GRANT_R;
+  egrants[1].va = 0xdeadbeefULL;
+  egrants[1].len = sizeof(struct pm_exec_hdr) + 16;
+  egrants[1].flags = IPC_GRANT_R;
+  if(ipc_call_grant(procd_cap(), &ereq, &eresp, egrants, 2) != EIPC_OK ||
+     eresp.status != -1)
     exit(11);
 
   // 3. Oversized env strings exceeding user stack must fail cleanly.

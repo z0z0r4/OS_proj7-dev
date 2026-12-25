@@ -9,7 +9,7 @@ print "#include \"kernel/include/syscall.h\"\n";
 sub entry {
     my $prefix = "sys_";
     my $name = shift;
-    if ($name eq "sbrk" || $name eq "fork_frozen") {
+    if ($name eq "sbrk") {
 	print ".global $prefix$name\n";
 	print "$prefix$name:\n";
     } else {
@@ -27,11 +27,7 @@ sub entry {
     print "#endif\n";
 }
 
-entry("fork");
 entry("exit");
-entry("wait");
-entry("kill");
-entry("execve");
 entry("getpid");
 entry("sbrk");
 entry("pause");
@@ -59,12 +55,12 @@ entry("procdump");
 entry("fork_frozen");
 entry("irq_grant");
 entry("dev_grant");
-entry("proc_hook_register");
-entry("proc_hook_unregister");
+entry("pm_grant");
+entry("pm_bind");
 entry("pmem_alloc");
 entry("pmem_free");
-entry("exec_bind");
-entry("findpid");
+entry("proc_reap");
+entry("proc_ctl");
 entry("proc_resume");
 entry("ipc_cap_grant");
 entry("ipc_cap_set_name");
@@ -74,3 +70,9 @@ entry("ipc_acall");
 entry("ipc_areap");
 entry("proc_set_tier");
 entry("proc_get_tier");
+entry("exec_boot");
+entry("proc_vm_reset");
+entry("proc_vm_alloc");
+entry("proc_vm_write");
+entry("proc_exec_finish");
+entry("proc_exec_abort");

@@ -21,7 +21,6 @@ main()
     kvminithart();   // turn on paging
     procinit();      // process table
     ipcinit();       // microkernel IPC endpoints
-    execinit();      // user-space ELF stream loader binding
     irqinit();       // user-space IRQ routing table
     devmapinit();    // user-space device authority table
     pmeminit();      // user-space DMA page quarantine table

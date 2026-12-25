@@ -118,6 +118,8 @@ irq_authority_grant(struct proc *p, int irq)
   return 0;
 }
 
+extern struct proc *initproc;
+
 int
 irq_grant_pid(int pid, int irq)
 {
@@ -128,7 +130,8 @@ irq_grant_pid(int pid, int irq)
 
   for(struct proc *p = proc; p < &proc[NPROC]; p++){
     acquire(&p->lock);
-    if(p->state == FROZEN && p->pid == pid && !p->killed){
+    if(p->state == FROZEN && p->pid == pid &&
+       p->frozen_owner == initproc && !p->killed){
       int rc = irq_authority_grant(p, irq);
       release(&p->lock);
       return rc;

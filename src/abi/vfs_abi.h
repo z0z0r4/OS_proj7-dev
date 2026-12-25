@@ -27,6 +27,28 @@
 #define VFS_OP_STAT           17
 #define VFS_OP_FSCK           18
 
+// Unforgeable badge stamped exclusively on procd's CAP_W to vfsd.
+// Required for VFS_OP_PM_* lifecycle and ELF streaming operations, and
+// rejected on ordinary client FD/namespace operations.
+#define VFS_BADGE_PM          (1ULL << 62)
+
+// Process-manager lifecycle & ELF byte-stream opcodes (procd -> vfsd,
+// authenticated strictly via req.badge == VFS_BADGE_PM):
+//   VFS_OP_PM_FORK       : req.data[0] = ppid, data[1] = cpid; resp.status = 0 / -1
+//   VFS_OP_PM_EXIT       : req.data[0] = pid; resp.status = 0
+//   VFS_OP_PM_EXEC_OPEN  : req.data[0] = pid, grant[0] (R) = path;
+//                          resp.status = slot (>= 0) or -1,
+//                          resp.data[0] = gen, resp.data[1] = file_size
+//   VFS_OP_PM_EXEC_READ  : req.data[0] = slot, data[1] = gen,
+//                          data[2] = byte offset, data[3] = byte length,
+//                          grant[0] (W) = dst buffer; resp.status = bytes read / -1
+//   VFS_OP_PM_EXEC_CLOSE : req.data[0] = slot, data[1] = gen; resp.status = 0 / -1
+#define VFS_OP_PM_FORK        100
+#define VFS_OP_PM_EXIT        101
+#define VFS_OP_PM_EXEC_OPEN   200
+#define VFS_OP_PM_EXEC_READ   201
+#define VFS_OP_PM_EXEC_CLOSE  202
+
 // Async notification bits delivered to vfsd via CAP_N
 #define VFS_NOTIFY_CONSOLE_RX   (1ULL << 0)
 #define VFS_NOTIFY_ROOT_RESTART (1ULL << 1)

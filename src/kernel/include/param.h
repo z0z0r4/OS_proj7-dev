@@ -2,7 +2,7 @@
 #define _KERNEL_PARAM_H_
 
 // Process, CPU, and user execution limits
-#define NPROC_SVC       8                  // reserved process slots for microkernel services
+#define NPROC_SVC      10                  // reserved process slots for microkernel services
 #define NPROC_USER     64                  // maximum number of ordinary user processes
 #define NPROC          (NPROC_SVC + NPROC_USER) // total process table slots
 #define NPROCNAME      16                  // max process name length (including NUL)

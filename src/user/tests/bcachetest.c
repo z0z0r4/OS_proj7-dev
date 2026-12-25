@@ -5,6 +5,7 @@
 
 #include "kernel/include/types.h"
 #include "kernel/include/ipc.h"
+#include "abi/pm_abi.h"
 #include "abi/blk_abi.h"
 #include "user/lib/user.h"
 #include "user/lib/bcache.h"
@@ -549,9 +550,10 @@ test_ipc_backend(void)
   if(unbadged_cap < 0)
     fail("ipc_cap_mint unbadged_cap failed");
 
-  int pid = fork_frozen(0);
+  struct pm_cap_spec srv_spec = { ep, CAP_R, 0, CAP_NAME_SELF };
+  int pid = proc_fork_cfg(0, PROC_TIER_FREE, &srv_spec, 1);
   if(pid < 0)
-    fail("fork_frozen failed");
+    fail("proc_fork_cfg failed");
   if(pid == 0){
     ipc_close(cli_cap);
     ipc_close(unbadged_cap);
@@ -560,12 +562,7 @@ test_ipc_backend(void)
       exit(1);
     mock_blk_server(srv_cap);
   }
-
-  if(ipc_cap_grant(pid, ep, CAP_R, 0, CAP_NAME_SELF) < 0)
-    fail("ipc_cap_grant CAP_R failed");
   ipc_close(ep);
-  if(proc_resume(pid) < 0)
-    fail("proc_resume failed");
 
   // Unbadged (badge == 0) CAP_W must be rejected for disk I/O.
   if(bcache_init(&bad_bc, g_bufs, CACHE_SLOTS, unbadged_cap) != 0)
@@ -922,9 +919,10 @@ test_async_pipeline_and_try_read(void)
   if(cli_cap < 0)
     fail("async cap mint failed");
 
-  int pid = fork_frozen(0);
+  struct pm_cap_spec srv_spec = { ep, CAP_R, 0, CAP_NAME_SELF };
+  int pid = proc_fork_cfg(0, PROC_TIER_FREE, &srv_spec, 1);
   if(pid < 0)
-    fail("async fork_frozen failed");
+    fail("async proc_fork_cfg failed");
   if(pid == 0){
     ipc_close(cli_cap);
     int srv_cap = ipc_cap_find(CAP_NAME_SELF);
@@ -932,11 +930,7 @@ test_async_pipeline_and_try_read(void)
       exit(1);
     mock_async_blk_server(srv_cap);
   }
-  if(ipc_cap_grant(pid, ep, CAP_R, 0, CAP_NAME_SELF) < 0)
-    fail("async ipc_cap_grant failed");
   ipc_close(ep);
-  if(proc_resume(pid) < 0)
-    fail("async proc_resume failed");
 
   int ev_ep = ipc_ep_create();
   int ev_cap = ipc_cap_mint(ev_ep, CAP_R, 0);

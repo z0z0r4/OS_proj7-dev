@@ -6,8 +6,11 @@
 #include "kernel/include/param.h"
 #include "include/fs_param.h"
 #include "kernel/include/ipc.h"
+#include "abi/pm_abi.h"
 #include "abi/vfs_abi.h"
 #include "user/lib/user.h"
+
+_Static_assert(PM_CAP_NAME_MAX == NCAPNAME, "PM_CAP_NAME_MAX must match NCAPNAME");
 
 // Process environment vector initialized by start() from kernel envp.
 char **environ;
@@ -16,8 +19,9 @@ char **environ;
 // Invalidated whenever ulib mutates fd 0 via open/close/dup/pipe.
 static int stdin_kind;
 
-// Per-image cached capability slot for CAP_NAME_VFSD (-1 = unresolved).
+// Per-image cached capability slots for CAP_NAME_VFSD and CAP_NAME_PROCD (-1 = unresolved).
 static int cached_vfs_cap = -1;
+static int cached_procd_cap = -1;
 
 int
 vfs_cap(void)
@@ -32,11 +36,162 @@ vfs_cap(void)
 }
 
 int
-fork_frozen(int flags)
+procd_cap(void)
 {
-  if(flags & FORK_CLEAN_CAPS)
-    cached_vfs_cap = -1;
-  return sys_fork_frozen(flags);
+  int c = cached_procd_cap;
+  if(c >= 0)
+    return c;
+  c = ipc_cap_find(CAP_NAME_PROCD);
+  if(c >= 0)
+    cached_procd_cap = c;
+  return c;
+}
+
+static int
+ulib_pm_call(const struct ipc_request_msg *req, struct ipc_reply_msg *resp)
+{
+  int c = procd_cap();
+  if(c < 0)
+    return EIPC_NOENT;
+  int rc = ipc_call(c, req, resp);
+  if(rc == EIPC_INVAL || rc == EIPC_PERM){
+    int nc = ipc_cap_find(CAP_NAME_PROCD);
+    if(nc < 0){
+      cached_procd_cap = -1;
+    } else if(nc != c){
+      cached_procd_cap = nc;
+      rc = ipc_call(nc, req, resp);
+    }
+  }
+  return rc;
+}
+
+static int
+ulib_pm_call_grant(const struct ipc_request_msg *req, struct ipc_reply_msg *resp,
+                   const struct ipc_grant *grants, int ngrants)
+{
+  int c = procd_cap();
+  if(c < 0)
+    return EIPC_NOENT;
+  int rc = ipc_call_grant(c, req, resp, grants, ngrants);
+  if(rc == EIPC_INVAL || rc == EIPC_PERM){
+    int nc = ipc_cap_find(CAP_NAME_PROCD);
+    if(nc < 0){
+      cached_procd_cap = -1;
+    } else if(nc != c){
+      cached_procd_cap = nc;
+      rc = ipc_call_grant(nc, req, resp, grants, ngrants);
+    }
+  }
+  return rc;
+}
+
+int
+proc_fork_cfg(int flags, int tier, const struct pm_cap_spec *caps, int ncaps)
+{
+  if(ncaps < 0 || ncaps > NOIPC)
+    return -1;
+  if(ncaps > 0 && caps == 0)
+    return -1;
+
+  struct ipc_request_msg req;
+  struct ipc_reply_msg resp;
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = PM_OP_FORK;
+  req.data[0] = (uint64)(uint32)flags;
+  req.data[1] = (uint64)(long)tier;
+  req.data[2] = (uint64)(uint32)ncaps;
+
+  int rc;
+  if(ncaps > 0){
+    struct ipc_grant g;
+    g.va = (uint64)caps;
+    g.len = (uint32)ncaps * (uint32)sizeof(struct pm_cap_spec);
+    g.flags = IPC_GRANT_R;
+    rc = ulib_pm_call_grant(&req, &resp, &g, 1);
+  } else {
+    rc = ulib_pm_call(&req, &resp);
+  }
+
+  if(rc == PM_FORK_CHILD_RET){
+    if(flags & FORK_CLEAN_CAPS){
+      cached_vfs_cap = -1;
+      cached_procd_cap = -1;
+      stdin_kind = 0;
+    }
+    return 0;
+  }
+  if(rc != EIPC_OK)
+    return -1;
+  return resp.status;
+}
+
+int
+fork(void)
+{
+  return proc_fork_cfg(0, PROC_TIER_FREE, 0, 0);
+}
+
+int
+wait(int *status)
+{
+  struct ipc_request_msg req;
+  struct ipc_reply_msg resp;
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = PM_OP_WAIT;
+
+  int rc;
+  if(status != 0){
+    struct ipc_grant g;
+    g.va = (uint64)status;
+    g.len = sizeof(int);
+    g.flags = IPC_GRANT_W;
+    rc = ulib_pm_call_grant(&req, &resp, &g, 1);
+  } else {
+    rc = ulib_pm_call(&req, &resp);
+  }
+  if(rc != EIPC_OK)
+    return -1;
+  return resp.status;
+}
+
+int
+kill(int pid)
+{
+  struct ipc_request_msg req;
+  struct ipc_reply_msg resp;
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = PM_OP_KILL;
+  req.data[0] = (uint64)(long)pid;
+
+  if(ulib_pm_call(&req, &resp) != EIPC_OK)
+    return -1;
+  return resp.status;
+}
+
+int
+findpid(const char *name)
+{
+  if(name == 0)
+    return -1;
+
+  struct ipc_request_msg req;
+  struct ipc_reply_msg resp;
+  struct ipc_grant g;
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = PM_OP_FINDPID;
+
+  g.va = (uint64)name;
+  g.len = PM_PROC_NAME_MAX;
+  g.flags = IPC_GRANT_R;
+
+  if(ulib_pm_call_grant(&req, &resp, &g, 1) != EIPC_OK)
+    return -1;
+  return resp.status;
 }
 
 static int
@@ -76,6 +231,101 @@ ulib_vfs_call_grant(const struct ipc_request_msg *req, struct ipc_reply_msg *res
     }
   }
   return rc;
+}
+
+int
+execve(const char *path, char **argv, char **envp)
+{
+  if(path == 0 || argv == 0)
+    return -1;
+
+  uint32 argc = 0, envc = 0;
+  uint64 str_bytes = 0;
+  uint64 rel_sp = (uint64)USERSTACK * PGSIZE;
+
+  if(envp != 0){
+    for(; envp[envc] != 0; envc++){
+      if(envc >= MAXENV)
+        return -1;
+      uint64 len = (uint64)strlen(envp[envc]) + 1;
+      if(rel_sp < len)
+        return -1;
+      rel_sp -= len;
+      str_bytes += len;
+    }
+  }
+  for(; argv[argc] != 0; argc++){
+    if(argc >= MAXARG)
+      return -1;
+    uint64 len = (uint64)strlen(argv[argc]) + 1;
+    if(rel_sp < len)
+      return -1;
+    rel_sp -= len;
+    str_bytes += len;
+  }
+
+  uint64 env_vec = (uint64)(envc + 1) * sizeof(uint64);
+  if(rel_sp < env_vec)
+    return -1;
+  rel_sp -= env_vec;
+  rel_sp &= ~15ULL;
+
+  uint64 arg_vec = (uint64)(argc + 1) * sizeof(uint64);
+  if(rel_sp < arg_vec)
+    return -1;
+
+  uint64 total = sizeof(struct pm_exec_hdr) + str_bytes;
+  if(total > PM_EXEC_ARGS_MAX)
+    return -1;
+
+  uchar inline_buf[PM_EXEC_INLINE_MAX];
+  uchar *pack = inline_buf;
+  int heap_bytes = 0;
+  if(total > PM_EXEC_INLINE_MAX){
+    heap_bytes = (int)PGROUNDUP(total);
+    char *hb = sbrk(heap_bytes);
+    if(hb == SBRK_ERROR)
+      return -1;
+    pack = (uchar *)hb;
+  }
+
+  struct pm_exec_hdr hdr;
+  hdr.argc = argc;
+  hdr.envc = envc;
+  hdr.total_bytes = (uint32)total;
+  hdr.reserved = 0;
+  memmove(pack, &hdr, sizeof(hdr));
+
+  uint64 off = sizeof(hdr);
+  for(uint32 i = 0; i < argc; i++){
+    uint len = strlen(argv[i]) + 1;
+    memmove(pack + off, argv[i], (int)len);
+    off += len;
+  }
+  for(uint32 i = 0; i < envc; i++){
+    uint len = strlen(envp[i]) + 1;
+    memmove(pack + off, envp[i], (int)len);
+    off += len;
+  }
+
+  struct ipc_request_msg req;
+  struct ipc_reply_msg resp;
+  struct ipc_grant grants[2];
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = PM_OP_EXEC;
+
+  grants[0].va = (uint64)path;
+  grants[0].len = MAXPATH;
+  grants[0].flags = IPC_GRANT_R;
+  grants[1].va = (uint64)pack;
+  grants[1].len = (uint32)total;
+  grants[1].flags = IPC_GRANT_R;
+
+  (void)ulib_pm_call_grant(&req, &resp, grants, 2);
+  if(heap_bytes > 0)
+    (void)sbrk(-heap_bytes);
+  return -1;
 }
 
 int

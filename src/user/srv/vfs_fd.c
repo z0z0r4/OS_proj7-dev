@@ -17,7 +17,7 @@ struct io_waiter waiters[NPROC];
 static uint64 wait_seq_gen;
 
 void
-vfs_reply_status(uint64 rcvid, int status, uint64 d0)
+vfs_reply_status2(uint64 rcvid, int status, uint64 d0, uint64 d1)
 {
   if(rcvid == 0)
     return;
@@ -25,7 +25,14 @@ vfs_reply_status(uint64 rcvid, int status, uint64 d0)
   memset(&rep, 0, sizeof(rep));
   rep.status = status;
   rep.data[0] = d0;
+  rep.data[1] = d1;
   ipc_loop_reply(&vfs_srv_loop, rcvid, &rep);
+}
+
+void
+vfs_reply_status(uint64 rcvid, int status, uint64 d0)
+{
+  vfs_reply_status2(rcvid, status, d0, 0);
 }
 
 // ---- Process / FD / Pipe / Waiter management ----
@@ -498,12 +505,12 @@ pump_console_write_waiters(void)
   }
 }
 
-// ---- Process lifecycle hooks (sender_pid == 0 strictly enforced) ----
+// ---- Process Manager coordination (req->badge == VFS_BADGE_PM strictly enforced) ----
 
 int
 handle_hook_fork(const struct ipc_request_msg *req)
 {
-  if(req->sender_pid != 0)
+  if(req->badge != VFS_BADGE_PM)
     return -1;
 
   int ppid = (int)req->data[0];
@@ -560,7 +567,7 @@ handle_hook_fork(const struct ipc_request_msg *req)
 int
 handle_hook_exit(const struct ipc_request_msg *req)
 {
-  if(req->sender_pid != 0)
+  if(req->badge != VFS_BADGE_PM)
     return -1;
 
   int pid = (int)req->data[0];

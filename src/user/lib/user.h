@@ -6,9 +6,13 @@ struct ipc_request_msg;
 struct ipc_reply_msg;
 struct ipc_async_done;
 struct dev_info;
+struct pm_cap_spec;
+struct proc_exit_event;
+struct proc_exec_commit;
 
-// system calls
+// standard process, file, and system operations (routed via procd / vfsd / local traps)
 int fork(void);
+int proc_fork_cfg(int flags, int tier, const struct pm_cap_spec *caps, int ncaps);
 int exit(int) __attribute__((noreturn));
 int wait(int*);
 int pipe(int*);
@@ -28,6 +32,7 @@ int mkdir(const char*);
 int chdir(const char*);
 int dup(int);
 int getpid(void);
+int findpid(const char *name);
 int mount(const char*, const char*, int);
 int umount(const char*);
 int fsck(const char*, int);
@@ -49,7 +54,7 @@ int ipc_call(int cap, const struct ipc_request_msg *req, struct ipc_reply_msg *r
 int ipc_call_grant(int cap, const struct ipc_request_msg *req, struct ipc_reply_msg *resp,
                    const struct ipc_grant *grants, int ngrants);
 int ipc_grant_copy(uint64 rcvid, int slot, int dir, uint64 offset, void *srv_va, uint64 len);
-int ipc_cap_grant(int pid, int src_cap, uint32 rights, uint64 badge, const char *name);
+int ipc_cap_grant(uint64 src_rcvid, int pid, int src_cap, uint32 rights, uint64 badge, const char *name);
 int ipc_reply(uint64 rcvid, const struct ipc_reply_msg *reply);
 int ipc_reply_recv(int recv_cap, uint64 rcvid, const struct ipc_reply_msg *reply, struct ipc_request_msg *next_req);
 int ipc_notify(int cap, uint64 bits);
@@ -78,8 +83,6 @@ int irq_disable(int irq, int cap);
 int irq_ack(int irq, int cap);
 
 // Full I/O + memory ordering fence for user-space MMIO/DMA drivers.
-// Unlike __sync_synchronize() (which emits `fence rw, rw` on RISC-V and does
-// not order device I/O against RAM), io_fence() orders both RAM and MMIO.
 #ifndef _IO_FENCE_DEFINED
 #define _IO_FENCE_DEFINED
 static inline void
@@ -93,31 +96,34 @@ io_fence(void)
 }
 #endif
 
-// user-space device MMIO mapping, pinned physical memory & service control
+// user-space device MMIO mapping, pinned physical memory & privileged task/PM control
 uint64 dvmmap(uint64 pa, uint64 size);
 int dvmunmap(uint64 va, uint64 size);
-// Pinned physical memory for DMA-capable drivers: mapped pages are virtually
-// contiguous and individually 4 KiB-aligned, NOT guaranteed to be physically
-// contiguous across pages (use per-page bus addresses in pas_out[0..npages-1]).
 uint64 pmem_alloc(uint64 npages, uint64 *pas_out);
 int pmem_free(uint64 va, uint64 npages);
 int devinfo(int dev_id, struct dev_info *out);
 int procdump(void);
-int sys_fork_frozen(int flags);
-int fork_frozen(int flags);
+int fork_frozen(uint64 rcvid, int flags);
 int proc_resume(int pid);
 int irq_grant(int pid, int irq);
 int dev_grant(int pid, int dev_id);
-int proc_hook_register(int cap);
-int proc_hook_unregister(void);
-int exec_bind(int cap);
-int findpid(const char *name);
+int pm_grant(int pid);
+int pm_bind(int cap, uint64 bit);
+int proc_reap(struct proc_exit_event *out, int max_n);
+int proc_ctl(int pid, int op);
 int proc_set_tier(int pid, int tier);
 int proc_get_tier(void);
+int exec_boot(const char *path, char **argv);
+int proc_vm_reset(uint64 rcvid);
+int proc_vm_alloc(uint64 rcvid, uint64 va, uint64 memsz, uint32 flags);
+int proc_vm_write(uint64 rcvid, uint64 dst_va, const void *src, uint64 len);
+int proc_exec_finish(uint64 rcvid, const struct proc_exec_commit *commit);
+int proc_exec_abort(uint64 rcvid);
 
 // ulib.c & env.c
 extern char **environ;
 int vfs_cap(void);
+int procd_cap(void);
 char* getenv(const char*);
 int setenv(const char*, const char*, int);
 int unsetenv(const char*);

@@ -1,4 +1,4 @@
-// init: Bootstraps and supervises microkernel services (uartd, consoled,
+// init: Bootstraps and supervises microkernel services (procd, uartd, consoled,
 // virtio_diskd, xv6fsd, ext2d, fat32d, vfsd) with least-privilege capabilities
 // and launches sh.
 
@@ -10,6 +10,7 @@
 #include "include/file.h"
 #include "kernel/include/ipc.h"
 #include "kernel/include/devdrv.h"
+#include "abi/pm_abi.h"
 #include "abi/uart_abi.h"
 #include "abi/console_abi.h"
 #include "abi/vfs_abi.h"
@@ -21,7 +22,8 @@
 char *argv[] = { "sh", 0 };
 
 enum svc_id {
-  SVC_UART = 0,
+  SVC_PROC = 0,
+  SVC_UART,
   SVC_CONSOLE,
   SVC_BLK,
   SVC_XV6FS,
@@ -32,20 +34,24 @@ enum svc_id {
 };
 
 static const char *svc_names[SVC_COUNT] = {
-  "uartd", "consoled", "virtio_diskd", "xv6fsd", "ext2d", "fat32d", "vfsd"
+  "procd", "uartd", "consoled", "virtio_diskd",
+  "xv6fsd", "ext2d", "fat32d", "vfsd"
 };
 
 // Strict process-bound DAG dependency topology tiers enforced by kernel IPC truncation:
 //   untiered (init / sh / ordinary user apps == PROC_TIER_FREE == 0; user sub-tiers 1..99)
+//   -> procd (105)
 //   -> vfsd (110)
 //      |-> consoled (120) -> uartd (130)
 //      \-> {xv6fsd, ext2d, fat32d} (120) -> virtio_diskd (130)
+#define SVC_TIER_PROC    105
 #define SVC_TIER_VFS     110
 #define SVC_TIER_FS      120
 #define SVC_TIER_CONSOLE 120
 #define SVC_TIER_DRV     130
 
 static const int svc_tiers[SVC_COUNT] = {
+  [SVC_PROC]    = SVC_TIER_PROC,
   [SVC_UART]    = SVC_TIER_DRV,
   [SVC_CONSOLE] = SVC_TIER_CONSOLE,
   [SVC_BLK]     = SVC_TIER_DRV,
@@ -55,21 +61,16 @@ static const int svc_tiers[SVC_COUNT] = {
   [SVC_VFS]     = SVC_TIER_VFS,
 };
 
-// Crash-loop protection: if a service restarts more than SVC_MAX_RAPID_RESTARTS
-// times within SVC_RAPID_WINDOW_TICKS, stop restarting and close init's
-// supervisor capability (CAP_GRANT_R | CAP_GRANT_W) on its endpoint.
-// Because CAP_R is globally unique to the live service process (never held by
-// init), ep->receiver clears immediately whenever a service exits, failing
-// callers fast with EIPC_DEAD instead of hanging in sendq.
 #define SVC_RAPID_WINDOW_TICKS 50
 #define SVC_MAX_RAPID_RESTARTS 5
 
 // Master endpoint capabilities retained privately by init for crash recovery.
-// Never inherited by sh or ordinary user processes (closed before exec("sh")).
+// Never inherited by sh or ordinary user processes.
 static int svc_eps[SVC_COUNT];
 static int svc_pids[SVC_COUNT];
 static uint svc_last_restart[SVC_COUNT];
 static int svc_crash_streak[SVC_COUNT];
+static int procd_cli_cap = -1;
 static int vfs_cli_cap = -1;
 static int sh_pid = -1;
 static uint sh_last_spawn;
@@ -175,6 +176,44 @@ kill_and_reap_spawn(int pid)
   }
 }
 
+static int
+pm_register_svc(int pid, int tier)
+{
+  if(procd_cli_cap < 0)
+    return -1;
+  struct ipc_request_msg req;
+  struct ipc_reply_msg resp;
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = PM_OP_REGISTER_SVC;
+  req.data[0] = (uint64)pid;
+  req.data[1] = (uint64)tier;
+  if(ipc_call(procd_cli_cap, &req, &resp) != EIPC_OK || resp.status != 0)
+    return -1;
+  return 0;
+}
+
+static int
+pm_publish_svc(int pid, const char *name)
+{
+  if(procd_cli_cap < 0 || name == 0)
+    return -1;
+  struct ipc_request_msg req;
+  struct ipc_reply_msg resp;
+  struct ipc_grant g;
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = PM_OP_PUBLISH_SVC;
+  req.data[0] = (uint64)pid;
+  g.va = (uint64)name;
+  g.len = strlen(name) + 1;
+  g.flags = IPC_GRANT_R;
+  if(ipc_call_grant(procd_cli_cap, &req, &resp, &g, 1) != EIPC_OK ||
+     resp.status != 0)
+    return -1;
+  return 0;
+}
+
 // Sleep for `ticks` while continuing to reap any exiting service/user zombies.
 // Uses a short-lived helper from the reserved NPROC_SVC pool so init can still
 // drain orphaned user zombies even when NPROC_USER is 100% exhausted.
@@ -183,7 +222,7 @@ sleep_and_reap(int ticks)
 {
   if(ticks <= 0)
     ticks = 1;
-  int timer_pid = fork_frozen(FORK_SVC | FORK_CLEAN_CAPS);
+  int timer_pid = fork_frozen(0, FORK_SVC | FORK_CLEAN_CAPS);
   if(timer_pid == 0){
     pause(ticks);
     exit(0);
@@ -192,8 +231,9 @@ sleep_and_reap(int ticks)
     pause(ticks);
     return;
   }
-  if(proc_resume(timer_pid) < 0){
-    kill_and_reap_spawn(timer_pid);
+  if(pm_register_svc(timer_pid, PROC_TIER_FREE) < 0 ||
+     proc_resume(timer_pid) < 0){
+    (void)proc_ctl(timer_pid, PROC_CTL_ABORT_FROZEN);
     pause(ticks);
     return;
   }
@@ -261,9 +301,6 @@ ping_service(int master_ep, uint64 ping_op)
   return rc;
 }
 
-// Spawn a PFLAG_SERVICE process running path in FROZEN pre-start state,
-// configuring its DAG topology tier, exclusive device/IRQ authorities, and
-// named capabilities directly before proc_resume(pid) schedules the child.
 #define SVC_MAX_CAPS   NOIPC
 #define SVC_MAX_EXTRA  8
 #define SVC_INT_BUFSZ  12
@@ -277,7 +314,7 @@ struct svc_cap_spec {
 
 static int
 spawn_service(const char *path, const char *name, int tier,
-              int grant_dev, int grant_irq,
+              int grant_dev, int grant_irq, int grant_pm,
               const struct svc_cap_spec *caps, int ncaps,
               const int *extra_args, int nextra)
 {
@@ -285,7 +322,7 @@ spawn_service(const char *path, const char *name, int tier,
      nextra < 0 || nextra > SVC_MAX_EXTRA)
     return -1;
 
-  int pid = fork_frozen(FORK_SVC | FORK_CLEAN_CAPS);
+  int pid = fork_frozen(0, FORK_SVC | FORK_CLEAN_CAPS);
   if(pid < 0)
     return -1;
   if(pid == 0){
@@ -297,31 +334,60 @@ spawn_service(const char *path, const char *name, int tier,
       sargv[i + 1] = bufs[i];
     }
     sargv[nextra + 1] = 0;
-    exec(path, sargv);
+    exec_boot(path, sargv);
     exit(1);
   }
 
-  // Configure topology tier, exclusive device/IRQ authorities, and least-privilege
-  // named capabilities while the child is FROZEN (unschedulable, zero wait edges).
   if(proc_set_tier(pid, tier) < 0 ||
+     (grant_pm && pm_grant(pid) < 0) ||
      (grant_dev > 0 && dev_grant(pid, grant_dev) < 0) ||
      (grant_irq > 0 && irq_grant(pid, grant_irq) < 0)){
-    kill_and_reap_spawn(pid);
+    (void)proc_ctl(pid, PROC_CTL_ABORT_FROZEN);
     return -1;
   }
 
   for(int i = 0; i < ncaps; i++){
-    if(ipc_cap_grant(pid, caps[i].src_cap, caps[i].rights,
+    if(ipc_cap_grant(0, pid, caps[i].src_cap, caps[i].rights,
                      caps[i].badge, caps[i].name) < 0){
-      kill_and_reap_spawn(pid);
+      (void)proc_ctl(pid, PROC_CTL_ABORT_FROZEN);
       return -1;
     }
   }
 
-  if(proc_resume(pid) < 0){
-    kill_and_reap_spawn(pid);
+  if(!grant_pm && pm_register_svc(pid, tier) < 0){
+    (void)proc_ctl(pid, PROC_CTL_ABORT_FROZEN);
     return -1;
   }
+
+  if(proc_resume(pid) < 0){
+    (void)proc_ctl(pid, PROC_CTL_ABORT_FROZEN);
+    return -1;
+  }
+  return pid;
+}
+
+static int
+launch_procd(void)
+{
+  if(svc_eps[SVC_PROC] < 0 || svc_eps[SVC_VFS] < 0)
+    return -1;
+
+  struct svc_cap_spec caps[2] = {
+    { CAP_NAME_SELF, svc_eps[SVC_PROC], CAP_R, 0 },
+    { CAP_NAME_VFSD, svc_eps[SVC_VFS],  CAP_W, VFS_BADGE_PM },
+  };
+  int pid = spawn_service("/boot/procd", "procd", svc_tiers[SVC_PROC],
+                          0, 0, 1, caps, 2, 0, 0);
+  if(pid < 0)
+    return -1;
+
+  procd_cli_cap = ipc_cap_mint(svc_eps[SVC_PROC], CAP_W, PM_BADGE_INIT);
+  if(procd_cli_cap < 0 ||
+     ipc_cap_set_name(procd_cli_cap, CAP_NAME_PROCD) != EIPC_OK ||
+     call_service_ping(procd_cli_cap, PM_OP_PING) < 0)
+    return -1;
+
+  svc_pids[SVC_PROC] = pid;
   return pid;
 }
 
@@ -336,10 +402,11 @@ launch_uartd(void)
     { CAP_NAME_CONSOLED, svc_eps[SVC_CONSOLE], CAP_N, 0 },
   };
   int pid = spawn_service("/boot/uartd", "uartd", svc_tiers[SVC_UART],
-                          DEV_ID_UART0, uart_irq, caps, 2, 0, 0);
+                          DEV_ID_UART0, uart_irq, 0, caps, 2, 0, 0);
   if(pid < 0)
     return -1;
-  if(ping_service(svc_eps[SVC_UART], UART_OP_PING) < 0){
+  if(ping_service(svc_eps[SVC_UART], UART_OP_PING) < 0 ||
+     pm_publish_svc(pid, "uartd") < 0){
     kill_and_reap_spawn(pid);
     return -1;
   }
@@ -360,10 +427,11 @@ launch_consoled(void)
     { CAP_NAME_VFSD,  svc_eps[SVC_VFS],     CAP_N, 0 },
   };
   int pid = spawn_service("/boot/consoled", "consoled", svc_tiers[SVC_CONSOLE],
-                          0, 0, caps, 3, 0, 0);
+                          0, 0, 0, caps, 3, 0, 0);
   if(pid < 0)
     return -1;
-  if(ping_service(svc_eps[SVC_CONSOLE], CONSOLE_OP_PING) < 0){
+  if(ping_service(svc_eps[SVC_CONSOLE], CONSOLE_OP_PING) < 0 ||
+     pm_publish_svc(pid, "consoled") < 0){
     kill_and_reap_spawn(pid);
     return -1;
   }
@@ -383,11 +451,12 @@ launch_virtio_diskd(void)
   };
   int extra[1] = { DEV_ID_BLK0 };
   int pid = spawn_service("/boot/virtio_diskd", "virtio_diskd",
-                          svc_tiers[SVC_BLK], DEV_ID_BLK0, blk_irq,
+                          svc_tiers[SVC_BLK], DEV_ID_BLK0, blk_irq, 0,
                           caps, 1, extra, 1);
   if(pid < 0)
     return -1;
-  if(ping_service(svc_eps[SVC_BLK], BLK_OP_PING) < 0){
+  if(ping_service(svc_eps[SVC_BLK], BLK_OP_PING) < 0 ||
+     pm_publish_svc(pid, "virtio_diskd") < 0){
     kill_and_reap_spawn(pid);
     return -1;
   }
@@ -406,10 +475,11 @@ launch_fsd(enum svc_id id, const char *path, const char *name, uint64 vol_badge)
     { CAP_NAME_SELF, svc_eps[id],      CAP_R, 0 },
     { CAP_NAME_BLKD, svc_eps[SVC_BLK], CAP_W, vol_badge },
   };
-  int pid = spawn_service(path, name, svc_tiers[id], 0, 0, caps, 2, 0, 0);
+  int pid = spawn_service(path, name, svc_tiers[id], 0, 0, 0, caps, 2, 0, 0);
   if(pid < 0)
     return -1;
-  if(ping_service(svc_eps[id], FS_OP_PING) < 0){
+  if(ping_service(svc_eps[id], FS_OP_PING) < 0 ||
+     pm_publish_svc(pid, name) < 0){
     kill_and_reap_spawn(pid);
     return -1;
   }
@@ -421,8 +491,6 @@ launch_fsd(enum svc_id id, const char *path, const char *name, uint64 vol_badge)
 static int
 launch_vfsd(void)
 {
-  // Only console and root xv6fs are hard dependencies; optional ext2/fat32
-  // endpoints are omitted when circuit-broken so vfsd sees EIPC_NOENT (< 0).
   if(svc_eps[SVC_VFS] < 0 || svc_eps[SVC_CONSOLE] < 0 ||
      svc_eps[SVC_XV6FS] < 0)
     return -1;
@@ -442,10 +510,11 @@ launch_vfsd(void)
     caps[ncaps++] = (struct svc_cap_spec){ CAP_NAME_FAT32D, svc_eps[SVC_FAT32],   CAP_W, vfs_epoch };
 
   int pid = spawn_service("/boot/vfsd", "vfsd", svc_tiers[SVC_VFS],
-                          0, 0, caps, ncaps, 0, 0);
+                          0, 0, 0, caps, ncaps, 0, 0);
   if(pid < 0)
     return -1;
-  if(ping_service(svc_eps[SVC_VFS], VFS_OP_PING) < 0){
+  if(ping_service(svc_eps[SVC_VFS], VFS_OP_PING) < 0 ||
+     pm_publish_svc(pid, "vfsd") < 0){
     kill_and_reap_spawn(pid);
     return -1;
   }
@@ -458,6 +527,8 @@ static int
 launch_service_by_id(enum svc_id id)
 {
   switch(id){
+  case SVC_PROC:
+    return launch_procd();
   case SVC_UART:
     return launch_uartd();
   case SVC_CONSOLE:
@@ -477,23 +548,6 @@ launch_service_by_id(enum svc_id id)
   }
 }
 
-// Service crash-recovery boundary:
-// - Non-core services (uartd, consoled, virtio_diskd, xv6fsd, ext2d, fat32d)
-//   recover transparently on their existing endpoints: xv6fsd remounts the
-//   root via ROOT_RESTART, and ext2d/fat32d auto-recover active mounts through
-//   the normal FS_OP_MOUNT path after readiness PING; pre-crash FDs/vnodes
-//   remain invalidated by mount generation while replaced daemons bring up new
-//   backend sessions.
-// - vfsd is the stateful core FD/namespace server: restarting it restores
-//   init's own console stdio and future shells, while pre-existing FDs held
-//   by already-running user processes are invalidated by design.
-// - Because init retains only pure control-plane CAP_GRANT_R | CAP_GRANT_W
-//   (neither CAP_R nor permanent CAP_W) on svc_eps[], ep->receiver clears
-//   immediately when a service exits and ep->receiver_epoch advances on
-//   restart, waking queued senders with EIPC_DEAD and invalidating stale
-//   kernel bindings without freeing ep or pinning data-plane send_refs.
-// - If a service crash-loops or fails to respawn, init closes its retained
-//   supervisor capability so no further restarts occur.
 static int
 service_deps_open(enum svc_id id)
 {
@@ -553,7 +607,7 @@ has_pending_services(void)
 static void
 recover_one_service(enum svc_id id)
 {
-  if(svc_eps[id] < 0 || svc_pids[id] > 0)
+  if(svc_eps[id] < 0 || svc_pids[id] > 0 || id == SVC_PROC)
     return;
 
   if(!service_deps_open(id)){
@@ -563,9 +617,6 @@ recover_one_service(enum svc_id id)
     return;
   }
 
-  // Wait for lower-layer dependencies before consuming crash_streak or
-  // sleeping so a healthy upper service is never circuit-broken while its
-  // lower dependency recovers.
   if(!service_deps_ready(id))
     return;
 
@@ -588,8 +639,6 @@ recover_one_service(enum svc_id id)
   if(svc_crash_streak[id] > 1)
     sleep_and_reap((svc_crash_streak[id] - 1) * 2);
 
-  // If a lower-layer dependency in this service's subtree crashed during
-  // backoff, let the outer topological pass recover it first.
   if(!service_deps_ready(id))
     return;
   if(!service_deps_open(id)){
@@ -600,15 +649,10 @@ recover_one_service(enum svc_id id)
   }
 
   int npid = launch_service_by_id(id);
-  if(npid < 0){
-    // Leave svc_pids[id] == -1 so transient failures (e.g. concurrent lower
-    // service crash not yet reaped) retry with backoff under svc_crash_streak.
+  if(npid < 0)
     return;
-  }
 
   if(id == SVC_BLK && svc_pids[SVC_VFS] > 0){
-    // Re-trigger recovery for any mount whose FS daemon restarted while
-    // virtio_diskd was still down; idempotent for already-healthy mounts.
     if(svc_pids[SVC_XV6FS] > 0)
       notify_vfs(VFS_NOTIFY_ROOT_RESTART);
     if(svc_pids[SVC_EXT2] > 0)
@@ -629,8 +673,6 @@ recover_one_service(enum svc_id id)
       (id == SVC_XV6FS || id == SVC_CONSOLE || id == SVC_UART)))
     reopen_init_stdio();
 
-  // Log only after restart + PING succeeds so restarting uartd/consoled
-  // never deadlocks init on console write.
   if(console_alive())
     printf("init: restarted %s (pid %d)\n", svc_names[id], npid);
 }
@@ -645,9 +687,6 @@ bootstrap_core_services(void)
   blk_irq = blk_info.irq;
 
   for(int i = 0; i < SVC_COUNT; i++){
-    // ipc_ep_create() returns pure control-plane CAP_GRANT_R | CAP_GRANT_W
-    // (ep->receiver == 0, send_refs == 0, grant_w_refs == 1): resident daemons
-    // stay listening across zero-client windows without init pinning CAP_W.
     svc_eps[i] = ipc_ep_create();
     svc_pids[i] = -1;
     svc_last_restart[i] = 0;
@@ -661,8 +700,6 @@ bootstrap_core_services(void)
       return -1;
   }
 
-  // Mint and label the user-facing vfsd client capability at any free slot;
-  // ulib resolves CAP_NAME_VFSD dynamically via ipc_cap_find().
   vfs_cli_cap = ipc_cap_mint(svc_eps[SVC_VFS], CAP_W, 0);
   if(vfs_cli_cap < 0 ||
      ipc_cap_set_name(vfs_cli_cap, CAP_NAME_VFSD) != EIPC_OK ||
@@ -700,7 +737,12 @@ main(void)
         if(console_alive())
           printf("init: starting sh\n");
         sh_last_spawn = uptime();
-        int pid = fork_frozen(FORK_CLEAN_CAPS);
+
+        struct pm_cap_spec sh_caps[2] = {
+          { svc_eps[SVC_VFS],  CAP_W, 0, CAP_NAME_VFSD },
+          { svc_eps[SVC_PROC], CAP_W, 0, CAP_NAME_PROCD },
+        };
+        int pid = proc_fork_cfg(FORK_CLEAN_CAPS, PROC_TIER_FREE, sh_caps, 2);
         if(pid < 0){
           sleep_and_reap(2);
           continue;
@@ -711,13 +753,6 @@ main(void)
           if(console_alive())
             printf("init: exec sh failed\n");
           exit(1);
-        }
-        // Grant sh ONLY the named CAP_NAME_VFSD client capability before resume.
-        if(ipc_cap_grant(pid, svc_eps[SVC_VFS], CAP_W, 0, CAP_NAME_VFSD) < 0 ||
-           proc_resume(pid) < 0){
-          kill_and_reap_spawn(pid);
-          sleep_and_reap(2);
-          continue;
         }
         sh_pid = pid;
       }
