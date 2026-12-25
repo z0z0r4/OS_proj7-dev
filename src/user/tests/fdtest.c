@@ -500,7 +500,7 @@ test_privilege_isolation(void)
      proc_fork_cfg(FORK_SVC | FORK_CLEAN_CAPS, 0, 0, 0) != -1 ||
      proc_fork_cfg(0x100, 0, 0, 0) != -1)
     fail("procd accepted invalid proc_fork_cfg flags");
-  if(proc_resume(1) != -1 || proc_resume(getpid()) != -1)
+  if(proc_resume(1, 0) != -1 || proc_resume(getpid(), 0) != -1)
     fail("ordinary process allowed proc_resume()");
   if(ipc_cap_grant(0, getpid(), vcap, CAP_W, 0, 0) != EIPC_PERM)
     fail("ordinary process allowed ipc_cap_grant()");
@@ -509,12 +509,12 @@ test_privilege_isolation(void)
   struct proc_exit_event ev;
   if(proc_reap(&ev, 1) != -1)
     fail("ordinary process allowed proc_reap()");
-  if(proc_ctl(getpid(), PROC_CTL_GET_TIER) != -1 ||
-     proc_ctl(getpid(), PROC_CTL_KILL) != -1)
-    fail("ordinary process allowed proc_ctl()");
+  if(proc_get_tier(1) != -1 || proc_kill(getpid()) != -1 ||
+     proc_free(getpid()) != -1 || proc_abort(getpid()) != -1)
+    fail("ordinary process allowed privileged proc_* control");
   if(proc_vm_reset(1) != -1 || proc_vm_alloc(1, 0, 4096, PROC_VM_PROT_READ) != -1 ||
-     proc_vm_write(1, 0, &ev, 0) != -1 || proc_exec_abort(1) != -1)
-    fail("ordinary process allowed proc_vm_* / proc_exec_abort");
+     proc_vm_write(1, 0, &ev, 0) != -1)
+    fail("ordinary process allowed proc_vm_*");
 
   int priv_ep = ipc_ep_create();
   int priv_r = (priv_ep >= 0) ? ipc_cap_mint(priv_ep, CAP_R, 0) : -1;

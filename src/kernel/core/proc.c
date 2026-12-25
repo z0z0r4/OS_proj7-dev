@@ -595,30 +595,86 @@ proc_find_frozen_owned(struct proc *owner, int pid)
   return 0;
 }
 
-// Transition a FROZEN task owned by self (initproc or procd) to RUNNABLE.
+// Transition an exclusively owned task (`FROZEN` task owned by self, or
+// `exec_wip` `BLOCKED_REPLY` task served by self) to RUNNABLE, optionally
+// committing initial ELF entry registers from `ucommit` (required for `exec_wip`).
 int
-kproc_resume(int pid)
+kproc_resume(int pid, uint64 ucommit)
 {
   struct proc *self = myproc();
   if(!pm_authorized(self) || pid <= 0)
     return -1;
 
+  struct proc_exec_commit cm;
+  if(ucommit != 0){
+    if(copyin(self->pagetable, (char *)&cm, ucommit, sizeof(cm)) < 0)
+      return -1;
+    if(cm.entry >= DEV_DMA_BASE || cm.sp > DEV_DMA_BASE || (cm.sp % 16) != 0)
+      return -1;
+    cm.name[PM_PROC_NAME_MAX - 1] = '\0';
+  }
+
   for(struct proc *p = proc; p < &proc[NPROC]; p++){
-    if(READ_ONCE(p->state) != FROZEN)
+    if(p == self)
       continue;
-    acquire(&p->lock);
-    if(p->state == FROZEN && p->pid == pid && p->frozen_owner == self){
+    enum procstate st = READ_ONCE(p->state);
+    if(st != FROZEN && st != BLOCKED_REPLY)
+      continue;
+
+    lock_proc_pair(self, p);
+    if(p->pid != pid){
+      unlock_proc_pair(self, p);
+      continue;
+    }
+    if(p->state == FROZEN && p->frozen_owner == self){
       if(p->killed){
-        release(&p->lock);
+        unlock_proc_pair(self, p);
         return -1;
+      }
+      if(ucommit != 0){
+#ifdef ARCH_LOONGARCH
+        p->trapframe->era = cm.entry;
+#else
+        p->trapframe->epc = cm.entry;
+#endif
+        p->trapframe->sp = cm.sp;
+        p->trapframe->a0 = cm.argc;
+        p->trapframe->a1 = cm.argv_sp;
+        p->trapframe->a2 = cm.envp_sp;
+        safestrcpy(p->name, cm.name, sizeof(p->name));
       }
       p->frozen_owner = 0;
       p->state = RUNNABLE;
-      release(&p->lock);
+      unlock_proc_pair(self, p);
       wakeup_one_idle_cpu();
       return 0;
     }
-    release(&p->lock);
+    if(p->state == BLOCKED_REPLY && p->ipc_replier == self && p->exec_wip){
+      if(ucommit == 0 || p->killed){
+        unlock_proc_pair(self, p);
+        return -1;
+      }
+#ifdef ARCH_LOONGARCH
+      p->trapframe->era = cm.entry;
+#else
+      p->trapframe->epc = cm.entry;
+#endif
+      p->trapframe->sp = cm.sp;
+      p->trapframe->a0 = cm.argc;
+      p->trapframe->a1 = cm.argv_sp;
+      p->trapframe->a2 = cm.envp_sp;
+      safestrcpy(p->name, cm.name, sizeof(p->name));
+      p->exec_wip = 0;
+      p->exec_committed = 1;
+      p->ipc_replier = 0;
+      p->ipc_caller_gen = 0;
+      p->ipc_ret = EIPC_OK;
+      p->state = RUNNABLE;
+      unlock_proc_pair(self, p);
+      wakeup_one_idle_cpu();
+      return 0;
+    }
+    unlock_proc_pair(self, p);
   }
   return -1;
 }
@@ -680,9 +736,25 @@ kproc_set_tier(int pid, int tier)
 }
 
 int
-kproc_get_tier(void)
+kproc_get_tier(int pid)
 {
-  return __atomic_load_n(&myproc()->topo_tier, __ATOMIC_RELAXED);
+  struct proc *self = myproc();
+  if(pid == 0 || pid == self->pid)
+    return __atomic_load_n(&self->topo_tier, __ATOMIC_RELAXED);
+
+  if(pid < 0 || !pm_authorized(self))
+    return -1;
+
+  for(struct proc *p = proc; p < &proc[NPROC]; p++){
+    acquire(&p->lock);
+    if(p->state != UNUSED && p->pid == pid){
+      int tier = __atomic_load_n(&p->topo_tier, __ATOMIC_ACQUIRE);
+      release(&p->lock);
+      return tier;
+    }
+    release(&p->lock);
+  }
+  return -1;
 }
 
 // Non-blocking batch reap of exited tasks from dead_queue for procd.
@@ -746,85 +818,127 @@ kproc_reap(uint64 uout, int max_n)
   return reaped;
 }
 
-// Privileged task lifecycle operations for procd and initproc.
+// Abort an exclusively owned in-progress task assembly/load:
+// - FROZEN task owned by self: silent pre-birth rollback to UNUSED (no ZOMBIE).
+// - exec_wip BLOCKED_REPLY task served by self: fatal post-point_of_no_return
+//   termination (marks killed and wakes task to unwind into kexit(-1)).
 int
-kproc_ctl(int pid, int op)
+kproc_abort(int pid)
 {
   struct proc *self = myproc();
   if(!pm_authorized(self) || pid <= 0)
     return -1;
 
-  if(op == PROC_CTL_KILL)
-    return kkill(pid);
+  for(struct proc *p = proc; p < &proc[NPROC]; p++){
+    if(p == self)
+      continue;
+    enum procstate st = READ_ONCE(p->state);
+    if(st != FROZEN && st != BLOCKED_REPLY)
+      continue;
 
-  if(op == PROC_CTL_GET_TIER){
-    for(struct proc *p = proc; p < &proc[NPROC]; p++){
-      acquire(&p->lock);
-      if(p->state != UNUSED && p->pid == pid){
-        int tier = __atomic_load_n(&p->topo_tier, __ATOMIC_ACQUIRE);
-        release(&p->lock);
-        return tier;
-      }
-      release(&p->lock);
+    lock_proc_pair(self, p);
+    if(p->pid != pid){
+      unlock_proc_pair(self, p);
+      continue;
     }
-    return -1;
-  }
+    if(p->state == FROZEN && p->frozen_owner == self){
+      p->state = USED;
+      p->frozen_owner = 0;
+      unlock_proc_pair(self, p);
 
-  if(op == PROC_CTL_ABORT_FROZEN){
-    for(struct proc *p = proc; p < &proc[NPROC]; p++){
-      if(READ_ONCE(p->state) != FROZEN)
-        continue;
+      ipc_proc_close_caps(p);
+      irq_proc_exit(p);
+      devmap_exit_cleanup(p);
+
       acquire(&p->lock);
-      if(p->state == FROZEN && p->pid == pid && p->frozen_owner == self){
-        p->state = USED;
-        p->frozen_owner = 0;
+      freeproc(p);
+      release(&p->lock);
+      return 0;
+    }
+    if(p->state == BLOCKED_REPLY && p->ipc_replier == self && p->exec_wip){
+      __atomic_store_n(&p->killed, 1, __ATOMIC_RELEASE);
+      p->exec_wip = 0;
+      p->ipc_replier = 0;
+      p->ipc_caller_gen = 0;
+      p->ipc_ret = EIPC_INTR;
+      p->state = RUNNABLE;
+      unlock_proc_pair(self, p);
+      wakeup_one_idle_cpu();
+      return 0;
+    }
+    unlock_proc_pair(self, p);
+  }
+  return -1;
+}
+
+int
+kproc_kill(int pid)
+{
+  struct proc *self = myproc();
+  if(!pm_authorized(self) || pid <= 0)
+    return -1;
+  return kkill(pid);
+}
+
+// Release a reaped 0-page ZOMBIE slot back to UNUSED once procd finishes VFS teardown.
+int
+kproc_free(int pid)
+{
+  struct proc *self = myproc();
+  if(!is_pm_owner(self) || pid <= 0)
+    return -1;
+
+  for(struct proc *p = proc; p < &proc[NPROC]; p++){
+    if(__atomic_load_n(&p->pid, __ATOMIC_ACQUIRE) != pid)
+      continue;
+    for(;;){
+      acquire(&p->lock);
+      if(p->pid != pid || !p->reaped_by_pm){
         release(&p->lock);
-
-        ipc_proc_close_caps(p);
-        irq_proc_exit(p);
-        devmap_exit_cleanup(p);
-
-        acquire(&p->lock);
+        break;
+      }
+      if(p->state == ZOMBIE){
+        p->reaped_by_pm = 0;
         freeproc(p);
         release(&p->lock);
         return 0;
       }
       release(&p->lock);
     }
-    return -1;
   }
-
-  if(op == PROC_CTL_FREE){
-    if(!is_pm_owner(self))
-      return -1;
-    for(struct proc *p = proc; p < &proc[NPROC]; p++){
-      if(__atomic_load_n(&p->pid, __ATOMIC_ACQUIRE) != pid)
-        continue;
-      for(;;){
-        acquire(&p->lock);
-        if(p->pid != pid || !p->reaped_by_pm){
-          release(&p->lock);
-          break;
-        }
-        if(p->state == ZOMBIE){
-          p->reaped_by_pm = 0;
-          freeproc(p);
-          release(&p->lock);
-          return 0;
-        }
-        release(&p->lock);
-      }
-    }
-    return -1;
-  }
-
   return -1;
 }
 
 static int
-resolve_exec_target(struct proc *self, uint64 rcvid, int expect_wip,
-                    struct proc **target_out, uint64 *gen_out)
+resolve_owned_load_target(struct proc *self, int pid, struct proc **target_out)
 {
+  if(!pm_authorized(self) || pid <= 0)
+    return -1;
+
+  for(struct proc *p = proc; p < &proc[NPROC]; p++){
+    if(p == self)
+      continue;
+    enum procstate st = READ_ONCE(p->state);
+    if(st != FROZEN && st != BLOCKED_REPLY)
+      continue;
+
+    lock_proc_pair(self, p);
+    int ok = (p->pid == pid && !p->killed &&
+              ((p->state == FROZEN && p->frozen_owner == self) ||
+               (p->state == BLOCKED_REPLY && p->ipc_replier == self && p->exec_wip)));
+    unlock_proc_pair(self, p);
+    if(ok){
+      *target_out = p;
+      return 0;
+    }
+  }
+  return -1;
+}
+
+int
+kproc_vm_reset(uint64 rcvid)
+{
+  struct proc *self = myproc();
   if(!pm_authorized(self))
     return -1;
 
@@ -837,10 +951,10 @@ resolve_exec_target(struct proc *self, uint64 rcvid, int expect_wip,
   int ok = (target->state == BLOCKED_REPLY &&
             target->ipc_replier == self &&
             target->ipc_caller_gen == gen &&
-            (target->exec_wip != 0) == (expect_wip != 0));
-  if(ok && !expect_wip && (target->killed || target->ipc_grant_in_use != 0))
-    ok = 0;
-  if(ok && !expect_wip){
+            !target->exec_wip &&
+            !target->killed &&
+            target->ipc_grant_in_use == 0);
+  if(ok){
     target->ipc_ngrants = 0;
     memset(target->ipc_grants, 0, sizeof(target->ipc_grants));
     target->exec_wip = 1;
@@ -849,27 +963,13 @@ resolve_exec_target(struct proc *self, uint64 rcvid, int expect_wip,
   if(!ok)
     return -1;
 
-  *target_out = target;
-  if(gen_out)
-    *gen_out = gen;
-  return 0;
-}
-
-int
-kproc_vm_reset(uint64 rcvid)
-{
-  struct proc *self = myproc();
-  struct proc *target = 0;
-  if(resolve_exec_target(self, rcvid, 0, &target, 0) < 0)
-    return -1;
-
   ipc_proc_clear_image(target);
   uvm_reset_user(target);
   return 0;
 }
 
 int
-kproc_vm_alloc(uint64 rcvid, uint64 va, uint64 memsz, uint32 vm_flags)
+kproc_vm_alloc(int pid, uint64 va, uint64 memsz, uint32 vm_flags)
 {
   struct proc *self = myproc();
   struct proc *target = 0;
@@ -881,7 +981,7 @@ kproc_vm_alloc(uint64 rcvid, uint64 va, uint64 memsz, uint32 vm_flags)
   if((vm_flags & PROC_VM_MAP_GUARD) != 0 && memsz < 2 * PGSIZE)
     return -1;
 
-  if(resolve_exec_target(self, rcvid, 1, &target, 0) < 0)
+  if(resolve_owned_load_target(self, pid, &target) < 0)
     return -1;
   if(READ_ONCE(target->killed))
     return -1;
@@ -915,100 +1015,15 @@ kproc_vm_alloc(uint64 rcvid, uint64 va, uint64 memsz, uint32 vm_flags)
 }
 
 int
-kproc_vm_write(uint64 rcvid, uint64 dst_va, uint64 src_va, uint64 len)
+kproc_vm_write(int pid, uint64 dst_va, uint64 src_va, uint64 len)
 {
   struct proc *self = myproc();
   struct proc *target = 0;
-  if(resolve_exec_target(self, rcvid, 1, &target, 0) < 0)
+  if(resolve_owned_load_target(self, pid, &target) < 0)
     return -1;
   if(READ_ONCE(target->killed))
     return -1;
   return uvm_write_exec(target, dst_va, self, src_va, len);
-}
-
-int
-kproc_exec_finish(uint64 rcvid, uint64 ucommit)
-{
-  struct proc *self = myproc();
-  if(!pm_authorized(self) || ucommit == 0)
-    return -1;
-
-  struct proc *target = 0;
-  uint64 gen = 0;
-  if(ipc_resolve_sync_caller(self, rcvid, &target, &gen) != EIPC_OK)
-    return -1;
-
-  struct proc_exec_commit cm;
-  if(copyin(self->pagetable, (char *)&cm, ucommit, sizeof(cm)) < 0)
-    return -1;
-  if(cm.entry >= DEV_DMA_BASE || cm.sp > DEV_DMA_BASE || (cm.sp % 16) != 0)
-    return -1;
-  cm.name[PM_PROC_NAME_MAX - 1] = '\0';
-
-  int woke = 0;
-  lock_proc_pair(self, target);
-  if(target->state == BLOCKED_REPLY &&
-     target->ipc_replier == self &&
-     target->ipc_caller_gen == gen &&
-     target->exec_wip){
-#ifdef ARCH_LOONGARCH
-    target->trapframe->era = cm.entry;
-#else
-    target->trapframe->epc = cm.entry;
-#endif
-    target->trapframe->sp = cm.sp;
-    target->trapframe->a0 = cm.argc;
-    target->trapframe->a1 = cm.argv_sp;
-    target->trapframe->a2 = cm.envp_sp;
-    safestrcpy(target->name, cm.name, sizeof(target->name));
-    target->exec_wip = 0;
-    target->exec_committed = 1;
-    target->ipc_replier = 0;
-    target->ipc_caller_gen = 0;
-    target->ipc_ret = EIPC_OK;
-    target->state = RUNNABLE;
-    woke = 1;
-  }
-  unlock_proc_pair(self, target);
-  if(!woke)
-    return -1;
-
-  wakeup_one_idle_cpu();
-  return 0;
-}
-
-int
-kproc_exec_abort(uint64 rcvid)
-{
-  struct proc *self = myproc();
-  if(!pm_authorized(self))
-    return -1;
-
-  struct proc *target = 0;
-  uint64 gen = 0;
-  if(ipc_resolve_sync_caller(self, rcvid, &target, &gen) != EIPC_OK)
-    return -1;
-
-  int woke = 0;
-  lock_proc_pair(self, target);
-  if(target->state == BLOCKED_REPLY &&
-     target->ipc_replier == self &&
-     target->ipc_caller_gen == gen &&
-     target->exec_wip){
-    __atomic_store_n(&target->killed, 1, __ATOMIC_RELEASE);
-    target->exec_wip = 0;
-    target->ipc_replier = 0;
-    target->ipc_caller_gen = 0;
-    target->ipc_ret = EIPC_INTR;
-    target->state = RUNNABLE;
-    woke = 1;
-  }
-  unlock_proc_pair(self, target);
-  if(!woke)
-    return -1;
-
-  wakeup_one_idle_cpu();
-  return 0;
 }
 
 // Exit the current process. Does not return.
@@ -1332,7 +1347,7 @@ wakeup(void *chan)
 
 // Mark target process killed and wake any interruptible sleep or IPC wait.
 // Protects PID 1 (init) and procd (non-killable user-space TCB), as well as
-// unresumed FROZEN tasks (which must be aborted via PROC_CTL_ABORT_FROZEN).
+// unresumed FROZEN tasks (which must be rolled back via proc_abort).
 int
 kkill(int pid)
 {

@@ -10,7 +10,7 @@
 在完成一等公民 `FROZEN` 预启动装配机制（PR #96）基础上，进一步敲定用户态进程管理服务（`/boot/procd`，`tier = 105`）的两步堆叠 PR 拆分与关键设计边界，并完成第一步（PR-A）落地（见 [微内核架构说明](../../architecture/README.md)）：
 1. **分步演进**：PR-A 先基于 `feat/frozen-proc-assembly` 落地 `/boot/procd`，将进程树、`fork` / `proc_fork_cfg`、磁盘 `exec` / `execve`、`wait`、`kill`、`findpid` 迁入用户态，翻转 `procd(105) -> vfsd(110)` 为严格单向 `VFS_BADGE_PM` + `ipc_acall` 协同，彻底删除内核 `proc_hook_*`、`exec_bind`、`strvec_arena` 与全部 `ipc_kcall*`；后续 PR-B 再将核心服务 CPIO 迁入 `init` 并收口冷任务创建。
 2. **用户态参数打包与消除跨地址空间直读后门**：澄清原版 xv6 `badarg` / `envtest` 向 `exec` 传入野 `argv`/`envp` 指针断言返回 `-1` 系宏内核实现形态遗留惯性，采用 `ulib` 两级参数序列化（`<= 512 B` 栈缓冲零分配快路径 + `sbrk` 回退）配合标准 `ipc_call_grant`，无需新增 `SYS_proc_vm_read` 后门系统调用，并将相关测试升级为“用户态野指针隔离自毁 + 2000 次裸非法 Grant `PM_OP_EXEC` 零泄漏校验”。
-3. **`procd` 独占 `FROZEN` 原子装配与不可杀用户态 TCB**：将所有跨进程内核控制原语统一收紧至 `pm_authorized`（`initproc` 与 `procd`），普通用户进程通过 `proc_fork_cfg` 由 `procd` 原子完成 `FROZEN` 装配，实现非特权用户态零 `pid` 内核系统调用；同时确认 `procd` 与 `init` 共同作为防杀用户态 TCB（`NPROC_SVC` 扩至 `10`），不伪造无后备存储的进程树崩溃重建。
+3. **`procd` 独占 `FROZEN` 原子装配、不可杀用户态 TCB 与正交强类型任务控制原语**：将所有跨进程内核控制原语统一收紧至 `pm_authorized`（`initproc` 与 `procd`），普通用户进程通过 `proc_fork_cfg` 由 `procd` 原子完成 `FROZEN` 装配，实现非特权用户态零 `pid` 内核系统调用；同时确认 `procd` 与 `init` 共同作为防杀用户态 TCB（`NPROC_SVC` 扩至 `10`），不伪造无后备存储的进程树崩溃重建；并彻底移除 `ioctl` 式 `proc_ctl` 复用器及重复调用，与 `ipc_*`/`irq_*`/`dev_*` 统一为去重后的强类型正交系统调用（`proc_resume(pid, opt_commit)`、`proc_abort(pid)`、`proc_kill(pid)`、`proc_free(pid)`、`proc_set_tier(pid, tier)`、`proc_get_tier(pid)`，以及面向受控 `FROZEN` / `exec_wip` 任务的 `proc_vm_alloc(pid, ...)` / `proc_vm_write(pid, ...)`）。
 
 ## Prompt
 
@@ -36,4 +36,20 @@ Side Question: usertests.c 的 pgbug / badarg / copyinstr2 和 envtest.c 会故�
 
 ```text
 继续往下叠
+```
+
+```text
+SYS_proc_ctl 看起来不是有设计 PROC_CTL_ABORT_FROZEN 吗？为什么还有 proc_exec_abort？
+```
+
+```text
+那么你新增的 vm 调用是干嘛的
+```
+
+```text
+proc_ctl 包括？看起来你把所有东西塞了进去，按 flag 处理，为什么剩下的 vm 无关的不塞进去？
+```
+
+```text
+B
 ```

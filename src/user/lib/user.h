@@ -104,21 +104,21 @@ int pmem_free(uint64 va, uint64 npages);
 int devinfo(int dev_id, struct dev_info *out);
 int procdump(void);
 int fork_frozen(uint64 rcvid, int flags);
-int proc_resume(int pid);
+int proc_resume(int pid, const struct proc_exec_commit *commit);
+int proc_abort(int pid);
+int proc_kill(int pid);
+int proc_free(int pid);
 int irq_grant(int pid, int irq);
 int dev_grant(int pid, int dev_id);
 int pm_grant(int pid);
 int pm_bind(int cap, uint64 bit);
 int proc_reap(struct proc_exit_event *out, int max_n);
-int proc_ctl(int pid, int op);
 int proc_set_tier(int pid, int tier);
-int proc_get_tier(void);
+int proc_get_tier(int pid);
 int exec_boot(const char *path, char **argv);
 int proc_vm_reset(uint64 rcvid);
-int proc_vm_alloc(uint64 rcvid, uint64 va, uint64 memsz, uint32 flags);
-int proc_vm_write(uint64 rcvid, uint64 dst_va, const void *src, uint64 len);
-int proc_exec_finish(uint64 rcvid, const struct proc_exec_commit *commit);
-int proc_exec_abort(uint64 rcvid);
+int proc_vm_alloc(int pid, uint64 va, uint64 memsz, uint32 flags);
+int proc_vm_write(int pid, uint64 dst_va, const void *src, uint64 len);
 
 // ulib.c & env.c
 extern char **environ;

@@ -178,9 +178,9 @@ struct proc {
   struct proc *frozen_owner;   // Creator (initproc or procd) while state == FROZEN
   struct proc *dead_next;      // Intrusive link on pm dead_queue (protected by pm_lock)
   int exit_queued;             // 1 while queued on dead_queue awaiting proc_reap
-  int reaped_by_pm;            // 1 after proc_reap until PROC_CTL_FREE releases slot
-  int exec_wip;                // 1 across point_of_no_return VM reset..finish/abort
-  int exec_committed;          // 1 when woken by proc_exec_finish (skip a0/reply write)
+  int reaped_by_pm;            // 1 after proc_reap until proc_free releases slot
+  int exec_wip;                // 1 across point_of_no_return VM reset..resume/abort
+  int exec_committed;          // 1 when woken by proc_resume(commit) (skip a0/reply write)
 
   // Per-process address-space lock serializing live user pagetable, sz,
   // devmaps[], and pmem_maps[] mutations/faults against cross-process copies.

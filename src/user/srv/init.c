@@ -232,8 +232,8 @@ sleep_and_reap(int ticks)
     return;
   }
   if(pm_register_svc(timer_pid, PROC_TIER_FREE) < 0 ||
-     proc_resume(timer_pid) < 0){
-    (void)proc_ctl(timer_pid, PROC_CTL_ABORT_FROZEN);
+     proc_resume(timer_pid, 0) < 0){
+    (void)proc_abort(timer_pid);
     pause(ticks);
     return;
   }
@@ -342,25 +342,25 @@ spawn_service(const char *path, const char *name, int tier,
      (grant_pm && pm_grant(pid) < 0) ||
      (grant_dev > 0 && dev_grant(pid, grant_dev) < 0) ||
      (grant_irq > 0 && irq_grant(pid, grant_irq) < 0)){
-    (void)proc_ctl(pid, PROC_CTL_ABORT_FROZEN);
+    (void)proc_abort(pid);
     return -1;
   }
 
   for(int i = 0; i < ncaps; i++){
     if(ipc_cap_grant(0, pid, caps[i].src_cap, caps[i].rights,
                      caps[i].badge, caps[i].name) < 0){
-      (void)proc_ctl(pid, PROC_CTL_ABORT_FROZEN);
+      (void)proc_abort(pid);
       return -1;
     }
   }
 
   if(!grant_pm && pm_register_svc(pid, tier) < 0){
-    (void)proc_ctl(pid, PROC_CTL_ABORT_FROZEN);
+    (void)proc_abort(pid);
     return -1;
   }
 
-  if(proc_resume(pid) < 0){
-    (void)proc_ctl(pid, PROC_CTL_ABORT_FROZEN);
+  if(proc_resume(pid, 0) < 0){
+    (void)proc_abort(pid);
     return -1;
   }
   return pid;

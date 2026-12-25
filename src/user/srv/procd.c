@@ -353,10 +353,10 @@ pm_submit_vfs_exit_proc(struct pm_proc *pp)
   if(rc == EIPC_DEAD){
     // vfsd is down (its old FD tables are already gone); finalize slot release.
     if(pp->aborted_frozen){
-      (void)proc_ctl(pp->pid, PROC_CTL_ABORT_FROZEN);
+      (void)proc_abort(pp->pid);
       memset(pp, 0, sizeof(*pp));
     } else {
-      (void)proc_ctl(pp->pid, PROC_CTL_FREE);
+      (void)proc_free(pp->pid);
       pp->state = PM_P_ZOMBIE;
       pm_try_wake_waiter(pp->ppid);
     }
@@ -428,7 +428,7 @@ pm_begin_exit(struct pm_proc *pp, int xstate)
     pm_try_wake_waiter(1);
 
   if(pp->is_svc){
-    (void)proc_ctl(pp->pid, PROC_CTL_FREE);
+    (void)proc_free(pp->pid);
     pp->state = PM_P_ZOMBIE;
     pm_try_wake_waiter(pp->ppid);
     return;
@@ -450,7 +450,7 @@ procd_drain_exits(void)
       int xstate = evs[i].xstate;
       struct pm_proc *pp = find_pm_proc(pid);
       if(pp == 0){
-        (void)proc_ctl(pid, PROC_CTL_FREE);
+        (void)proc_free(pid);
         continue;
       }
 
@@ -513,10 +513,10 @@ exec_finalize_sess(struct pm_exec_sess *s, int ok)
     struct pm_proc *pp = find_pm_proc(pid);
     if(pp != 0)
       pm_strcopy(pp->name, commit.name, NPROCNAME);
-    if(proc_exec_finish(rcvid, &commit) < 0)
-      (void)proc_exec_abort(rcvid);
+    if(proc_resume(pid, &commit) < 0)
+      (void)proc_abort(pid);
   } else if(past_ponr){
-    (void)proc_exec_abort(rcvid);
+    (void)proc_abort(pid);
   } else if(!aborted){
     pm_reply_status(rcvid, -1, 0);
   }
@@ -718,7 +718,7 @@ exec_build_and_write_stack(struct pm_exec_sess *s)
   memmove(pm_stack_scratch + (sp - stack_base), ustack, (int)arg_bytes);
   uint64 argv_sp = sp;
 
-  if(proc_vm_write(s->rcvid, sp, pm_stack_scratch + (sp - stack_base),
+  if(proc_vm_write(s->pid, sp, pm_stack_scratch + (sp - stack_base),
                    stack_top - sp) < 0)
     return -1;
 
@@ -753,7 +753,7 @@ exec_pump_segments(struct pm_exec_sess *s, int idx)
       uint64 avail = (uint64)s->init_len - (ph->off + s->seg_off);
       uint64 rem = ph->filesz - s->seg_off;
       uint64 copy_n = (rem < avail) ? rem : avail;
-      if(proc_vm_write(s->rcvid, ph->vaddr + s->seg_off,
+      if(proc_vm_write(s->pid, ph->vaddr + s->seg_off,
                        s->stage + (ph->off + s->seg_off), copy_n) < 0){
         exec_begin_close(s, idx, 0);
         return;
@@ -832,13 +832,13 @@ exec_enter_ponr(struct pm_exec_sess *s, int idx)
       vmf |= PROC_VM_PROT_WRITE;
     if(ph->flags & ELF_PROG_FLAG_EXEC)
       vmf |= PROC_VM_PROT_EXEC;
-    if(proc_vm_alloc(s->rcvid, ph->vaddr, ph->memsz, vmf) < 0){
+    if(proc_vm_alloc(s->pid, ph->vaddr, ph->memsz, vmf) < 0){
       exec_begin_close(s, idx, 0);
       return;
     }
   }
 
-  if(proc_vm_alloc(s->rcvid, stack_guard_va, stack_bytes,
+  if(proc_vm_alloc(s->pid, stack_guard_va, stack_bytes,
                    PROC_VM_PROT_READ | PROC_VM_PROT_WRITE | PROC_VM_MAP_GUARD) < 0){
     exec_begin_close(s, idx, 0);
     return;
@@ -953,7 +953,7 @@ on_exec_async_done(int idx, const struct ipc_async_done *done)
     }
     uint32 got = (uint32)done->reply.status;
     struct proghdr *ph = &s->phs[s->cur_ph];
-    if(proc_vm_write(s->rcvid, ph->vaddr + s->seg_off,
+    if(proc_vm_write(s->pid, ph->vaddr + s->seg_off,
                      s->stage, got) < 0){
       exec_begin_close(s, idx, 0);
       return;
@@ -1005,7 +1005,7 @@ pm_pump_async_completions(void)
         int parent_ok = (parent != 0 && parent->state == PM_P_LIVE &&
                          !parent->exit_pending);
 
-        if(child != 0 && parent_ok && vfs_ok && proc_resume(cur.cpid) == 0){
+        if(child != 0 && parent_ok && vfs_ok && proc_resume(cur.cpid, 0) == 0){
           child->state = PM_P_LIVE;
           (void)pm_reply_direct(cur.rcvid, cur.cpid, 0);
         } else {
@@ -1017,11 +1017,11 @@ pm_pump_async_completions(void)
               child->exit_vfs_sent = 0;
               (void)pm_submit_vfs_exit_proc(child);
             } else {
-              (void)proc_ctl(cur.cpid, PROC_CTL_ABORT_FROZEN);
+              (void)proc_abort(cur.cpid);
               memset(child, 0, sizeof(*child));
             }
           } else {
-            (void)proc_ctl(cur.cpid, PROC_CTL_ABORT_FROZEN);
+            (void)proc_abort(cur.cpid);
           }
           if(parent_ok)
             (void)pm_reply_direct(cur.rcvid, -1, 0);
@@ -1031,10 +1031,10 @@ pm_pump_async_completions(void)
         struct pm_proc *pp = find_pm_proc(cur.cpid);
         if(pp != 0 && pp->state == PM_P_EXITING_VFS){
           if(pp->aborted_frozen){
-            (void)proc_ctl(pp->pid, PROC_CTL_ABORT_FROZEN);
+            (void)proc_abort(pp->pid);
             memset(pp, 0, sizeof(*pp));
           } else {
-            (void)proc_ctl(pp->pid, PROC_CTL_FREE);
+            (void)proc_free(pp->pid);
             pp->state = PM_P_ZOMBIE;
             pm_try_wake_waiter(pp->ppid);
           }
@@ -1127,7 +1127,7 @@ handle_fork(const struct ipc_request_msg *req)
   }
 
   if(tier > PROC_TIER_FREE && proc_set_tier(cpid, tier) < 0){
-    (void)proc_ctl(cpid, PROC_CTL_ABORT_FROZEN);
+    (void)proc_abort(cpid);
     pm_async_free(a);
     memset(child, 0, sizeof(*child));
     return -1;
@@ -1139,7 +1139,7 @@ handle_fork(const struct ipc_request_msg *req)
     if(ipc_cap_grant(req->rcvid, cpid, fork_specs_scratch[i].src_cap,
                      fork_specs_scratch[i].rights,
                      fork_specs_scratch[i].badge, cname) < 0){
-      (void)proc_ctl(cpid, PROC_CTL_ABORT_FROZEN);
+      (void)proc_abort(cpid);
       pm_async_free(a);
       memset(child, 0, sizeof(*child));
       return -1;
@@ -1168,12 +1168,12 @@ handle_fork(const struct ipc_request_msg *req)
 
   pm_async_free(a);
   if(rc == EIPC_DEAD){
-    if(proc_resume(cpid) == 0){
+    if(proc_resume(cpid, 0) == 0){
       child->state = PM_P_LIVE;
       return cpid;
     }
   }
-  (void)proc_ctl(cpid, PROC_CTL_ABORT_FROZEN);
+  (void)proc_abort(cpid);
   memset(child, 0, sizeof(*child));
   if(rc == EIPC_BUSY && pm_park_req(req) == 0)
     return PM_DEFERRED;
@@ -1300,9 +1300,9 @@ handle_wait(const struct ipc_request_msg *req, uint64 *d0_out)
 
     if(c->state == PM_P_LIVE){
       if(ptier < 0)
-        ptier = proc_ctl(parent->pid, PROC_CTL_GET_TIER);
+        ptier = proc_get_tier(parent->pid);
       if(ptier > PROC_TIER_FREE){
-        int ctier = proc_ctl(c->pid, PROC_CTL_GET_TIER);
+        int ctier = proc_get_tier(c->pid);
         if(ctier >= 0 && ctier < ptier)
           upward_live = 1;
       }
@@ -1325,7 +1325,7 @@ handle_kill(const struct ipc_request_msg *req)
   int target_pid = (int)req->data[0];
   if(target_pid <= 1 || target_pid == pm_self_pid)
     return -1;
-  return proc_ctl(target_pid, PROC_CTL_KILL);
+  return proc_kill(target_pid);
 }
 
 static int

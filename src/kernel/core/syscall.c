@@ -113,8 +113,10 @@ extern uint64 sys_dev_grant(void);
 extern uint64 sys_pmem_alloc(void);
 extern uint64 sys_pmem_free(void);
 extern uint64 sys_proc_reap(void);
-extern uint64 sys_proc_ctl(void);
+extern uint64 sys_proc_kill(void);
+extern uint64 sys_proc_free(void);
 extern uint64 sys_proc_resume(void);
+extern uint64 sys_proc_abort(void);
 extern uint64 sys_ipc_cap_grant(void);
 extern uint64 sys_proc_set_tier(void);
 extern uint64 sys_proc_get_tier(void);
@@ -127,8 +129,6 @@ extern uint64 sys_ipc_areap(void);
 extern uint64 sys_proc_vm_reset(void);
 extern uint64 sys_proc_vm_alloc(void);
 extern uint64 sys_proc_vm_write(void);
-extern uint64 sys_proc_exec_finish(void);
-extern uint64 sys_proc_exec_abort(void);
 
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
@@ -166,8 +166,10 @@ static uint64 (*syscalls[])(void) = {
 [SYS_pmem_alloc]         sys_pmem_alloc,
 [SYS_pmem_free]          sys_pmem_free,
 [SYS_proc_reap]          sys_proc_reap,
-[SYS_proc_ctl]           sys_proc_ctl,
+[SYS_proc_kill]          sys_proc_kill,
+[SYS_proc_free]          sys_proc_free,
 [SYS_proc_resume]        sys_proc_resume,
+[SYS_proc_abort]         sys_proc_abort,
 [SYS_ipc_cap_grant]      sys_ipc_cap_grant,
 [SYS_proc_set_tier]      sys_proc_set_tier,
 [SYS_proc_get_tier]      sys_proc_get_tier,
@@ -180,8 +182,6 @@ static uint64 (*syscalls[])(void) = {
 [SYS_proc_vm_reset]      sys_proc_vm_reset,
 [SYS_proc_vm_alloc]      sys_proc_vm_alloc,
 [SYS_proc_vm_write]      sys_proc_vm_write,
-[SYS_proc_exec_finish]   sys_proc_exec_finish,
-[SYS_proc_exec_abort]    sys_proc_exec_abort,
 };
 
 void

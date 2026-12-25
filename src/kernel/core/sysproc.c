@@ -111,8 +111,34 @@ uint64
 sys_proc_resume(void)
 {
   int pid;
+  uint64 ucommit;
   argint(0, &pid);
-  return (uint64)kproc_resume(pid);
+  argaddr(1, &ucommit);
+  return (uint64)kproc_resume(pid, ucommit);
+}
+
+uint64
+sys_proc_abort(void)
+{
+  int pid;
+  argint(0, &pid);
+  return (uint64)kproc_abort(pid);
+}
+
+uint64
+sys_proc_kill(void)
+{
+  int pid;
+  argint(0, &pid);
+  return (uint64)kproc_kill(pid);
+}
+
+uint64
+sys_proc_free(void)
+{
+  int pid;
+  argint(0, &pid);
+  return (uint64)kproc_free(pid);
 }
 
 uint64
@@ -155,15 +181,6 @@ sys_proc_reap(void)
 }
 
 uint64
-sys_proc_ctl(void)
-{
-  int pid, op;
-  argint(0, &pid);
-  argint(1, &op);
-  return (uint64)kproc_ctl(pid, op);
-}
-
-uint64
 sys_proc_set_tier(void)
 {
   int pid, tier;
@@ -175,7 +192,9 @@ sys_proc_set_tier(void)
 uint64
 sys_proc_get_tier(void)
 {
-  return (uint64)kproc_get_tier();
+  int pid;
+  argint(0, &pid);
+  return (uint64)kproc_get_tier(pid);
 }
 
 uint64
@@ -189,41 +208,25 @@ sys_proc_vm_reset(void)
 uint64
 sys_proc_vm_alloc(void)
 {
-  uint64 rcvid, va, memsz;
-  int flags;
-  argaddr(0, &rcvid);
+  int pid, flags;
+  uint64 va, memsz;
+  argint(0, &pid);
   argaddr(1, &va);
   argaddr(2, &memsz);
   argint(3, &flags);
-  return (uint64)kproc_vm_alloc(rcvid, va, memsz, (uint32)flags);
+  return (uint64)kproc_vm_alloc(pid, va, memsz, (uint32)flags);
 }
 
 uint64
 sys_proc_vm_write(void)
 {
-  uint64 rcvid, dst_va, src_va, len;
-  argaddr(0, &rcvid);
+  int pid;
+  uint64 dst_va, src_va, len;
+  argint(0, &pid);
   argaddr(1, &dst_va);
   argaddr(2, &src_va);
   argaddr(3, &len);
-  return (uint64)kproc_vm_write(rcvid, dst_va, src_va, len);
-}
-
-uint64
-sys_proc_exec_finish(void)
-{
-  uint64 rcvid, ucommit;
-  argaddr(0, &rcvid);
-  argaddr(1, &ucommit);
-  return (uint64)kproc_exec_finish(rcvid, ucommit);
-}
-
-uint64
-sys_proc_exec_abort(void)
-{
-  uint64 rcvid;
-  argaddr(0, &rcvid);
-  return (uint64)kproc_exec_abort(rcvid);
+  return (uint64)kproc_vm_write(pid, dst_va, src_va, len);
 }
 
 #define BOOT_ARGBUF_SZ 256

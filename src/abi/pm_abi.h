@@ -31,12 +31,6 @@
 #define PM_OP_REGISTER_SVC    7
 #define PM_OP_PUBLISH_SVC     8
 
-// Privileged kernel task control operations (SYS_proc_ctl)
-#define PROC_CTL_KILL         1
-#define PROC_CTL_FREE         2
-#define PROC_CTL_ABORT_FROZEN 3
-#define PROC_CTL_GET_TIER     4
-
 // Architecture-neutral user VM mapping flags (SYS_proc_vm_alloc)
 #define PROC_VM_PROT_READ     (1U << 0)
 #define PROC_VM_PROT_WRITE    (1U << 1)
@@ -68,7 +62,7 @@ struct proc_exit_event {
   int xstate;
 };
 
-// Initial execution state committed by procd via SYS_proc_exec_finish
+// Initial execution state committed via SYS_proc_resume
 struct proc_exec_commit {
   uint64 entry;
   uint64 sp;

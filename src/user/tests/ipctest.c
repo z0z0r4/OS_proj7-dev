@@ -1421,9 +1421,13 @@ test_frozen_ipc_cap_grant_and_abort(void)
   // Direct privileged task/PM kernel primitives must be rejected for user apps.
   ASSERT_EQ(fork_frozen(0, 0), -1, "unprivileged direct fork_frozen rejected");
   ASSERT_EQ(fork_frozen(0, FORK_SVC), -1, "unprivileged direct FORK_SVC rejected");
-  ASSERT_EQ(proc_resume(1), -1, "unprivileged proc_resume rejected");
+  ASSERT_EQ(proc_resume(1, 0), -1, "unprivileged proc_resume rejected");
+  ASSERT_EQ(proc_abort(1), -1, "unprivileged proc_abort rejected");
+  ASSERT_EQ(proc_kill(1), -1, "unprivileged proc_kill rejected");
+  ASSERT_EQ(proc_free(1), -1, "unprivileged proc_free rejected");
   ASSERT_EQ(pm_grant(getpid()), -1, "unprivileged pm_grant rejected");
-  ASSERT_EQ(proc_ctl(getpid(), PROC_CTL_GET_TIER), -1, "unprivileged proc_ctl rejected");
+  ASSERT_EQ(proc_get_tier(1), -1, "unprivileged remote proc_get_tier rejected");
+  ASSERT_EQ(proc_get_tier(-1), -1, "negative pid proc_get_tier rejected");
 
   ASSERT_EQ(proc_fork_cfg(FORK_SVC, 0, 0, 0), -1, "proc_fork_cfg FORK_SVC rejected");
   ASSERT_EQ(proc_fork_cfg(0x40, 0, 0, 0), -1, "proc_fork_cfg unknown flag rejected");
@@ -1673,7 +1677,8 @@ test_ipc_topology_tier_truncation(void)
 
   // Ordinary user processes start untiered (PROC_TIER_FREE == 0) and are
   // restricted to write-once assignment within [1, PROC_TIER_USER_MAX] (1..99).
-  ASSERT_EQ(proc_get_tier(), PROC_TIER_FREE, "user process default tier == 0");
+  ASSERT_EQ(proc_get_tier(0), PROC_TIER_FREE, "user process default tier == 0");
+  ASSERT_EQ(proc_get_tier(getpid()), PROC_TIER_FREE, "user process getpid() tier == 0");
 
   // Untiered self-call on an endpoint owned by the caller must fail with
   // EIPC_BUSY instead of blocking forever on its own receive queue.
@@ -1738,7 +1743,7 @@ test_ipc_topology_tier_truncation(void)
   struct cap_grant_spec sib_spec = { sib_ep, CAP_R, 0 };
   int sib_r = -1;
   if(fork_with_caps_tiered(&sib_spec, 1, &sib_r, 15) == 0){
-    TOPO_CHECK(proc_get_tier() == 15, 10);
+    TOPO_CHECK(proc_get_tier(0) == 15, 10);
     // Write-once: neither same-tier, raising, nor lowering is allowed once set!
     TOPO_CHECK(proc_set_tier(0, 15) == -1, 11);
     TOPO_CHECK(proc_set_tier(0, 20) == -1, 12);
@@ -1761,7 +1766,7 @@ test_ipc_topology_tier_truncation(void)
   };
   int leaf_slots[5];
   if(fork_with_caps_tiered(leaf_specs, 5, leaf_slots, 25) == 0){
-    TOPO_CHECK(proc_get_tier() == 25, 20);
+    TOPO_CHECK(proc_get_tier(0) == 25, 20);
     TOPO_CHECK(proc_set_tier(0, 25) == -1, 21);
     TOPO_CHECK(proc_set_tier(0, 30) == -1, 22);
     TOPO_CHECK(proc_set_tier(0, 15) == -1, 23);
@@ -1807,7 +1812,7 @@ test_ipc_topology_tier_truncation(void)
   };
   int mid_slots[5];
   if(fork_with_caps_tiered(mid_specs, 5, mid_slots, 15) == 0){
-    TOPO_CHECK(proc_get_tier() == 15, 40);
+    TOPO_CHECK(proc_get_tier(0) == 15, 40);
 
     struct ipc_request_msg mreq, dreq;
     struct ipc_reply_msg drep, mrep;
@@ -1883,7 +1888,7 @@ test_ipc_topology_tier_truncation(void)
   int bg_pid = proc_fork_cfg(0, PROC_TIER_USER_MAX, 0, 0);
   ASSERT_EQ(bg_pid >= 0, 1, "proc_fork_cfg boot_gate child");
   if(bg_pid == 0){
-    TOPO_CHECK(proc_get_tier() == PROC_TIER_USER_MAX, 59);
+    TOPO_CHECK(proc_get_tier(0) == PROC_TIER_USER_MAX, 59);
     TOPO_CHECK(proc_set_tier(0, PROC_TIER_USER_MAX) == -1, 60);
     // Write-once: child already at tier 99 cannot spawn grandchild with a new tier arg!
     TOPO_CHECK(proc_fork_cfg(0, 50, 0, 0) == -1, 60);
@@ -1895,7 +1900,7 @@ test_ipc_topology_tier_truncation(void)
   int p1 = fork();
   ASSERT_EQ(p1 >= 0, 1, "fork user ceiling & upward-wait probe");
   if(p1 == 0){
-    TOPO_CHECK(proc_get_tier() == PROC_TIER_FREE, 61);
+    TOPO_CHECK(proc_get_tier(0) == PROC_TIER_FREE, 61);
     // Fork an untiered live child (tier 0) BEFORE locking p1 itself to tier 99!
     int p_up = fork();
     TOPO_CHECK(p_up >= 0, 62);
@@ -1905,7 +1910,7 @@ test_ipc_topology_tier_truncation(void)
     }
 
     TOPO_CHECK(proc_set_tier(0, PROC_TIER_USER_MAX) == 0, 63);
-    TOPO_CHECK(proc_get_tier() == PROC_TIER_USER_MAX, 64);
+    TOPO_CHECK(proc_get_tier(0) == PROC_TIER_USER_MAX, 64);
     // Write-once: cannot re-set or alter after locking!
     TOPO_CHECK(proc_set_tier(0, PROC_TIER_USER_MAX) == -1, 65);
     TOPO_CHECK(proc_set_tier(0, 50) == -1, 66);
@@ -1925,7 +1930,7 @@ test_ipc_topology_tier_truncation(void)
     int p2 = fork();
     TOPO_CHECK(p2 >= 0, 69);
     if(p2 == 0){
-      TOPO_CHECK(proc_get_tier() == PROC_TIER_USER_MAX, 70);
+      TOPO_CHECK(proc_get_tier(0) == PROC_TIER_USER_MAX, 70);
       TOPO_CHECK(proc_set_tier(0, PROC_TIER_USER_MAX) == -1, 71);
       TOPO_CHECK(proc_set_tier(0, 10) == -1, 72);
       close(1);
@@ -1964,7 +1969,7 @@ test_ipc_topology_tier_truncation(void)
     memset(&hrep, 0, sizeof(hrep));
     hreq.tag = 0x42;
     TOPO_CHECK(ipc_call(inv_cli, &hreq, &hrep) == EIPC_OK && hrep.status == 7, 76);
-    TOPO_CHECK(proc_get_tier() == PROC_TIER_FREE, 77);
+    TOPO_CHECK(proc_get_tier(0) == PROC_TIER_FREE, 77);
     ipc_close(inv_cli);
     exit(0);
   }
