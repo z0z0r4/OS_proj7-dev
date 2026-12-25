@@ -16,6 +16,10 @@
 #define PROC_TIER_SVC_MIN 100              // min topology tier reserved for init-supervised services
 #define PROC_TIER_MAX     255              // maximum process dependency topology tier
 
+// fork_frozen() creation flags
+#define FORK_SVC        (1 << 0)           // init-only: allocate from reserved service pool
+#define FORK_CLEAN_CAPS (1 << 1)           // start child with empty IPC capability table
+
 // Microkernel IPC, IRQ, device-mapping, and boot-archive limits
 #define NOIPC          16                  // max IPC capabilities per process
 #define NCAPNAME       32                  // max IPC capability name length (including NUL)

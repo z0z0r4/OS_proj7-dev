@@ -581,19 +581,6 @@ ep_drain_compq_locked(struct ipc_endpoint *ep)
     wakeup_n_idle_cpus(woke);
 }
 
-// Clear an inverted BLOCKED_REPLY tracking mark when caller leaves BLOCKED_REPLY.
-// Caller must hold caller->lock.
-static void
-clear_inverted_wait_locked(struct proc *caller)
-{
-  if(caller->ipc_inverted_wait){
-    struct proc *replier = caller->ipc_replier;
-    caller->ipc_inverted_wait = 0;
-    if(replier != 0)
-      __atomic_fetch_sub(&replier->ipc_inverted_waiters, 1, __ATOMIC_ACQ_REL);
-  }
-}
-
 // Cancel one specific pending caller identified by rcvid on server srv.
 static void
 cancel_reply_rcvid(struct proc *srv, uint64 rcvid, int err)
@@ -632,7 +619,6 @@ cancel_reply_rcvid(struct proc *srv, uint64 rcvid, int err)
   if(caller->state == BLOCKED_REPLY &&
      caller->ipc_replier == srv &&
      caller->ipc_caller_gen == gen){
-    clear_inverted_wait_locked(caller);
     caller->ipc_replier = 0;
     caller->ipc_caller_gen = 0;
     caller->ipc_ret = err;
@@ -657,7 +643,6 @@ cancel_all_pending_callers(struct proc *srv, int err)
       continue;
     lock_two_procs(srv, caller);
     if(caller->state == BLOCKED_REPLY && caller->ipc_replier == srv){
-      clear_inverted_wait_locked(caller);
       caller->ipc_replier = 0;
       caller->ipc_caller_gen = 0;
       caller->ipc_ret = err;
@@ -897,8 +882,6 @@ ipc_ep_notify(struct ipc_endpoint *ep, uint64 ep_gen, uint64 bits)
 }
 
 // Enforce strict process-bound DAG dependency topology order on blocking IPC:
-// - A parent holding a newly tiered child in BLOCKED_REPLY (inverted edge) has
-//   out-degree 0 until it replies, preventing N-hop cycles.
 // - Untiered processes (topo_tier == PROC_TIER_FREE) may freely communicate among
 //   themselves and call down into tiered services.
 // - Tiered processes (topo_tier > PROC_TIER_FREE) may ONLY block on strictly
@@ -908,8 +891,6 @@ ipc_ep_notify(struct ipc_endpoint *ep, uint64 ep_gen, uint64 bits)
 static int
 ipc_check_topo_locked(struct proc *self, struct ipc_endpoint *ep)
 {
-  if(__atomic_load_n(&self->ipc_inverted_waiters, __ATOMIC_ACQUIRE) > 0)
-    return EIPC_TOPO;
   int caller_tier = __atomic_load_n(&self->topo_tier, __ATOMIC_RELAXED);
   if(caller_tier == PROC_TIER_FREE)
     return EIPC_OK;
@@ -988,7 +969,6 @@ ipc_kcall_grant_common(struct ipc_endpoint *ep, uint64 ep_gen, uint64 badge,
       self_proc->ipc_kgrant = 0;
     }
     self_proc->ipc_nonintr = 1;
-    self_proc->ipc_cap_grant_rem = 0;
 
     srv_proc->ipc_buf = self_proc->ipc_buf;
     srv_proc->ipc_buf.rcvid = rcvid;
@@ -1028,7 +1008,6 @@ ipc_kcall_grant_common(struct ipc_endpoint *ep, uint64 ep_gen, uint64 badge,
     self_proc->ipc_kgrant = 0;
   }
   self_proc->ipc_nonintr = 1;
-  self_proc->ipc_cap_grant_rem = 0;
   self_proc->ipc_need_reply = 1;
   self_proc->ipc_wait_ep = ep;
   self_proc->ipc_wait_gen = ep_gen;
@@ -1151,9 +1130,6 @@ ipc_proc_init(struct proc *p)
   p->ipc_ngrants = 0;
   p->ipc_kgrant = 0;
   p->ipc_grant_in_use = 0;
-  p->ipc_cap_grant_rem = 0;
-  p->ipc_inverted_wait = 0;
-  __atomic_store_n(&p->ipc_inverted_waiters, 0, __ATOMIC_RELEASE);
   proc_sq_nodes[p->slot].next = 0;
   proc_sq_nodes[p->slot].is_async = 0;
   proc_sq_nodes[p->slot].obj = p;
@@ -1163,10 +1139,13 @@ ipc_proc_init(struct proc *p)
 }
 
 void
-ipc_proc_fork(struct proc *parent, struct proc *child)
+ipc_proc_fork(struct proc *parent, struct proc *child, int copy_caps)
 {
   int ptier = __atomic_load_n(&parent->topo_tier, __ATOMIC_ACQUIRE);
   __atomic_store_n(&child->topo_tier, ptier, __ATOMIC_RELEASE);
+
+  if(!copy_caps)
+    return;
 
   for(int i = 0; i < NOIPC; i++){
     if(!parent->ipc_caps[i].used)
@@ -1174,7 +1153,7 @@ ipc_proc_fork(struct proc *parent, struct proc *child)
     uint32 rights = parent->ipc_caps[i].rights;
     // Only pure data-plane producer capabilities (CAP_W / CAP_N) inherit across
     // fork(). CAP_R (unique receiver identity) and CAP_GRANT_* (control-plane
-    // authorities) are non-inheritable and must be delegated via ipc_grant_cap().
+    // authorities) are non-inheritable and must be delegated via ipc_cap_grant().
     if((rights & (CAP_R | CAP_GRANT_R | CAP_GRANT_W)) != 0)
       continue;
 
@@ -1411,7 +1390,6 @@ ipc_proc_kill(struct proc *p, int pid)
 
       lock_two_procs(p, srv);
       if(p->pid == pid && !p->ipc_nonintr && p->state == BLOCKED_REPLY && p->ipc_replier == srv){
-        clear_inverted_wait_locked(p);
         p->ipc_replier = 0;
         p->ipc_caller_gen = 0;
         p->ipc_ret = EIPC_INTR;
@@ -1441,11 +1419,10 @@ drain_and_clear_grants_locked(struct proc *self)
   }
   self->ipc_ngrants = 0;
   self->ipc_kgrant = 0;
-  self->ipc_cap_grant_rem = 0;
   memset(self->ipc_grants, 0, sizeof(self->ipc_grants));
 }
 
-// Core send / call / call_caps / call_grant implementation.
+// Core send / call / call_grant implementation.
 static int
 ipc_copyin_req_and_grants(struct proc *self, uint64 badge,
                           uint64 ureq, uint64 ugrants, int ngrants,
@@ -1496,11 +1473,9 @@ ipc_copyin_req_and_grants(struct proc *self, uint64 badge,
 static int
 do_ipc_send(struct proc *self, struct ipc_endpoint *ep, uint64 badge,
             uint64 ureq_addr, int is_call, uint64 uresp_addr,
-            uint64 ugrants_addr, int ngrants, int max_caps)
+            uint64 ugrants_addr, int ngrants)
 {
-  if(max_caps < 0 || max_caps > NOIPC)
-    return EIPC_INVAL;
-  if(!is_call && (ngrants > 0 || max_caps > 0))
+  if(!is_call && ngrants > 0)
     return EIPC_INVAL;
 
   int rc = ipc_copyin_req_and_grants(self, badge, ureq_addr, ugrants_addr,
@@ -1554,7 +1529,6 @@ do_ipc_send(struct proc *self, struct ipc_endpoint *ep, uint64 badge,
     uint64 rcvid = bind_reply_caller_locked(srv, self);
     self->ipc_ngrants = ngrants;
     self->ipc_kgrant = 0;
-    self->ipc_cap_grant_rem = max_caps;
 
     srv->ipc_buf = self->ipc_buf;
     srv->ipc_buf.rcvid = rcvid;
@@ -1597,7 +1571,6 @@ do_ipc_send(struct proc *self, struct ipc_endpoint *ep, uint64 badge,
   if(is_call){
     self->ipc_ngrants = ngrants;
     self->ipc_kgrant = 0;
-    self->ipc_cap_grant_rem = max_caps;
   }
   self->ipc_need_reply = is_call;
   self->ipc_wait_ep = ep;
@@ -1856,7 +1829,6 @@ do_ipc_reply_inner(struct proc *self, uint64 rcvid, uint64 ureply_addr,
   if(caller->state == BLOCKED_REPLY &&
      caller->ipc_replier == self &&
      caller->ipc_caller_gen == gen){
-    clear_inverted_wait_locked(caller);
     caller->ipc_reply_buf = kreply;
     caller->ipc_ret = EIPC_OK;
     caller->ipc_replier = 0;
@@ -2118,7 +2090,7 @@ sys_ipc_send(void)
   if(rc < 0)
     return rc;
 
-  return do_ipc_send(p, ep, badge, umsg, 0, 0, 0, 0, 0);
+  return do_ipc_send(p, ep, badge, umsg, 0, 0, 0, 0);
 }
 
 uint64
@@ -2160,32 +2132,7 @@ sys_ipc_call(void)
   if(rc < 0)
     return rc;
 
-  return do_ipc_send(p, ep, badge, ureq, 1, uresp, 0, 0, 0);
-}
-
-uint64
-sys_ipc_call_caps(void)
-{
-  int cap, max_caps;
-  uint64 ureq, uresp;
-  argint(0, &cap);
-  argaddr(1, &ureq);
-  argaddr(2, &uresp);
-  argint(3, &max_caps);
-
-  if(ureq == 0 || uresp == 0)
-    return EIPC_INVAL;
-  if(max_caps < 0 || max_caps > NOIPC)
-    return EIPC_INVAL;
-
-  struct proc *p = myproc();
-  struct ipc_endpoint *ep = 0;
-  uint64 badge = 0;
-  int rc = lookup_cap(p, cap, CAP_W, &ep, &badge);
-  if(rc < 0)
-    return rc;
-
-  return do_ipc_send(p, ep, badge, ureq, 1, uresp, 0, 0, max_caps);
+  return do_ipc_send(p, ep, badge, ureq, 1, uresp, 0, 0);
 }
 
 uint64
@@ -2213,7 +2160,7 @@ sys_ipc_call_grant(void)
   if(rc < 0)
     return rc;
 
-  return do_ipc_send(p, ep, badge, ureq, 1, uresp, ugrants, ngrants, 0);
+  return do_ipc_send(p, ep, badge, ureq, 1, uresp, ugrants, ngrants);
 }
 
 static int
@@ -2343,17 +2290,25 @@ sys_ipc_grant_copy(void)
   return do_ipc_grant_copy(myproc(), rcvid, gslot, dir, offset, srv_va, len);
 }
 
-// Mint a derived capability directly into a BLOCKED_REPLY caller identified by rcvid.
-// Returns the installed capability slot index in caller, or a negative EIPC_* error.
-// Because caller is proven BLOCKED_REPLY under lock_two_procs(self, caller), caller
-// cannot run or mutate its capability table concurrently, and self never needs to hold
+// Mint a derived capability directly into a FROZEN direct child process
+// identified by pid, optionally labelling the installed slot with `uname`.
+// Returns the installed capability slot index in child, or a negative EIPC_* error.
+// Because child is proven FROZEN under lock_two_procs(self, child), child cannot
+// run or mutate its capability table concurrently, and self never needs to hold
 // the minted rights (e.g., CAP_R) in its own capability table.
 static int
-do_ipc_grant_cap(struct proc *self, uint64 rcvid, int src_cap,
-                 uint32 new_rights, uint64 badge)
+do_ipc_cap_grant(struct proc *self, int pid, int src_cap,
+                 uint32 new_rights, uint64 badge, uint64 uname)
 {
-  if(rcvid == 0)
+  if(pid <= 0)
     return EIPC_INVAL;
+
+  char kname[NCAPNAME];
+  memset(kname, 0, sizeof(kname));
+  if(uname != 0){
+    if(copyinstr(self->pagetable, kname, uname, sizeof(kname)) < 0)
+      return EIPC_INVAL;
+  }
 
   struct ipc_endpoint *ep = 0;
   uint64 src_badge = 0;
@@ -2365,75 +2320,80 @@ do_ipc_grant_cap(struct proc *self, uint64 rcvid, int src_cap,
   if(rc < 0)
     return rc;
 
-  int is_async = 0;
-  struct proc *caller = 0;
-  uint64 gen = 0;
-  rc = decode_rcvid(rcvid, &is_async, &caller, 0, &gen);
-  if(rc != EIPC_OK)
-    return rc;
-  if(is_async)
-    return EIPC_INVAL;
-  if(caller == self)
-    return EIPC_DEAD;
+  struct proc *child = proc_find_frozen_child(self, pid);
+  if(child == 0 || child == self)
+    return EIPC_PERM;
 
-  // Preserve IPC lock ordering: ep->lock -> lock_two_procs(self, caller).
+  // Preserve IPC lock ordering: ep->lock -> lock_two_procs(self, child).
   acquire(&ep->lock);
-  lock_two_procs(self, caller);
-  if(caller->state != BLOCKED_REPLY ||
-     caller->ipc_replier != self ||
-     caller->ipc_caller_gen != gen ||
-     (!caller->ipc_nonintr && caller->killed)){
-    unlock_two_procs(self, caller);
+  lock_two_procs(self, child);
+  if(child->state != FROZEN || child->pid != pid ||
+     child->parent != self || child->killed){
+    unlock_two_procs(self, child);
     release(&ep->lock);
-    return EIPC_DEAD;
+    return EIPC_PERM;
   }
-  if(caller->ipc_nonintr || caller->ipc_cap_grant_rem <= 0){
-    unlock_two_procs(self, caller);
+  if(!self->ipc_caps[src_cap].used || self->ipc_caps[src_cap].ep != ep ||
+     check_cap_derive(self->ipc_caps[src_cap].rights,
+                      self->ipc_caps[src_cap].badge,
+                      new_rights, badge) != EIPC_OK){
+    unlock_two_procs(self, child);
     release(&ep->lock);
     return EIPC_PERM;
   }
 
-  int dst_slot = alloc_cap_slot(caller);
+  if(kname[0] != '\0'){
+    for(int i = 0; i < NOIPC; i++){
+      if(child->ipc_caps[i].used &&
+         strncmp(child->ipc_caps[i].name, kname, NCAPNAME) == 0){
+        unlock_two_procs(self, child);
+        release(&ep->lock);
+        return EIPC_BUSY;
+      }
+    }
+  }
+
+  int dst_slot = alloc_cap_slot(child);
   if(dst_slot < 0){
-    unlock_two_procs(self, caller);
+    unlock_two_procs(self, child);
     release(&ep->lock);
     return EIPC_NOSPACE;
   }
 
   if(new_rights & CAP_R){
     if(ep->receiver != 0){
-      unlock_two_procs(self, caller);
+      unlock_two_procs(self, child);
       release(&ep->lock);
       return EIPC_BUSY;
     }
-    ep->receiver = caller;
+    ep->receiver = child;
     ep->receiver_epoch = alloc_receiver_epoch();
   }
 
-  caller->ipc_cap_grant_rem--;
   ep_hold_caps_locked(ep, new_rights);
 
-  caller->ipc_caps[dst_slot].used = 1;
-  caller->ipc_caps[dst_slot].rights = new_rights;
-  caller->ipc_caps[dst_slot].badge = badge;
-  caller->ipc_caps[dst_slot].ep = ep;
-  memset(caller->ipc_caps[dst_slot].name, 0, sizeof(caller->ipc_caps[dst_slot].name));
+  child->ipc_caps[dst_slot].used = 1;
+  child->ipc_caps[dst_slot].rights = new_rights;
+  child->ipc_caps[dst_slot].badge = badge;
+  child->ipc_caps[dst_slot].ep = ep;
+  memmove(child->ipc_caps[dst_slot].name, kname, sizeof(child->ipc_caps[dst_slot].name));
 
-  unlock_two_procs(self, caller);
+  unlock_two_procs(self, child);
   release(&ep->lock);
   return dst_slot;
 }
 
 uint64
-sys_ipc_grant_cap(void)
+sys_ipc_cap_grant(void)
 {
-  uint64 rcvid, badge;
-  int src_cap, rights_int;
-  argaddr(0, &rcvid);
+  int pid, src_cap, rights_int;
+  uint64 badge, uname;
+  argint(0, &pid);
   argint(1, &src_cap);
   argint(2, &rights_int);
   argaddr(3, &badge);
-  return do_ipc_grant_cap(myproc(), rcvid, src_cap, (uint32)rights_int, badge);
+  argaddr(4, &uname);
+  return do_ipc_cap_grant(myproc(), pid, src_cap, (uint32)rights_int, badge, uname);
 }
 
 uint64

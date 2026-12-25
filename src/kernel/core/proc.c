@@ -307,7 +307,7 @@ userinit(void)
 {
   struct proc *p;
 
-  p = allocproc(0);
+  p = allocproc(PFLAG_FORK_HOOKED);
   initproc = p;
   p->state = RUNNABLE;
 
@@ -517,13 +517,13 @@ proc_notify_exit(int pid)
 }
 
 static int
-do_fork(int svc_flags)
+do_fork(int proc_flags, int frozen, int copy_caps)
 {
   int pid;
   struct proc *np;
   struct proc *p = myproc();
 
-  if((np = allocproc(svc_flags)) == 0){
+  if((np = allocproc(proc_flags)) == 0){
     return -1;
   }
 
@@ -554,14 +554,16 @@ do_fork(int svc_flags)
   // caps (preserves ep->lock -> p->lock order) and invoking synchronous hooks.
   release(&np->lock);
 
-  ipc_proc_fork(p, np);
+  ipc_proc_fork(p, np, copy_caps);
 
-  if(proc_notify_fork(p->pid, pid) < 0){
-    ipc_proc_close_caps(np);
-    acquire(&np->lock);
-    freeproc(np);
-    release(&np->lock);
-    return -1;
+  if(!frozen){
+    if(proc_notify_fork(p->pid, pid) < 0){
+      ipc_proc_close_caps(np);
+      acquire(&np->lock);
+      freeproc(np);
+      release(&np->lock);
+      return -1;
+    }
   }
 
   acquire(&wait_lock);
@@ -569,39 +571,133 @@ do_fork(int svc_flags)
   release(&wait_lock);
 
   acquire(&np->lock);
-  np->state = RUNNABLE;
-  release(&np->lock);
-  wakeup_one_idle_cpu();
+  if(frozen){
+    np->state = FROZEN;
+    release(&np->lock);
+  } else {
+    np->flags |= PFLAG_FORK_HOOKED;
+    np->state = RUNNABLE;
+    release(&np->lock);
+    wakeup_one_idle_cpu();
+  }
 
   return pid;
 }
 
-// Create a new process from the ordinary user pool (never service slots).
+// Create a new runnable process from the ordinary user pool (never service slots).
 int
 kfork(void)
 {
-  return do_fork(0);
+  return do_fork(0, 0, 1);
 }
 
-// Create a resident microkernel service process in the reserved PFLAG_SERVICE pool.
+// Create a child process parked in FROZEN state for pre-start configuration
+// (topology tier, device/IRQ grants, and explicit capability assembly) prior
+// to proc_resume(pid). FORK_SVC is restricted strictly to initproc (PID 1).
 int
-kfork_svc(void)
+kfork_frozen(int flags)
 {
-  if(myproc() != initproc)
+  if((flags & ~(FORK_SVC | FORK_CLEAN_CAPS)) != 0)
     return -1;
-  return do_fork(PFLAG_SERVICE);
+  if((flags & FORK_SVC) != 0 && myproc() != initproc)
+    return -1;
+
+  int proc_flags = (flags & FORK_SVC) ? PFLAG_SERVICE : 0;
+  int copy_caps = (flags & FORK_CLEAN_CAPS) ? 0 : 1;
+  return do_fork(proc_flags, 1, copy_caps);
+}
+
+// Locate a direct FROZEN child of `parent` matching `pid` under wait_lock.
+struct proc*
+proc_find_frozen_child(struct proc *parent, int pid)
+{
+  if(parent == 0 || pid <= 0)
+    return 0;
+
+  struct proc *found = 0;
+  acquire(&wait_lock);
+  for(struct proc *p = proc; p < &proc[NPROC]; p++){
+    if(p->parent != parent)
+      continue;
+    acquire(&p->lock);
+    if(p->state == FROZEN && p->pid == pid && !p->killed)
+      found = p;
+    release(&p->lock);
+    if(found != 0)
+      break;
+  }
+  release(&wait_lock);
+  return found;
+}
+
+// Transition a FROZEN direct child to RUNNABLE after notifying subscribed
+// user-space lifecycle hooks.
+int
+kproc_resume(int pid)
+{
+  if(pid <= 0)
+    return -1;
+
+  struct proc *self = myproc();
+  struct proc *target = 0;
+
+  acquire(&wait_lock);
+  for(struct proc *p = proc; p < &proc[NPROC]; p++){
+    if(p->parent != self)
+      continue;
+    acquire(&p->lock);
+    if(p->state == FROZEN && p->pid == pid){
+      if(p->killed){
+        release(&p->lock);
+        release(&wait_lock);
+        return -1;
+      }
+      // Temporarily park in USED so no concurrent resume/grant/tier mutation
+      // can race while locks are dropped across proc_notify_fork().
+      p->state = USED;
+      target = p;
+      release(&p->lock);
+      break;
+    }
+    release(&p->lock);
+  }
+  release(&wait_lock);
+
+  if(target == 0)
+    return -1;
+
+  int rc = proc_notify_fork(self->pid, pid);
+
+  acquire(&target->lock);
+  if(rc < 0){
+    if(target->killed){
+      target->state = RUNNABLE;
+      release(&target->lock);
+      wakeup_one_idle_cpu();
+    } else {
+      target->state = FROZEN;
+      release(&target->lock);
+    }
+    return -1;
+  }
+
+  target->flags |= PFLAG_FORK_HOOKED;
+  target->state = RUNNABLE;
+  release(&target->lock);
+  wakeup_one_idle_cpu();
+  return 0;
 }
 
 // Write-once process dependency topology tier assignment:
 // - A process may transition from PROC_TIER_FREE (0) to a non-zero tier AT MOST ONCE
-//   in its lifetime (inherited non-zero tiers across fork() are also immutable).
+//   in its lifetime (inherited non-zero tiers across fork/fork_frozen are immutable).
 // - Non-init processes are restricted strictly to [1, PROC_TIER_USER_MAX] (1..99);
 //   system service tiers [PROC_TIER_SVC_MIN, PROC_TIER_MAX] (100..255) are reserved
 //   exclusively for initproc (PID 1), guaranteeing no system service can ever block
 //   on an ordinary user process.
 // - pid == 0 or pid == self->pid: self-assignment (rejected for initproc itself).
 // - pid > 0 (direct child): parent may assign child's tier ONLY while child is
-//   parked in BLOCKED_REPLY waiting on parent (zero third-party wait edges).
+//   in FROZEN pre-start state (zero incoming or outgoing IPC wait edges).
 int
 kproc_set_tier(int pid, int tier)
 {
@@ -614,9 +710,6 @@ kproc_set_tier(int pid, int tier)
 
   if(pid == 0 || pid == self->pid){
     if(self == initproc)
-      return -1;
-    // Do not lock self's tier while holding a tiered child in BLOCKED_REPLY.
-    if(__atomic_load_n(&self->ipc_inverted_waiters, __ATOMIC_ACQUIRE) > 0)
       return -1;
     acquire(&self->lock);
     int cur = __atomic_load_n(&self->topo_tier, __ATOMIC_RELAXED);
@@ -637,19 +730,14 @@ kproc_set_tier(int pid, int tier)
     if(p->parent != self)
       continue;
     acquire(&p->lock);
-    if(p->state != UNUSED && p->state != ZOMBIE && p->pid == pid){
+    if(p->state == FROZEN && p->pid == pid && !p->killed){
       int cur = __atomic_load_n(&p->topo_tier, __ATOMIC_RELAXED);
-      if(cur != PROC_TIER_FREE || p->state != BLOCKED_REPLY || p->ipc_replier != self){
+      if(cur != PROC_TIER_FREE){
         release(&p->lock);
         release(&wait_lock);
         return -1;
       }
       __atomic_store_n(&p->topo_tier, tier, __ATOMIC_RELEASE);
-      // Track live inverted edge (tiered child -> parent) until parent replies.
-      if(!p->ipc_inverted_wait){
-        p->ipc_inverted_wait = 1;
-        __atomic_fetch_add(&self->ipc_inverted_waiters, 1, __ATOMIC_ACQ_REL);
-      }
       release(&p->lock);
       release(&wait_lock);
       return 0;
@@ -666,19 +754,31 @@ kproc_get_tier(void)
   return __atomic_load_n(&myproc()->topo_tier, __ATOMIC_RELAXED);
 }
 
-// Pass p's abandoned children to init.
+// Pass p's abandoned children to init. Any unresumed FROZEN children cannot
+// be resumed after their creator exits, so mark them killed and runnable to
+// unwind cleanly through forkret() -> kexit(-1) into init's wait() loop.
 // Caller must hold wait_lock.
 void
 reparent(struct proc *p)
 {
   struct proc *pp;
+  int woke_frozen = 0;
 
   for(pp = proc; pp < &proc[NPROC]; pp++){
     if(pp->parent == p){
+      acquire(&pp->lock);
+      if(pp->state == FROZEN){
+        __atomic_store_n(&pp->killed, 1, __ATOMIC_RELEASE);
+        pp->state = RUNNABLE;
+        woke_frozen++;
+      }
+      release(&pp->lock);
       pp->parent = initproc;
       wakeup(initproc);
     }
   }
+  if(woke_frozen > 0)
+    wakeup_n_idle_cpus(woke_frozen);
 }
 
 // Exit the current process.  Does not return.
@@ -706,7 +806,8 @@ kexit(int status)
   devmap_exit_cleanup(p);
 
   // Notify subscribed user-space services before waking waiting parent.
-  proc_notify_exit(p->pid);
+  if(p->flags & PFLAG_FORK_HOOKED)
+    proc_notify_exit(p->pid);
 
   // Free the exiting process's own user address space and trapframe in
   // parallel here (with no locks held) rather than serializing all zombie
@@ -798,10 +899,9 @@ kwait(uint64 addr)
       }
     }
 
-    // No point waiting if we don't have any children, hold a tiered child in
-    // BLOCKED_REPLY, or elevated our tier downstream of a live child.
-    if(!havekids || upward_live || killed(p) ||
-       __atomic_load_n(&p->ipc_inverted_waiters, __ATOMIC_ACQUIRE) > 0){
+    // No point waiting if we don't have any children or elevated our tier
+    // downstream of a live child.
+    if(!havekids || upward_live || killed(p)){
       release(&wait_lock);
       return -1;
     }
@@ -1134,8 +1234,8 @@ kkill(int pid)
                          p->state == BLOCKED_RECV ||
                          p->state == BLOCKED_REPLY);
       int woke_sleep = 0;
-      if(p->state == SLEEPING){
-        // Wake process from sleep().
+      if(p->state == SLEEPING || p->state == FROZEN){
+        // Wake process from sleep() or abort FROZEN pre-start child via forkret().
         p->state = RUNNABLE;
         woke_sleep = 1;
       }
@@ -1159,7 +1259,8 @@ kfindpid(const char *name)
 
   for(p = proc; p < &proc[NPROC]; p++){
     acquire(&p->lock);
-    if(p->state != UNUSED && p->state != USED && p->state != ZOMBIE &&
+    if(p->state != UNUSED && p->state != USED && p->state != FROZEN &&
+       p->state != ZOMBIE &&
        strncmp(p->name, name, sizeof(p->name)) == 0){
       int pid = p->pid;
       release(&p->lock);
@@ -1223,6 +1324,7 @@ procdump(void)
   static char *states[] = {
   [UNUSED]        "unused",
   [USED]          "used",
+  [FROZEN]        "frozen",
   [SLEEPING]      "sleep ",
   [RUNNABLE]      "runble",
   [RUNNING]       "run   ",

@@ -28,7 +28,7 @@
 #define SYS_dvmunmap          41
 #define SYS_devinfo           42
 #define SYS_procdump          43
-#define SYS_fork_svc          44
+#define SYS_fork_frozen       44
 #define SYS_irq_grant         45
 #define SYS_proc_hook_register   46
 #define SYS_proc_hook_unregister 47
@@ -37,8 +37,8 @@
 #define SYS_pmem_free            50
 #define SYS_exec_bind            51
 #define SYS_findpid              52
-#define SYS_ipc_grant_cap        53
-#define SYS_ipc_call_caps        54
+#define SYS_proc_resume          53
+#define SYS_ipc_cap_grant        54
 #define SYS_proc_set_tier        55
 #define SYS_proc_get_tier        56
 #define SYS_execve               57

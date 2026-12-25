@@ -117,7 +117,7 @@ dev_grant_pid(int pid, int dev_id)
 
   for(struct proc *p = proc; p < &proc[NPROC]; p++){
     acquire(&p->lock);
-    if(p->state != UNUSED && p->state != ZOMBIE && p->pid == pid){
+    if(p->state == FROZEN && p->pid == pid && !p->killed){
       int rc = dev_authority_grant(p, dev_id);
       release(&p->lock);
       return rc;

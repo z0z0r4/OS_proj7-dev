@@ -126,9 +126,19 @@ sys_procdump(void)
 }
 
 uint64
-sys_fork_svc(void)
+sys_fork_frozen(void)
 {
-  return (uint64)kfork_svc();
+  int flags;
+  argint(0, &flags);
+  return (uint64)kfork_frozen(flags);
+}
+
+uint64
+sys_proc_resume(void)
+{
+  int pid;
+  argint(0, &pid);
+  return (uint64)kproc_resume(pid);
 }
 
 uint64

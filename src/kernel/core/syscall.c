@@ -109,7 +109,7 @@ extern uint64 sys_dvmmap(void);
 extern uint64 sys_dvmunmap(void);
 extern uint64 sys_devinfo(void);
 extern uint64 sys_procdump(void);
-extern uint64 sys_fork_svc(void);
+extern uint64 sys_fork_frozen(void);
 extern uint64 sys_irq_grant(void);
 extern uint64 sys_proc_hook_register(void);
 extern uint64 sys_proc_hook_unregister(void);
@@ -118,8 +118,8 @@ extern uint64 sys_pmem_alloc(void);
 extern uint64 sys_pmem_free(void);
 extern uint64 sys_exec_bind(void);
 extern uint64 sys_findpid(void);
-extern uint64 sys_ipc_grant_cap(void);
-extern uint64 sys_ipc_call_caps(void);
+extern uint64 sys_proc_resume(void);
+extern uint64 sys_ipc_cap_grant(void);
 extern uint64 sys_proc_set_tier(void);
 extern uint64 sys_proc_get_tier(void);
 extern uint64 sys_execve(void);
@@ -161,7 +161,7 @@ static uint64 (*syscalls[])(void) = {
 [SYS_dvmunmap]           sys_dvmunmap,
 [SYS_devinfo]            sys_devinfo,
 [SYS_procdump]           sys_procdump,
-[SYS_fork_svc]           sys_fork_svc,
+[SYS_fork_frozen]        sys_fork_frozen,
 [SYS_irq_grant]          sys_irq_grant,
 [SYS_proc_hook_register]   sys_proc_hook_register,
 [SYS_proc_hook_unregister] sys_proc_hook_unregister,
@@ -170,8 +170,8 @@ static uint64 (*syscalls[])(void) = {
 [SYS_pmem_free]            sys_pmem_free,
 [SYS_exec_bind]            sys_exec_bind,
 [SYS_findpid]              sys_findpid,
-[SYS_ipc_grant_cap]        sys_ipc_grant_cap,
-[SYS_ipc_call_caps]        sys_ipc_call_caps,
+[SYS_proc_resume]          sys_proc_resume,
+[SYS_ipc_cap_grant]        sys_ipc_cap_grant,
 [SYS_proc_set_tier]        sys_proc_set_tier,
 [SYS_proc_get_tier]        sys_proc_get_tier,
 [SYS_execve]               sys_execve,

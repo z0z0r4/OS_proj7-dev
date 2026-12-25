@@ -150,25 +150,6 @@ fmt_int(int val, char *buf)
   buf[n] = '\0';
 }
 
-static int
-should_keep_cap(int slot, const int *keep, int nkeep)
-{
-  for(int i = 0; i < nkeep; i++){
-    if(keep[i] == slot)
-      return 1;
-  }
-  return 0;
-}
-
-static void
-close_all_except_list(const int *keep, int nkeep)
-{
-  for(int i = 0; i < NOIPC; i++){
-    if(!should_keep_cap(i, keep, nkeep))
-      ipc_close(i);
-  }
-}
-
 static void
 close_svc_endpoint(enum svc_id id)
 {
@@ -202,13 +183,17 @@ sleep_and_reap(int ticks)
 {
   if(ticks <= 0)
     ticks = 1;
-  int timer_pid = fork_svc();
+  int timer_pid = fork_frozen(FORK_SVC | FORK_CLEAN_CAPS);
   if(timer_pid == 0){
-    close_all_except_list(0, 0);
     pause(ticks);
     exit(0);
   }
   if(timer_pid < 0){
+    pause(ticks);
+    return;
+  }
+  if(proc_resume(timer_pid) < 0){
+    kill_and_reap_spawn(timer_pid);
     pause(ticks);
     return;
   }
@@ -276,14 +261,12 @@ ping_service(int master_ep, uint64 ping_op)
   return rc;
 }
 
-// Spawn a PFLAG_SERVICE process running path, delivering named capabilities via
-// ipc_grant_cap() over a private 1-shot bootstrap endpoint so init NEVER holds
-// CAP_R on any service endpoint across fork_svc() -> do_fork() -> proc_notify_fork().
-#define SVC_MAX_KEEP   (NOIPC - 1)
+// Spawn a PFLAG_SERVICE process running path in FROZEN pre-start state,
+// configuring its DAG topology tier, exclusive device/IRQ authorities, and
+// named capabilities directly before proc_resume(pid) schedules the child.
+#define SVC_MAX_CAPS   NOIPC
 #define SVC_MAX_EXTRA  8
 #define SVC_INT_BUFSZ  12
-_Static_assert(SVC_MAX_KEEP <= IPC_MSG_WORDS * 8,
-               "ipc_reply_msg.data holds all packed cap slots");
 
 struct svc_cap_spec {
   const char *name;
@@ -298,49 +281,14 @@ spawn_service(const char *path, const char *name, int tier,
               const struct svc_cap_spec *caps, int ncaps,
               const int *extra_args, int nextra)
 {
-  if(ncaps < 0 || ncaps > SVC_MAX_KEEP ||
+  if(ncaps < 0 || ncaps > SVC_MAX_CAPS ||
      nextra < 0 || nextra > SVC_MAX_EXTRA)
     return -1;
 
-  int boot_raw = ipc_ep_create();
-  if(boot_raw < 0)
+  int pid = fork_frozen(FORK_SVC | FORK_CLEAN_CAPS);
+  if(pid < 0)
     return -1;
-  int boot_srv = ipc_cap_mint(boot_raw, CAP_R, 0);
-  int boot_cli = ipc_cap_mint(boot_raw, CAP_W, 0);
-  ipc_close(boot_raw);
-  if(boot_srv < 0 || boot_cli < 0){
-    if(boot_srv >= 0) ipc_close(boot_srv);
-    if(boot_cli >= 0) ipc_close(boot_cli);
-    return -1;
-  }
-
-  int pid = fork_svc();
-  if(pid < 0){
-    ipc_close(boot_srv);
-    ipc_close(boot_cli);
-    return -1;
-  }
   if(pid == 0){
-    int keep_boot[1] = { boot_cli };
-    close_all_except_list(keep_boot, 1);
-
-    struct ipc_request_msg req;
-    struct ipc_reply_msg resp;
-    memset(&req, 0, sizeof(req));
-    memset(&resp, 0, sizeof(resp));
-    req.tag = 1;
-    if(ipc_call_caps(boot_cli, &req, &resp, ncaps) != EIPC_OK || resp.status != 0)
-      exit(1);
-    ipc_close(boot_cli);
-
-    for(int i = 0; i < ncaps; i++){
-      int slot = (int)((resp.data[i / 8] >> ((i % 8) * 8)) & 0xffU);
-      if(caps[i].name != 0 && caps[i].name[0] != '\0'){
-        if(ipc_cap_set_name(slot, caps[i].name) != EIPC_OK)
-          exit(1);
-      }
-    }
-
     char bufs[SVC_MAX_EXTRA][SVC_INT_BUFSZ];
     char *sargv[SVC_MAX_EXTRA + 2];
     sargv[0] = (char *)name;
@@ -353,45 +301,24 @@ spawn_service(const char *path, const char *name, int tier,
     exit(1);
   }
 
-  ipc_close(boot_cli);
-
-  struct ipc_request_msg req;
-  struct ipc_reply_msg resp;
-  memset(&req, 0, sizeof(req));
-  memset(&resp, 0, sizeof(resp));
-  if(ipc_recv(boot_srv, &req) != EIPC_OK || req.rcvid == 0 || req.sender_pid != pid){
-    ipc_close(boot_srv);
-    kill_and_reap_spawn(pid);
-    return -1;
-  }
-
-  // Assign the child's process topology tier and exclusive device/IRQ
-  // authorities while it is frozen in BLOCKED_REPLY BEFORE injecting CAP_R
-  // on svc_eps[], so the service already holds full hardware authority and
-  // final DAG tier before its image executes or becomes visible to callers.
+  // Configure topology tier, exclusive device/IRQ authorities, and least-privilege
+  // named capabilities while the child is FROZEN (unschedulable, zero wait edges).
   if(proc_set_tier(pid, tier) < 0 ||
      (grant_dev > 0 && dev_grant(pid, grant_dev) < 0) ||
      (grant_irq > 0 && irq_grant(pid, grant_irq) < 0)){
-    ipc_close(boot_srv);
     kill_and_reap_spawn(pid);
     return -1;
   }
 
-  int ok = 1;
   for(int i = 0; i < ncaps; i++){
-    int slot = ipc_grant_cap(req.rcvid, caps[i].src_cap,
-                             caps[i].rights, caps[i].badge);
-    if(slot < 0){
-      ok = 0;
-      break;
+    if(ipc_cap_grant(pid, caps[i].src_cap, caps[i].rights,
+                     caps[i].badge, caps[i].name) < 0){
+      kill_and_reap_spawn(pid);
+      return -1;
     }
-    resp.data[i / 8] |= ((uint64)(slot & 0xff) << ((i % 8) * 8));
   }
 
-  resp.status = ok ? 0 : -1;
-  ipc_reply(req.rcvid, &resp);
-  ipc_close(boot_srv);
-  if(!ok){
+  if(proc_resume(pid) < 0){
     kill_and_reap_spawn(pid);
     return -1;
   }
@@ -773,21 +700,24 @@ main(void)
         if(console_alive())
           printf("init: starting sh\n");
         sh_last_spawn = uptime();
-        int pid = fork();
+        int pid = fork_frozen(FORK_CLEAN_CAPS);
         if(pid < 0){
           sleep_and_reap(2);
           continue;
         }
         if(pid == 0){
-          // Strip supervisor master endpoints before exec so sh and ordinary
-          // user processes inherit only the named CAP_NAME_VFSD capability.
-          int keep_vfs[1] = { vfs_cli_cap };
-          close_all_except_list(keep_vfs, 1);
           char *sh_envp[] = { "PATH=.:/", 0 };
           execve("/sh", argv, sh_envp);
           if(console_alive())
             printf("init: exec sh failed\n");
           exit(1);
+        }
+        // Grant sh ONLY the named CAP_NAME_VFSD client capability before resume.
+        if(ipc_cap_grant(pid, svc_eps[SVC_VFS], CAP_W, 0, CAP_NAME_VFSD) < 0 ||
+           proc_resume(pid) < 0){
+          kill_and_reap_spawn(pid);
+          sleep_and_reap(2);
+          continue;
         }
         sh_pid = pid;
       }

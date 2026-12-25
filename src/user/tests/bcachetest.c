@@ -549,47 +549,23 @@ test_ipc_backend(void)
   if(unbadged_cap < 0)
     fail("ipc_cap_mint unbadged_cap failed");
 
-  int boot_raw = ipc_ep_create();
-  if(boot_raw < 0)
-    fail("ipc_ep_create boot_raw failed");
-  int boot_srv = ipc_cap_mint(boot_raw, CAP_R, 0);
-  int boot_cli = ipc_cap_mint(boot_raw, CAP_W, 0);
-  ipc_close(boot_raw);
-  if(boot_srv < 0 || boot_cli < 0)
-    fail("ipc_cap_mint boot caps failed");
-
-  int pid = fork();
+  int pid = fork_frozen(0);
   if(pid < 0)
-    fail("fork failed");
+    fail("fork_frozen failed");
   if(pid == 0){
     ipc_close(cli_cap);
     ipc_close(unbadged_cap);
-    struct ipc_request_msg hreq;
-    struct ipc_reply_msg hrep;
-    memset(&hreq, 0, sizeof(hreq));
-    memset(&hrep, 0, sizeof(hrep));
-    hreq.tag = 1;
-    if(ipc_call_caps(boot_cli, &hreq, &hrep, 1) != EIPC_OK || hrep.status < 0)
+    int srv_cap = ipc_cap_find(CAP_NAME_SELF);
+    if(srv_cap < 0)
       exit(1);
-    ipc_close(boot_cli);
-    mock_blk_server(hrep.status);
+    mock_blk_server(srv_cap);
   }
 
-  ipc_close(boot_cli);
-  struct ipc_request_msg hreq;
-  struct ipc_reply_msg hrep;
-  memset(&hreq, 0, sizeof(hreq));
-  memset(&hrep, 0, sizeof(hrep));
-  if(ipc_recv(boot_srv, &hreq) != EIPC_OK || hreq.rcvid == 0)
-    fail("boot_srv handshake recv failed");
-  int granted_srv = ipc_grant_cap(hreq.rcvid, ep, CAP_R, 0);
+  if(ipc_cap_grant(pid, ep, CAP_R, 0, CAP_NAME_SELF) < 0)
+    fail("ipc_cap_grant CAP_R failed");
   ipc_close(ep);
-  if(granted_srv < 0)
-    fail("ipc_grant_cap CAP_R failed");
-  hrep.status = granted_srv;
-  if(ipc_reply(hreq.rcvid, &hrep) != EIPC_OK)
-    fail("boot_srv handshake reply failed");
-  ipc_close(boot_srv);
+  if(proc_resume(pid) < 0)
+    fail("proc_resume failed");
 
   // Unbadged (badge == 0) CAP_W must be rejected for disk I/O.
   if(bcache_init(&bad_bc, g_bufs, CACHE_SLOTS, unbadged_cap) != 0)
@@ -943,42 +919,24 @@ test_async_pipeline_and_try_read(void)
   if(ep < 0)
     fail("async ep create failed");
   int cli_cap = ipc_cap_mint(ep, CAP_W, BLK_VOL_RAW);
-  int boot_raw = ipc_ep_create();
-  int boot_srv = ipc_cap_mint(boot_raw, CAP_R, 0);
-  int boot_cli = ipc_cap_mint(boot_raw, CAP_W, 0);
-  ipc_close(boot_raw);
-  if(cli_cap < 0 || boot_srv < 0 || boot_cli < 0)
+  if(cli_cap < 0)
     fail("async cap mint failed");
 
-  int pid = fork();
+  int pid = fork_frozen(0);
   if(pid < 0)
-    fail("async fork failed");
+    fail("async fork_frozen failed");
   if(pid == 0){
     ipc_close(cli_cap);
-    struct ipc_request_msg hreq;
-    struct ipc_reply_msg hrep;
-    memset(&hreq, 0, sizeof(hreq));
-    memset(&hrep, 0, sizeof(hrep));
-    hreq.tag = 1;
-    if(ipc_call_caps(boot_cli, &hreq, &hrep, 1) != EIPC_OK || hrep.status < 0)
+    int srv_cap = ipc_cap_find(CAP_NAME_SELF);
+    if(srv_cap < 0)
       exit(1);
-    ipc_close(boot_cli);
-    mock_async_blk_server(hrep.status);
+    mock_async_blk_server(srv_cap);
   }
-  ipc_close(boot_cli);
-  struct ipc_request_msg hreq;
-  struct ipc_reply_msg hrep;
-  if(ipc_recv(boot_srv, &hreq) != EIPC_OK)
-    fail("async boot recv failed");
-  int granted = ipc_grant_cap(hreq.rcvid, ep, CAP_R, 0);
+  if(ipc_cap_grant(pid, ep, CAP_R, 0, CAP_NAME_SELF) < 0)
+    fail("async ipc_cap_grant failed");
   ipc_close(ep);
-  if(granted < 0)
-    fail("async grant_cap failed");
-  memset(&hrep, 0, sizeof(hrep));
-  hrep.status = granted;
-  if(ipc_reply(hreq.rcvid, &hrep) != EIPC_OK)
-    fail("async boot reply failed");
-  ipc_close(boot_srv);
+  if(proc_resume(pid) < 0)
+    fail("async proc_resume failed");
 
   int ev_ep = ipc_ep_create();
   int ev_cap = ipc_cap_mint(ev_ep, CAP_R, 0);

@@ -485,8 +485,14 @@ test_privilege_isolation(void)
   if(vcap < 0 || vcap != ipc_cap_find(CAP_NAME_VFSD))
     fail("failed to resolve CAP_NAME_VFSD");
 
-  if(fork_svc() != -1)
-    fail("ordinary process allowed fork_svc()");
+  if(fork_frozen(FORK_SVC) != -1)
+    fail("ordinary process allowed fork_frozen(FORK_SVC)");
+  if(fork_frozen(FORK_SVC | FORK_CLEAN_CAPS) != -1)
+    fail("ordinary process allowed fork_frozen(FORK_SVC|FORK_CLEAN_CAPS)");
+  if(fork_frozen(0x100) != -1)
+    fail("invalid fork_frozen flags accepted");
+  if(proc_resume(1) != -1 || proc_resume(getpid()) != -1)
+    fail("proc_resume on non-FROZEN non-child succeeded");
   if(proc_hook_register(vcap) != -1)
     fail("ordinary process allowed proc_hook_register()");
   if(proc_hook_unregister() != -1)

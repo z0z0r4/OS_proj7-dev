@@ -31,6 +31,14 @@ vfs_cap(void)
   return c;
 }
 
+int
+fork_frozen(int flags)
+{
+  if(flags & FORK_CLEAN_CAPS)
+    cached_vfs_cap = -1;
+  return sys_fork_frozen(flags);
+}
+
 static int
 ulib_vfs_call(const struct ipc_request_msg *req, struct ipc_reply_msg *resp)
 {

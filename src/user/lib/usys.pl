@@ -9,7 +9,7 @@ print "#include \"kernel/include/syscall.h\"\n";
 sub entry {
     my $prefix = "sys_";
     my $name = shift;
-    if ($name eq "sbrk") {
+    if ($name eq "sbrk" || $name eq "fork_frozen") {
 	print ".global $prefix$name\n";
 	print "$prefix$name:\n";
     } else {
@@ -56,7 +56,7 @@ entry("dvmmap");
 entry("dvmunmap");
 entry("devinfo");
 entry("procdump");
-entry("fork_svc");
+entry("fork_frozen");
 entry("irq_grant");
 entry("dev_grant");
 entry("proc_hook_register");
@@ -65,8 +65,8 @@ entry("pmem_alloc");
 entry("pmem_free");
 entry("exec_bind");
 entry("findpid");
-entry("ipc_grant_cap");
-entry("ipc_call_caps");
+entry("proc_resume");
+entry("ipc_cap_grant");
 entry("ipc_cap_set_name");
 entry("ipc_cap_get_name");
 entry("ipc_cap_find");

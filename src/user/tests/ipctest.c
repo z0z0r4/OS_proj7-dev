@@ -24,65 +24,53 @@ struct cap_grant_spec {
   uint64 badge;
 };
 
-// Fork a child process and deliver specs[0..nspecs-1] directly into it via
-// ipc_grant_cap() over a private 1-shot bootstrap endpoint (no CAP_R or
-// CAP_GRANT_* ever crosses fork()).
+// Fork a FROZEN child process, optionally lock its topology tier, and grant
+// specs[0..nspecs-1] directly into it via ipc_cap_grant() before proc_resume()
+// (zero 1-shot bootstrap endpoint; no CAP_R or CAP_GRANT_* ever crosses fork).
 // Returns child PID (> 0) in parent, 0 in child with installed slots in out_slots[].
 static int
 fork_with_caps_tiered(const struct cap_grant_spec *specs, int nspecs,
                       int *out_slots, int tier)
 {
-  ASSERT_EQ(nspecs >= 0 && nspecs <= 8, 1, "nspecs within packed bounds");
+  ASSERT_EQ(nspecs >= 0 && nspecs <= 8, 1, "nspecs within bounds");
 
-  int boot_raw = ipc_ep_create();
-  ASSERT_EQ(boot_raw >= 0, 1, "boot_raw create");
-  int boot_srv = ipc_cap_mint(boot_raw, CAP_R, 0);
-  int boot_cli = ipc_cap_mint(boot_raw, CAP_W, 0);
-  ASSERT_EQ(ipc_close(boot_raw), EIPC_OK, "close boot_raw");
-  ASSERT_EQ(boot_srv >= 0 && boot_cli >= 0, 1, "mint boot caps");
-
-  int pid = fork();
-  ASSERT_EQ(pid >= 0, 1, "fork_with_caps fork");
+  int pid = fork_frozen(0);
+  ASSERT_EQ(pid >= 0, 1, "fork_with_caps fork_frozen");
   if(pid == 0){
     int vcap = vfs_cap();
-    for(int i = 0; i < NOIPC; i++){
-      if(i != boot_cli && i != vcap)
-        ipc_close(i);
+    for(int i = 0; i < nspecs; i++){
+      char cname[8] = { '_', 'f', 'g', '.', (char)('0' + i), '\0' };
+      int s = ipc_cap_find(cname);
+      ASSERT_EQ(s >= 0, 1, "child find granted cap");
+      ASSERT_EQ(ipc_cap_set_name(s, 0), EIPC_OK, "child clear temp cap name");
+      out_slots[i] = s;
     }
-    struct ipc_request_msg req;
-    struct ipc_reply_msg resp;
-    memset(&req, 0, sizeof(req));
-    memset(&resp, 0, sizeof(resp));
-    req.tag = 1;
-    ASSERT_EQ(ipc_call_caps(boot_cli, &req, &resp, nspecs), EIPC_OK, "child boot call_caps");
-    ASSERT_EQ(resp.status, 0, "child boot grant status");
-    ASSERT_EQ(ipc_close(boot_cli), EIPC_OK, "child close boot_cli");
-    for(int i = 0; i < nspecs; i++)
-      out_slots[i] = (int)((resp.data[0] >> (i * 8)) & 0xffU);
+    for(int s = 0; s < NOIPC; s++){
+      if(s == vcap)
+        continue;
+      int keep = 0;
+      for(int i = 0; i < nspecs; i++){
+        if(out_slots[i] == s){
+          keep = 1;
+          break;
+        }
+      }
+      if(!keep)
+        ipc_close(s);
+    }
     return 0;
   }
 
-  ASSERT_EQ(ipc_close(boot_cli), EIPC_OK, "parent close boot_cli");
-  struct ipc_request_msg req;
-  struct ipc_reply_msg resp;
-  memset(&req, 0, sizeof(req));
-  memset(&resp, 0, sizeof(resp));
-  ASSERT_EQ(ipc_recv(boot_srv, &req), EIPC_OK, "parent boot recv");
-  ASSERT_EQ(req.sender_pid, pid, "boot handshake sender_pid");
   if(tier > PROC_TIER_FREE)
-    ASSERT_EQ(proc_set_tier(pid, tier), 0, "parent bootstrap proc_set_tier");
+    ASSERT_EQ(proc_set_tier(pid, tier), 0, "parent frozen proc_set_tier");
 
-  uint64 packed = 0;
   for(int i = 0; i < nspecs; i++){
-    int slot = ipc_grant_cap(req.rcvid, specs[i].src_cap,
-                             specs[i].rights, specs[i].badge);
-    ASSERT_EQ(slot >= 0, 1, "parent ipc_grant_cap");
-    packed |= ((uint64)(slot & 0xff) << (i * 8));
+    char cname[8] = { '_', 'f', 'g', '.', (char)('0' + i), '\0' };
+    int slot = ipc_cap_grant(pid, specs[i].src_cap,
+                             specs[i].rights, specs[i].badge, cname);
+    ASSERT_EQ(slot >= 0, 1, "parent ipc_cap_grant");
   }
-  resp.status = 0;
-  resp.data[0] = packed;
-  ASSERT_EQ(ipc_reply(req.rcvid, &resp), EIPC_OK, "parent boot reply");
-  ASSERT_EQ(ipc_close(boot_srv), EIPC_OK, "parent close boot_srv");
+  ASSERT_EQ(proc_resume(pid), 0, "parent proc_resume");
   return pid;
 }
 
@@ -1365,7 +1353,7 @@ test_cap_grant_rw_supervisor_isolation(void)
   ASSERT_EQ(ping_cap >= 0, 1, "mint ephemeral ping CAP_W");
   ASSERT_EQ(ipc_call(ping_cap, &req, &resp), EIPC_DEAD, "ping call EIPC_DEAD with no server");
 
-  // Early-crash test: child receives sole CAP_R via ipc_grant_cap and exits without ipc_recv().
+  // Early-crash test: child receives sole CAP_R via ipc_cap_grant and exits without ipc_recv().
   struct cap_grant_spec espec = { sup, CAP_R, 0 };
   int early_srv = -1;
   if(fork_with_caps(&espec, 1, &early_srv) == 0){
@@ -1417,11 +1405,15 @@ test_cap_grant_rw_supervisor_isolation(void)
   printf("OK\n");
 }
 
-// 12. Test ipc_grant_cap opt-in, max_caps quota, unique CAP_R enforcement & badge stamping
+// 12. Test FROZEN pre-start assembly (fork_frozen, ipc_cap_grant, proc_resume),
+//     unique CAP_R enforcement, badge monotonicity & abort/orphan cleanup
 static void
-test_ipc_grant_cap_zero_temp_cap_r(void)
+test_frozen_ipc_cap_grant_and_abort(void)
 {
-  printf("[12/15] testing ipc_grant_cap opt-in, unique CAP_R & badge monotonicity... ");
+  printf("[12/15] testing FROZEN ipc_cap_grant, unique CAP_R & badge monotonicity... ");
+
+  ASSERT_EQ(fork_frozen(FORK_SVC), -1, "unprivileged FORK_SVC rejected");
+  ASSERT_EQ(fork_frozen(0x40), -1, "unknown fork_frozen flag rejected");
 
   int raw = ipc_ep_create();
   int sup = ipc_cap_mint(raw, CAP_W | CAP_GRANT_R | CAP_GRANT_W, 0);
@@ -1429,11 +1421,6 @@ test_ipc_grant_cap_zero_temp_cap_r(void)
   int gw_only = ipc_cap_mint(raw, CAP_GRANT_W, 0);
   int scoped_gw = ipc_cap_mint(raw, CAP_GRANT_W, 0x1111ULL);
   ASSERT_EQ(ipc_close(raw), EIPC_OK, "close raw target ep");
-
-  int boot_raw = ipc_ep_create();
-  int boot_srv = ipc_cap_mint(boot_raw, CAP_R, 0);
-  int boot_cli = ipc_cap_mint(boot_raw, CAP_W, 0);
-  ASSERT_EQ(ipc_close(boot_raw), EIPC_OK, "close raw boot ep");
 
   int echo_raw = ipc_ep_create();
   int echo_srv = ipc_cap_mint(echo_raw, CAP_R, 0);
@@ -1443,88 +1430,72 @@ test_ipc_grant_cap_zero_temp_cap_r(void)
   memset(&req, 0, sizeof(req));
   memset(&resp, 0, sizeof(resp));
   req.tag = 0x555;
-  ASSERT_EQ(ipc_call(sup, &req, &resp), EIPC_DEAD, "target receiver==0 before fork");
-  ASSERT_EQ(ipc_call_caps(sup, &req, &resp, -1), EIPC_INVAL, "negative max_caps rejected");
-  ASSERT_EQ(ipc_call_caps(sup, &req, &resp, NOIPC + 1), EIPC_INVAL, "excessive max_caps rejected");
+  ASSERT_EQ(ipc_call(sup, &req, &resp), EIPC_DEAD, "target receiver==0 before fork_frozen");
 
-  int pid = fork();
+  // Non-FROZEN targets (invalid pid, self, init, and already-running child) must be rejected.
+  ASSERT_EQ(ipc_cap_grant(0, sup, CAP_W, 0, 0), EIPC_INVAL, "cap_grant pid=0 rejected");
+  ASSERT_EQ(ipc_cap_grant(-3, sup, CAP_W, 0, 0), EIPC_INVAL, "cap_grant pid<0 rejected");
+  ASSERT_EQ(ipc_cap_grant(getpid(), sup, CAP_W, 0, 0), EIPC_PERM, "cap_grant self rejected");
+  ASSERT_EQ(ipc_cap_grant(1, sup, CAP_W, 0, 0), EIPC_PERM, "cap_grant init rejected");
+
+  int pid = fork_frozen(FORK_CLEAN_CAPS);
+  ASSERT_EQ(pid > 0 || pid == 0, 1, "fork_frozen clean child");
   if(pid == 0){
-    struct ipc_request_msg hreq;
-    struct ipc_reply_msg hresp;
-    memset(&hreq, 0, sizeof(hreq));
-    memset(&hresp, 0, sizeof(hresp));
-
-    hreq.tag = 1;
-    ASSERT_EQ(ipc_call(boot_cli, &hreq, &hresp), EIPC_OK, "plain ipc_call handshake");
-    ASSERT_EQ(hresp.status, 0, "plain ipc_call status");
-
-    hreq.tag = 2;
-    ASSERT_EQ(ipc_call_caps(boot_cli, &hreq, &hresp, 2), EIPC_OK, "child ipc_call_caps handshake");
-    ASSERT_EQ(hresp.status, 0, "child handshake status");
-    ipc_close(boot_cli);
-
-    int srv_slot = (int)hresp.data[0];
-    int cli_slot = (int)hresp.data[1];
+    // FORK_CLEAN_CAPS: only the 2 explicitly granted slots (0 and 1) exist.
+    for(int s = 2; s < NOIPC; s++){
+      if(ipc_close(s) != EIPC_INVAL)
+        exit(10 + s);
+    }
+    int srv_slot = ipc_cap_find("child.srv");
+    int cli_slot = ipc_cap_find("child.echo");
+    if(srv_slot != 0 || cli_slot != 1)
+      exit(30);
 
     struct ipc_request_msg m;
     struct ipc_reply_msg r;
     memset(&m, 0, sizeof(m));
     memset(&r, 0, sizeof(r));
-    ASSERT_EQ(ipc_recv(srv_slot, &m), EIPC_OK, "child recv on granted CAP_R");
-    ASSERT_EQ(m.tag, 0x777ULL, "child recv tag matches");
-    ASSERT_EQ(ipc_recv(cli_slot, &m), EIPC_PERM, "granted CAP_W cannot recv");
+    if(ipc_recv(srv_slot, &m) != EIPC_OK || m.tag != 0x777ULL)
+      exit(31);
+    if(ipc_recv(cli_slot, &m) != EIPC_PERM)
+      exit(32);
     r.status = 99;
-    ASSERT_EQ(ipc_reply(m.rcvid, &r), EIPC_OK, "child reply via granted CAP_R");
+    if(ipc_reply(m.rcvid, &r) != EIPC_OK)
+      exit(33);
 
     struct ipc_request_msg ping;
     memset(&ping, 0, sizeof(ping));
     ping.tag = 0x888ULL;
     ping.badge = 0xDEADULL;
-    ASSERT_EQ(ipc_send(cli_slot, &ping), EIPC_OK, "child send on granted badged CAP_W");
+    if(ipc_send(cli_slot, &ping) != EIPC_OK)
+      exit(34);
 
-    ASSERT_EQ(ipc_close(cli_slot), EIPC_OK, "child close granted CAP_W");
-    ASSERT_EQ(ipc_close(srv_slot), EIPC_OK, "child close granted CAP_R");
+    if(ipc_close(cli_slot) != EIPC_OK || ipc_close(srv_slot) != EIPC_OK)
+      exit(35);
     exit(0);
   }
 
-  ASSERT_EQ(ipc_close(boot_cli), EIPC_OK, "parent close boot_cli");
+  ASSERT_EQ(ipc_call(sup, &req, &resp), EIPC_DEAD, "target receiver==0 until ipc_cap_grant");
+  ASSERT_EQ(ipc_cap_grant(pid, sup, 0, 0, 0), EIPC_INVAL, "cap_grant rights=0 rejected");
+  ASSERT_EQ(ipc_cap_grant(pid, gw_only, CAP_R, 0, 0), EIPC_PERM, "GRANT_W cannot grant CAP_R");
+  ASSERT_EQ(ipc_cap_grant(pid, gr_only, CAP_W, 0, 0), EIPC_PERM, "GRANT_R cannot grant CAP_W");
+  ASSERT_EQ(ipc_cap_grant(pid, scoped_gw, CAP_W, 0x2222ULL, 0), EIPC_PERM,
+            "cap_grant badge forgery rejected");
 
-  struct ipc_request_msg hreq;
-  struct ipc_reply_msg hresp;
-  memset(&hreq, 0, sizeof(hreq));
-  ASSERT_EQ(ipc_recv(boot_srv, &hreq), EIPC_OK, "parent recv plain call");
-  ASSERT_EQ(ipc_grant_cap(hreq.rcvid, sup, CAP_R, 0), EIPC_PERM, "plain ipc_call rejects grant_cap");
-  memset(&hresp, 0, sizeof(hresp));
-  ASSERT_EQ(ipc_reply(hreq.rcvid, &hresp), EIPC_OK, "parent reply plain call");
-
-  memset(&hreq, 0, sizeof(hreq));
-  ASSERT_EQ(ipc_recv(boot_srv, &hreq), EIPC_OK, "parent recv opt-in handshake");
-  ASSERT_EQ(hreq.sender_pid, pid, "handshake sender_pid matches child");
-  ASSERT_EQ(ipc_call(sup, &req, &resp), EIPC_DEAD, "target receiver==0 until ipc_grant_cap");
-
-  ASSERT_EQ(ipc_grant_cap(0, sup, CAP_R, 0), EIPC_INVAL, "grant_cap rcvid=0 rejected");
-  ASSERT_EQ(ipc_grant_cap(hreq.rcvid, sup, 0, 0), EIPC_INVAL, "grant_cap rights=0 rejected");
-  ASSERT_EQ(ipc_grant_cap(hreq.rcvid, gw_only, CAP_R, 0), EIPC_PERM, "GRANT_W cannot grant_cap CAP_R");
-  ASSERT_EQ(ipc_grant_cap(hreq.rcvid, gr_only, CAP_W, 0), EIPC_PERM, "GRANT_R cannot grant_cap CAP_W");
-  ASSERT_EQ(ipc_grant_cap(hreq.rcvid, scoped_gw, CAP_W, 0x2222ULL), EIPC_PERM, "grant_cap badge forgery rejected");
-
-  int srv_slot = ipc_grant_cap(hreq.rcvid, sup, CAP_R, 0);
-  ASSERT_EQ(srv_slot >= 0, 1, "grant_cap installs CAP_R directly into child");
-  // Second CAP_R on already-occupied endpoint must fail with EIPC_BUSY while quota remains!
-  ASSERT_EQ(ipc_grant_cap(hreq.rcvid, sup, CAP_R, 0), EIPC_BUSY, "grant_cap second CAP_R rejected EIPC_BUSY");
+  int srv_slot = ipc_cap_grant(pid, sup, CAP_R, 0, "child.srv");
+  ASSERT_EQ(srv_slot, 0, "cap_grant installs CAP_R at slot 0 in clean child");
+  ASSERT_EQ(ipc_cap_grant(pid, sup, CAP_R, 0, 0), EIPC_BUSY, "second CAP_R rejected EIPC_BUSY");
   ASSERT_EQ(ipc_cap_mint(sup, CAP_R, 0), EIPC_BUSY, "mint second CAP_R rejected EIPC_BUSY");
+  ASSERT_EQ(ipc_cap_grant(pid, echo_raw, CAP_W, 0, "child.srv"), EIPC_BUSY,
+            "duplicate capability name in FROZEN child rejected EIPC_BUSY");
 
-  int cli_slot = ipc_grant_cap(hreq.rcvid, echo_raw, CAP_W, 0xCAFEULL);
-  ASSERT_EQ(cli_slot >= 0, 1, "grant_cap installs badged CAP_W directly into child");
-  ASSERT_EQ(ipc_grant_cap(hreq.rcvid, echo_raw, CAP_W, 0), EIPC_PERM, "grant_cap beyond max_caps rejected");
+  int cli_slot = ipc_cap_grant(pid, echo_raw, CAP_W, 0xCAFEULL, "child.echo");
+  ASSERT_EQ(cli_slot, 1, "cap_grant installs badged CAP_W at slot 1");
 
-  memset(&hresp, 0, sizeof(hresp));
-  hresp.status = 0;
-  hresp.data[0] = (uint64)srv_slot;
-  hresp.data[1] = (uint64)cli_slot;
-  ASSERT_EQ(ipc_reply(hreq.rcvid, &hresp), EIPC_OK, "parent reply handshake");
-  ASSERT_EQ(ipc_grant_cap(hreq.rcvid, echo_raw, CAP_W, 0), EIPC_DEAD, "spent rcvid rejected by grant_cap");
-  ASSERT_EQ(ipc_close(boot_srv), EIPC_OK, "parent close boot_srv");
+  ASSERT_EQ(proc_resume(pid), 0, "proc_resume transitions FROZEN child to RUNNABLE");
+  ASSERT_EQ(proc_resume(pid), -1, "second proc_resume rejected");
+  ASSERT_EQ(ipc_cap_grant(pid, echo_raw, CAP_W, 0, 0), EIPC_PERM,
+            "cap_grant rejected after proc_resume");
 
   memset(&req, 0, sizeof(req));
   memset(&resp, 0, sizeof(resp));
@@ -1541,9 +1512,52 @@ test_ipc_grant_cap_zero_temp_cap_r(void)
   ASSERT_EQ(ipc_close(echo_raw), EIPC_OK, "close echo_raw");
 
   int st = 0;
-  wait(&st);
+  ASSERT_EQ(wait(&st), pid, "wait FROZEN-assembled child");
   ASSERT_EQ(st, 0, "child exit");
   ASSERT_EQ(ipc_call(sup, &req, &resp), EIPC_DEAD, "target receiver==0 again after child exits");
+
+  // Abort test 1: kill() on an unresumed FROZEN child holding CAP_R must release
+  // CAP_R cleanly and allow parent wait() to reap it without proc leaks.
+  int abort_pid = fork_frozen(FORK_CLEAN_CAPS);
+  ASSERT_EQ(abort_pid > 0, 1, "fork_frozen abort_pid");
+  ASSERT_EQ(ipc_cap_grant(abort_pid, sup, CAP_R, 0, 0), 0, "grant CAP_R to abort_pid");
+  ASSERT_EQ(kill(abort_pid), 0, "kill unresumed FROZEN child");
+  ASSERT_EQ(wait(&st), abort_pid, "reap killed FROZEN child");
+  ASSERT_EQ(st, -1, "killed FROZEN child xstate == -1");
+  ASSERT_EQ(ipc_call(sup, &req, &resp), EIPC_DEAD, "CAP_R released on FROZEN kill");
+
+  // Abort test 2: if a creator exits while holding an unresumed FROZEN grandchild,
+  // reparent() must auto-abort the FROZEN orphan and release its granted CAP_R.
+  int mid = fork_frozen(0);
+  ASSERT_EQ(mid >= 0, 1, "fork_frozen mid creator");
+  if(mid == 0){
+    int mid_gr = ipc_cap_find("mid.gr");
+    if(mid_gr < 0)
+      exit(1);
+    int orphan = fork_frozen(FORK_CLEAN_CAPS);
+    if(orphan < 0)
+      exit(2);
+    if(orphan == 0)
+      exit(0);
+    if(ipc_cap_grant(orphan, mid_gr, CAP_R, 0, 0) < 0)
+      exit(3);
+    // Exit WITHOUT calling proc_resume(orphan) or kill(orphan)!
+    exit(0);
+  }
+  ASSERT_EQ(ipc_cap_grant(mid, gr_only, CAP_GRANT_R, 0, "mid.gr") >= 0, 1,
+            "delegate CAP_GRANT_R to FROZEN mid creator");
+  ASSERT_EQ(proc_resume(mid), 0, "resume mid creator");
+  ASSERT_EQ(wait(&st), mid, "reap mid creator");
+  ASSERT_EQ(st, 0, "mid creator exited cleanly");
+  int recovered_r = -1;
+  for(int tries = 0; tries < 20; tries++){
+    recovered_r = ipc_cap_mint(gr_only, CAP_R, 0);
+    if(recovered_r >= 0)
+      break;
+    pause(1);
+  }
+  ASSERT_EQ(recovered_r >= 0, 1, "reparent auto-aborted FROZEN orphan and freed CAP_R");
+  ASSERT_EQ(ipc_close(recovered_r), EIPC_OK, "close recovered_r");
 
   ASSERT_EQ(ipc_close(scoped_gw), EIPC_OK, "close scoped_gw");
   ASSERT_EQ(ipc_close(gr_only), EIPC_OK, "close gr_only");
@@ -1564,56 +1578,38 @@ test_aud02_restart_epoch_aba(void)
   int ep = ipc_ep_create();
   int sup_n = ipc_cap_mint(ep, CAP_N, 0);
 
-  int cmd_raw = ipc_ep_create();
-  int cmd_srv = ipc_cap_mint(cmd_raw, CAP_R, 0);
-  int cmd_cli = ipc_cap_mint(cmd_raw, CAP_W, 0);
-  ipc_close(cmd_raw);
-
   int done_raw = ipc_ep_create();
   int done_srv = ipc_cap_mint(done_raw, CAP_R, 0);
-  int done_cli = ipc_cap_mint(done_raw, CAP_W, 0);
-  ipc_close(done_raw);
-
-  const int ITERS = 120;
-  int wpid = fork();
-  if(wpid == 0){
-    struct ipc_request_msg m;
-    struct ipc_reply_msg r;
-    for(int iter = 0; iter < ITERS; iter++){
-      memset(&m, 0, sizeof(m));
-      memset(&r, 0, sizeof(r));
-      m.tag = (uint64)iter;
-      if(ipc_call_caps(cmd_cli, &m, &r, 1) != EIPC_OK)
-        break;
-      int srv1 = r.status;
-      ASSERT_EQ(srv1 >= 0, 1, "worker granted srv1");
-
-      // Notify parent that srv1 is installed, then race ipc_close(srv1)!
-      ASSERT_EQ(ipc_send(done_cli, &m), EIPC_OK, "worker signal ready");
-      if((iter & 3) == 0)
-        for(volatile int k = 0; k < 150; k++) ;
-      ASSERT_EQ(ipc_close(srv1), EIPC_OK, "worker close srv1");
-      ASSERT_EQ(ipc_send(done_cli, &m), EIPC_OK, "worker signal closed");
-    }
-    ipc_close(cmd_cli);
-    ipc_close(done_cli);
-    exit(0);
-  }
-  ipc_close(cmd_cli);
-  ipc_close(done_cli);
 
   struct ipc_request_msg m;
   struct ipc_reply_msg r;
+  int st = 0;
+  const int ITERS = 48;
   for(int iter = 0; iter < ITERS; iter++){
-    ASSERT_EQ(ipc_recv(cmd_srv, &m), EIPC_OK, "parent recv cap request");
-    int gslot = ipc_grant_cap(m.rcvid, ep, CAP_R, 0);
-    ASSERT_EQ(gslot >= 0, 1, "parent grant srv1 CAP_R");
-    memset(&r, 0, sizeof(r));
-    r.status = gslot;
-    ASSERT_EQ(ipc_reply(m.rcvid, &r), EIPC_OK, "parent reply srv1");
+    int wpid = fork_frozen(FORK_CLEAN_CAPS);
+    ASSERT_EQ(wpid >= 0, 1, "AUD-02 fork_frozen worker");
+    if(wpid == 0){
+      struct ipc_request_msg wm;
+      memset(&wm, 0, sizeof(wm));
+      wm.tag = (uint64)iter;
+      // Slot 0 = granted CAP_R on ep, slot 1 = granted CAP_W on done_raw.
+      if(ipc_send(1, &wm) != EIPC_OK)
+        exit(1);
+      if((iter & 3) == 0)
+        for(volatile int k = 0; k < 150; k++) ;
+      if(ipc_close(0) != EIPC_OK)
+        exit(2);
+      if(ipc_send(1, &wm) != EIPC_OK)
+        exit(3);
+      ipc_close(1);
+      exit(0);
+    }
+    ASSERT_EQ(ipc_cap_grant(wpid, ep, CAP_R, 0, 0), 0, "parent grant srv1 CAP_R");
+    ASSERT_EQ(ipc_cap_grant(wpid, done_raw, CAP_W, 0, 0), 1, "parent grant done_cli");
+    ASSERT_EQ(proc_resume(wpid), 0, "parent resume AUD-02 worker");
 
     ASSERT_EQ(ipc_recv(done_srv, &m), EIPC_OK, "parent wait srv1 ready");
-    // Spin until the exact moment worker's ipc_close(srv1) clears ep->receiver = 0
+    // Spin until the exact moment worker's ipc_close(0) clears ep->receiver = 0
     // (while worker may still be racing in teardown).
     while(ipc_notify(sup_n, 1ULL) != EIPC_DEAD)
       ;
@@ -1622,20 +1618,20 @@ test_aud02_restart_epoch_aba(void)
     ASSERT_EQ(srv2 >= 0, 1, "parent mint successor srv2 on same ep");
     ASSERT_EQ(ipc_notify(sup_n, 2ULL), EIPC_OK, "notify successor srv2 on same ep");
 
-    // Wait until worker's ipc_close(srv1) has fully returned.
+    // Wait until worker's ipc_close(0) has fully returned.
     ASSERT_EQ(ipc_recv(done_srv, &m), EIPC_OK, "parent wait worker close complete");
 
     ASSERT_EQ(ipc_recv(srv2, &m), EIPC_OK, "recv notification on surviving srv2");
     ASSERT_EQ(m.tag, IPC_TAG_NOTIFY, "srv2 notify tag");
     ASSERT_EQ(m.notify, 2ULL, "srv2 notify bit");
     ASSERT_EQ(ipc_close(srv2), EIPC_OK, "parent close srv2");
+
+    ASSERT_EQ(wait(&st), wpid, "reap AUD-02 worker");
+    ASSERT_EQ(st, 0, "AUD-02 worker clean exit");
   }
 
-  int st = 0;
-  wait(&st);
-  ASSERT_EQ(st, 0, "AUD-02 worker clean exit");
-  ipc_close(cmd_srv);
   ipc_close(done_srv);
+  ipc_close(done_raw);
   ipc_close(sup_n);
   ipc_close(ep);
 
@@ -1718,8 +1714,8 @@ test_ipc_topology_tier_truncation(void)
   ASSERT_EQ(proc_set_tier(-5, 10), -1, "negative pid rejected");
   ASSERT_EQ(proc_set_tier(1, 10), -1, "setting init (non-child) tier rejected");
 
-  // Remote proc_set_tier(child_pid, tier) must ONLY succeed while child is frozen
-  // in BLOCKED_REPLY on parent (rejected when child is running/sleeping elsewhere).
+  // Remote proc_set_tier(child_pid, tier) must ONLY succeed while child is FROZEN
+  // prior to proc_resume() (rejected when child is already running or sleeping).
   int free_child = fork();
   ASSERT_EQ(free_child >= 0, 1, "fork free_child");
   if(free_child == 0){
@@ -1809,7 +1805,7 @@ test_ipc_topology_tier_truncation(void)
   }
 
   // Spawn Mid process at tier 15: tests self-call (15->15), lateral sibling call
-  // (15->15) across ipc_call/ipc_call_grant/ipc_call_caps/ipc_send, upward call
+  // (15->15) across ipc_call/ipc_call_grant/ipc_send, upward call
   // to untiered parent (15->0), and valid downward call (15->25).
   struct cap_grant_spec mid_specs[5] = {
     { mid_ep,  CAP_R, 0 },
@@ -1838,7 +1834,6 @@ test_ipc_topology_tier_truncation(void)
     // Lateral sibling call (15 -> 15) truncated across all blocking send variants.
     TOPO_CHECK(ipc_call(mid_slots[2], &dreq, &drep) == EIPC_TOPO, 45);
     TOPO_CHECK(ipc_call_grant(mid_slots[2], &dreq, &drep, &g, 1) == EIPC_TOPO, 46);
-    TOPO_CHECK(ipc_call_caps(mid_slots[2], &dreq, &drep, 1) == EIPC_TOPO, 47);
     TOPO_CHECK(ipc_send(mid_slots[2], &dreq) == EIPC_TOPO, 48);
     // Upward call to untiered parent process (15 -> 0) truncated.
     TOPO_CHECK(ipc_call(mid_slots[3], &dreq, &drep) == EIPC_TOPO, 49);
@@ -1891,39 +1886,20 @@ test_ipc_topology_tier_truncation(void)
     ASSERT_EQ(st, 0, "DAG child clean exit");
   }
 
-  // Verify write-once immutability across fork(), user domain ceiling (99 < vfsd 110),
-  // parent remote bootstrap domain gate (< 100), and upward wait() rejection.
-  int boot_gate_raw = ipc_ep_create();
-  int boot_gate_srv = ipc_cap_mint(boot_gate_raw, CAP_R, 0);
-  int boot_gate_cli = ipc_cap_mint(boot_gate_raw, CAP_W, 0);
-  ipc_close(boot_gate_raw);
-  int bg_pid = fork();
-  ASSERT_EQ(bg_pid >= 0, 1, "fork boot_gate child");
+  // Verify write-once immutability across fork/fork_frozen, user domain ceiling
+  // (99 < vfsd 110), FROZEN child remote domain gate (< 100), and upward wait() rejection.
+  int bg_pid = fork_frozen(0);
+  ASSERT_EQ(bg_pid >= 0, 1, "fork_frozen boot_gate child");
   if(bg_pid == 0){
-    ipc_close(boot_gate_srv);
-    struct ipc_request_msg hreq;
-    struct ipc_reply_msg hrep;
-    memset(&hreq, 0, sizeof(hreq));
-    memset(&hrep, 0, sizeof(hrep));
-    hreq.tag = 1;
-    TOPO_CHECK(ipc_call(boot_gate_cli, &hreq, &hrep) == EIPC_OK, 58);
-    ipc_close(boot_gate_cli);
     TOPO_CHECK(proc_get_tier() == PROC_TIER_USER_MAX, 59);
     TOPO_CHECK(proc_set_tier(0, PROC_TIER_USER_MAX) == -1, 60);
     exit(0);
   }
-  ipc_close(boot_gate_cli);
-  struct ipc_request_msg bg_req;
-  struct ipc_reply_msg bg_rep;
-  memset(&bg_req, 0, sizeof(bg_req));
-  memset(&bg_rep, 0, sizeof(bg_rep));
-  ASSERT_EQ(ipc_recv(boot_gate_srv, &bg_req), EIPC_OK, "recv boot_gate handshake");
-  // Non-init parent cannot assign service tier >= 100 even to BLOCKED_REPLY child!
+  // Non-init parent cannot assign service tier >= 100 even to FROZEN child!
   ASSERT_EQ(proc_set_tier(bg_pid, PROC_TIER_SVC_MIN), -1, "remote service tier 100 rejected");
   ASSERT_EQ(proc_set_tier(bg_pid, PROC_TIER_USER_MAX), 0, "remote user max tier 99 allowed once");
   ASSERT_EQ(proc_set_tier(bg_pid, PROC_TIER_USER_MAX), -1, "second remote set_tier rejected (write-once)");
-  ASSERT_EQ(ipc_reply(bg_req.rcvid, &bg_rep), EIPC_OK, "reply boot_gate handshake");
-  ipc_close(boot_gate_srv);
+  ASSERT_EQ(proc_resume(bg_pid), 0, "resume tiered FROZEN child");
   wait(&st);
   ASSERT_EQ(st, 0, "boot_gate child clean exit");
 
@@ -1982,15 +1958,15 @@ test_ipc_topology_tier_truncation(void)
   wait(&st);
   ASSERT_EQ(st, 0, "write-once user ceiling & service domain isolation");
 
-  // Verify that promoting a BLOCKED_REPLY child to tier > 0 blocks the parent
-  // from starting 2-hop/N-hop blocking IPC, wait(), or locking its own tier
-  // until the parent replies to that child.
+  // Verify that once resumed, remote proc_set_tier(child_pid, ...) is strictly
+  // rejected even when the child is parked in BLOCKED_REPLY on the parent
+  // (preventing inverted wait edges from ever forming at runtime).
   int inv_raw = ipc_ep_create();
   int inv_srv = ipc_cap_mint(inv_raw, CAP_R, 0);
   int inv_cli = ipc_cap_mint(inv_raw, CAP_W, 0);
   ipc_close(inv_raw);
   int inv_child = fork();
-  ASSERT_EQ(inv_child >= 0, 1, "fork inverted-wait child");
+  ASSERT_EQ(inv_child >= 0, 1, "fork BLOCKED_REPLY child");
   if(inv_child == 0){
     ipc_close(inv_srv);
     struct ipc_request_msg hreq;
@@ -1999,6 +1975,7 @@ test_ipc_topology_tier_truncation(void)
     memset(&hrep, 0, sizeof(hrep));
     hreq.tag = 0x42;
     TOPO_CHECK(ipc_call(inv_cli, &hreq, &hrep) == EIPC_OK && hrep.status == 7, 76);
+    TOPO_CHECK(proc_get_tier() == PROC_TIER_FREE, 77);
     ipc_close(inv_cli);
     exit(0);
   }
@@ -2007,24 +1984,15 @@ test_ipc_topology_tier_truncation(void)
   struct ipc_reply_msg irep;
   memset(&ireq, 0, sizeof(ireq));
   memset(&irep, 0, sizeof(irep));
-  ASSERT_EQ(ipc_recv(inv_srv, &ireq), EIPC_OK, "recv inverted-wait handshake");
-  ASSERT_EQ(proc_set_tier(inv_child, 20), 0, "promote BLOCKED_REPLY child to tier 20");
-  // While inv_child(20) is blocked on us, any blocking call, wait, or self-tier must fail.
-  struct ipc_request_msg ping_req;
-  struct ipc_reply_msg ping_rep;
-  memset(&ping_req, 0, sizeof(ping_req));
-  memset(&ping_rep, 0, sizeof(ping_rep));
-  ping_req.tag = VFS_OP_PING;
-  ASSERT_EQ(ipc_call(vfs_cap(), &ping_req, &ping_rep), EIPC_TOPO, "blocking call rejected while holding tiered child");
-  ASSERT_EQ(wait(&st), -1, "wait() rejected while holding tiered child");
-  ASSERT_EQ(proc_set_tier(0, 10), -1, "self set_tier rejected while holding tiered child");
-  // Once we reply, out-degree restriction clears immediately.
+  ASSERT_EQ(ipc_recv(inv_srv, &ireq), EIPC_OK, "recv BLOCKED_REPLY handshake");
+  ASSERT_EQ(proc_set_tier(inv_child, 20), -1, "remote set_tier on BLOCKED_REPLY child rejected");
+  ASSERT_EQ(ipc_cap_grant(inv_child, inv_srv, CAP_R, 0, 0), EIPC_PERM,
+            "ipc_cap_grant on BLOCKED_REPLY child rejected");
   irep.status = 7;
-  ASSERT_EQ(ipc_reply(ireq.rcvid, &irep), EIPC_OK, "reply clears inverted-wait guard");
+  ASSERT_EQ(ipc_reply(ireq.rcvid, &irep), EIPC_OK, "reply to BLOCKED_REPLY child");
   ipc_close(inv_srv);
-  ASSERT_EQ(ipc_call(vfs_cap(), &ping_req, &ping_rep), EIPC_OK, "blocking call succeeds after reply");
-  ASSERT_EQ(wait(&st), inv_child, "reap inverted-wait child");
-  ASSERT_EQ(st, 0, "inverted-wait child clean exit");
+  ASSERT_EQ(wait(&st), inv_child, "reap BLOCKED_REPLY child");
+  ASSERT_EQ(st, 0, "BLOCKED_REPLY child clean exit");
 
   printf("OK\n");
 }
@@ -2034,8 +2002,9 @@ test_audit_p1_regressions(void)
 {
   printf("[15b] testing fork/grant lock order and reply_recv validation... ");
 
-  // 1. Stress concurrent fork() against ipc_grant_cap() with forged rcvids on
-  //    a shared endpoint (regression for C-01 p->lock <-> ep->lock AB-BA deadlock).
+  // 1. Stress concurrent fork()/fork_frozen() against ipc_cap_grant() with
+  //    arbitrary/racing PIDs on a shared endpoint (regression for C-01
+  //    p->lock <-> ep->lock AB-BA deadlock).
   int ep = ipc_ep_create();
   ASSERT_EQ(ep >= 0, 1, "C-01 ep create");
   int cli_w = ipc_cap_mint(ep, CAP_W, 0);
@@ -2045,13 +2014,10 @@ test_audit_p1_regressions(void)
   ASSERT_EQ(spammer >= 0, 1, "C-01 fork spammer");
   if(spammer == 0){
     ipc_close(cli_w);
-    // Child only inherited CAP_W if any; create its own factory to spam ipc_grant_cap.
     int lep = ipc_ep_create();
     for(int round = 0; round < 16; round++){
-      for(uint64 idx = 0; idx < 64; idx++){
-        uint64 forged = (1ULL << 7) | idx;
-        (void)ipc_grant_cap(forged, lep, CAP_W, 0);
-      }
+      for(int pid = 1; pid < 96; pid++)
+        (void)ipc_cap_grant(pid, lep, CAP_W, 0, 0);
     }
     ipc_close(lep);
     exit(0);
@@ -2059,15 +2025,17 @@ test_audit_p1_regressions(void)
 
   int spammer_reaped = 0;
   for(int i = 0; i < 24; i++){
-    int p = fork();
-    ASSERT_EQ(p >= 0, 1, "C-01 fork worker");
+    int p = fork_frozen(0);
+    ASSERT_EQ(p >= 0, 1, "C-01 fork_frozen worker");
     if(p == 0){
       ipc_close(cli_w);
       exit(0);
     }
-    // Also spam ipc_grant_cap on the shared ep while child forks/exits.
-    for(uint64 idx = 0; idx < 16; idx++)
-      (void)ipc_grant_cap((1ULL << 7) | idx, ep, CAP_W, 0);
+    ASSERT_EQ(ipc_cap_grant(p, ep, CAP_W, 0, 0) >= 0, 1, "C-01 grant to frozen child");
+    ASSERT_EQ(proc_resume(p), 0, "C-01 resume worker");
+    // Also spam ipc_cap_grant across nearby PIDs while child runs/exits.
+    for(int pid = 1; pid < 32; pid++)
+      (void)ipc_cap_grant(pid, ep, CAP_W, 0, 0);
     for(;;){
       int st = -1;
       int w = wait(&st);
@@ -2254,9 +2222,9 @@ test_cap_name_table_and_inheritance(void)
   ASSERT_EQ(ipc_cap_find("ep.temp"), EIPC_NOENT, "closed slot name gone");
   ASSERT_EQ(ipc_cap_set_name(ep_a, "ep.temp"), EIPC_OK, "reuse closed slot name");
 
-  // Verify ipc_grant_cap installs an unnamed slot in caller (never leaks granter's label),
-  // and verify fork() + execve(..., empty_envp) preserve CAP_W/CAP_N names while stripping
-  // parent CAP_R / CAP_GRANT_* names.
+  // Verify ipc_cap_grant with NULL name installs an unnamed slot in FROZEN child
+  // (never leaks granter's label), and verify fork_frozen() + execve(..., empty_envp)
+  // preserve CAP_W/CAP_N names while stripping parent CAP_R / CAP_GRANT_* names.
   int srv_r = ipc_cap_mint(ep_a, CAP_R, 0);
   int cli_w = ipc_cap_mint(ep_a, CAP_W, 0x77ULL);
   int cli_n = ipc_cap_mint(ep_a, CAP_N, 0);
@@ -2266,8 +2234,8 @@ test_cap_name_table_and_inheritance(void)
   ASSERT_EQ(ipc_cap_set_name(cli_w, "probe.exec.w"), EIPC_OK, "name inheritable w");
   ASSERT_EQ(ipc_cap_set_name(cli_n, "probe.exec.n"), EIPC_OK, "name inheritable n");
 
-  int pid = fork();
-  ASSERT_EQ(pid >= 0, 1, "fork for cap name inheritance");
+  int pid = fork_frozen(0);
+  ASSERT_EQ(pid >= 0, 1, "fork_frozen for cap name inheritance");
   if(pid == 0){
     if(ipc_cap_find("probe.parent.ctl") != EIPC_NOENT ||
        ipc_cap_find("probe.parent.r") != EIPC_NOENT)
@@ -2275,6 +2243,26 @@ test_cap_name_table_and_inheritance(void)
     if(ipc_cap_find("probe.exec.w") != cli_w ||
        ipc_cap_find("probe.exec.n") != cli_n)
       exit(2);
+
+    // Unnamed capability granted by parent from named ep_a must arrive with name == ""
+    // without leaking "probe.parent.ctl".
+    int vcap = vfs_cap();
+    int anon_slot = -1;
+    int anon_cnt = 0;
+    char gname[NCAPNAME];
+    for(int s = 0; s < NOIPC; s++){
+      if(s == vcap || s == cli_w || s == cli_n)
+        continue;
+      if(ipc_cap_get_name(s, gname, sizeof(gname)) >= 0){
+        anon_slot = s;
+        anon_cnt++;
+      }
+    }
+    if(anon_cnt != 1 || anon_slot < 0)
+      exit(6);
+    if(ipc_cap_get_name(anon_slot, gname, sizeof(gname)) != 0 || gname[0] != '\0')
+      exit(7);
+    ipc_close(anon_slot);
 
     // Child can reuse parent's stripped CAP_R name and also create a retained CAP_R across execve.
     int local_ep = ipc_ep_create();
@@ -2287,20 +2275,6 @@ test_cap_name_table_and_inheritance(void)
     if(ipc_cap_set_name(local_r, "probe.exec.r") != EIPC_OK)
       exit(5);
 
-    // Also test ipc_grant_cap from parent arrives unnamed ("") before execve.
-    struct ipc_request_msg greq;
-    struct ipc_reply_msg grep;
-    memset(&greq, 0, sizeof(greq));
-    memset(&grep, 0, sizeof(grep));
-    greq.tag = 0xC0DEULL;
-    if(ipc_call_caps(cli_w, &greq, &grep, 1) != EIPC_OK || grep.status < 0)
-      exit(6);
-    int gslot = grep.status;
-    char gname[NCAPNAME];
-    if(ipc_cap_get_name(gslot, gname, sizeof(gname)) != 0 || gname[0] != '\0')
-      exit(7);
-    ipc_close(gslot);
-
     char *pargv[] = { "ipctest", "--exec-cap-probe", 0 };
     char *empty_envp[] = { 0 };
     execve("ipctest", pargv, empty_envp);
@@ -2308,18 +2282,11 @@ test_cap_name_table_and_inheritance(void)
     exit(8);
   }
 
-  // Parent serves child's pre-exec grant_cap request, then receives post-exec notify + send!
+  int granted = ipc_cap_grant(pid, ep_a, CAP_W, 0x88ULL, 0);
+  ASSERT_EQ(granted >= 0, 1, "parent ipc_cap_grant unnamed from named ep_a");
+  ASSERT_EQ(proc_resume(pid), 0, "resume cap-name child");
+
   struct ipc_request_msg req;
-  struct ipc_reply_msg rep;
-  memset(&req, 0, sizeof(req));
-  memset(&rep, 0, sizeof(rep));
-  ASSERT_EQ(ipc_recv(srv_r, &req), EIPC_OK, "parent recv pre-exec grant req");
-  ASSERT_EQ(req.tag, 0xC0DEULL, "pre-exec grant tag");
-  ASSERT_EQ(req.badge, 0x77ULL, "pre-exec badged CAP_W");
-  int granted = ipc_grant_cap(req.rcvid, ep_a, CAP_W, 0x88ULL);
-  ASSERT_EQ(granted >= 0, 1, "parent grant_cap from named ep_a");
-  rep.status = granted;
-  ASSERT_EQ(ipc_reply(req.rcvid, &rep), EIPC_OK, "parent reply grant slot");
 
   int got_notify = 0, got_msg = 0;
   for(int k = 0; k < 2; k++){
@@ -2415,7 +2382,7 @@ acall_recv_reap(int rep_r, struct ipc_async_done *out, int max_n)
 
 // 16. Test kernel AsyncCall primitive (ipc_acall / ipc_areap):
 //   - Concurrent 16x out-of-order replies + bidirectional grants + CAP_R-only reply_ep
-//   - Partial ipc_areap() level-triggered re-arm + ipc_grant_cap rejection on async rcvid
+//   - Partial ipc_areap() level-triggered re-arm + per-proc quota enforcement
 //   - Lazy sbrk + concurrent sbrk(+/-) stress with in-flight grant copies
 //   - Concurrent fork() + COW same-page write isolation during in-flight IPC_GRANT_W
 //   - Caller exec() & kill() drain of queued/in-service/grant-copying async slots (zero leak)
@@ -2428,7 +2395,7 @@ test_async_call_primitive(void)
 
   // --- Part A: 16 concurrent calls, out-of-order replies, bidirectional grants,
   //             CAP_R-only reply_ep (no CAP_W/N/GRANT_W), partial reap re-arm,
-  //             quota EIPC_BUSY, self-call EIPC_BUSY, bad args, ipc_grant_cap reject ---
+  //             quota EIPC_BUSY, self-call EIPC_BUSY, bad args ---
   int srv_ep = ipc_ep_create();
   ASSERT_EQ(srv_ep >= 0, 1, "acall srv_ep create");
   int srv_w = ipc_cap_mint(srv_ep, CAP_W, 0xA51CULL);
@@ -2456,10 +2423,6 @@ test_async_call_primitive(void)
       ASSERT_EQ(reqs[i].grant_len[1], 256, "acall grant[1] len");
       ASSERT_EQ(reqs[i].grant_flags[1], IPC_GRANT_W, "acall grant[1] flags");
     }
-
-    // ipc_grant_cap MUST reject async rcvid with EIPC_INVAL
-    ASSERT_EQ(ipc_grant_cap(reqs[0].rcvid, gwcap, CAP_W, 1), EIPC_INVAL,
-              "ipc_grant_cap rejects async rcvid");
 
     // Reply in reverse order (out-of-order) after bidirectional grant transform
     for(int i = NIPC_ASYNC_PER_PROC - 1; i >= 0; i--){
@@ -2889,7 +2852,7 @@ main(int argc, char *argv[])
   test_call_grant_multi_slot_and_fs_pipeline();
   test_ipc_grant_safety_cow_lazy_and_kill();
   test_cap_grant_rw_supervisor_isolation();
-  test_ipc_grant_cap_zero_temp_cap_r();
+  test_frozen_ipc_cap_grant_and_abort();
   test_aud02_restart_epoch_aba();
   test_ipc_topology_tier_truncation();
   test_cap_name_table_and_inheritance();
