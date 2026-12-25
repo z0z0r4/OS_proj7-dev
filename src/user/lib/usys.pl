@@ -72,7 +72,7 @@ entry("ipc_acall");
 entry("ipc_areap");
 entry("proc_set_tier");
 entry("proc_get_tier");
-entry("exec_boot");
+entry("proc_create");
 entry("proc_vm_reset");
 entry("proc_vm_alloc");
 entry("proc_vm_write");

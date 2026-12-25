@@ -176,6 +176,7 @@ struct proc {
   int pid;                     // Process ID
   int flags;                   // Process role flags (e.g., PFLAG_SERVICE)
   struct proc *frozen_owner;   // Creator (initproc or procd) while state == FROZEN
+  int need_commit;             // 1 when cold-created via proc_create (requires commit in proc_resume)
   struct proc *dead_next;      // Intrusive link on pm dead_queue (protected by pm_lock)
   int exit_queued;             // 1 while queued on dead_queue awaiting proc_reap
   int reaped_by_pm;            // 1 after proc_reap until proc_free releases slot

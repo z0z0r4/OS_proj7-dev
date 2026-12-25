@@ -1421,6 +1421,8 @@ test_frozen_ipc_cap_grant_and_abort(void)
   // Direct privileged task/PM kernel primitives must be rejected for user apps.
   ASSERT_EQ(fork_frozen(0, 0), -1, "unprivileged direct fork_frozen rejected");
   ASSERT_EQ(fork_frozen(0, FORK_SVC), -1, "unprivileged direct FORK_SVC rejected");
+  ASSERT_EQ(proc_create(0), -1, "unprivileged direct proc_create rejected");
+  ASSERT_EQ(proc_create(FORK_SVC), -1, "unprivileged proc_create FORK_SVC rejected");
   ASSERT_EQ(proc_resume(1, 0), -1, "unprivileged proc_resume rejected");
   ASSERT_EQ(proc_abort(1), -1, "unprivileged proc_abort rejected");
   ASSERT_EQ(proc_kill(1), -1, "unprivileged proc_kill rejected");

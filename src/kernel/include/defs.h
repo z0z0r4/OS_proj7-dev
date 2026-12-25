@@ -4,12 +4,7 @@ struct spinlock;
 struct ipc_endpoint;
 struct ipc_request_msg;
 struct ipc_reply_msg;
-struct initramfs_entry;
 struct dev_info;
-
-// initramfs.c
-void            initramfsinit(void);
-int             initramfs_lookup(const char*, struct initramfs_entry*);
 
 // hal.c
 void            hal_intr_init(void);
@@ -40,9 +35,6 @@ void            early_uart_init(void);
 void            early_uart_putc(int);
 void            early_uart_puts(const char*);
 
-// exec.c
-int             kexec_boot(char*, char**);
-
 // kalloc.c
 void*           kalloc(void);
 void            kfree(void *);
@@ -59,6 +51,7 @@ void            printfinit(void);
 int             cpuid(void);
 void            kexit(int);
 int             kfork_frozen(uint64, int);
+int             kproc_create(int);
 int             kproc_resume(int, uint64);
 int             kproc_abort(int);
 int             kproc_kill(int);

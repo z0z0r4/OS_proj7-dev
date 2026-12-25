@@ -229,44 +229,10 @@ sys_proc_vm_write(void)
   return (uint64)kproc_vm_write(pid, dst_va, src_va, len);
 }
 
-#define BOOT_ARGBUF_SZ 256
-
 uint64
-sys_exec_boot(void)
+sys_proc_create(void)
 {
-  struct proc *p = myproc();
-  if(p != initproc && (p->flags & PFLAG_SERVICE) == 0)
-    return (uint64)-1;
-
-  char path[MAXPATH], *argv[MAXARG + 1], argbuf[BOOT_ARGBUF_SZ];
-  uint64 uargv, ustr;
-  int off = 0;
-
-  argaddr(1, &uargv);
-  if(uargv == 0 || argstr(0, path, MAXPATH) < 0)
-    return (uint64)-1;
-
-  for(int i = 0; ; i++){
-    if(i > MAXARG)
-      return (uint64)-1;
-    uint64 addr = uargv + sizeof(uint64) * (uint64)i;
-    if(addr < uargv || fetchaddr(addr, &ustr) < 0)
-      return (uint64)-1;
-    if(ustr == 0){
-      argv[i] = 0;
-      break;
-    }
-    if(i == MAXARG)
-      return (uint64)-1;
-    int rem = BOOT_ARGBUF_SZ - off;
-    if(rem <= 0)
-      return (uint64)-1;
-    int slen = fetchstr(ustr, argbuf + off, rem);
-    if(slen < 0)
-      return (uint64)-1;
-    argv[i] = argbuf + off;
-    off += slen + 1;
-  }
-
-  return (uint64)kexec_boot(path, argv);
+  int flags;
+  argint(0, &flags);
+  return (uint64)kproc_create(flags);
 }

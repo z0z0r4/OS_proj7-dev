@@ -494,8 +494,9 @@ test_privilege_isolation(void)
     fail("ordinary process allowed to kill init or procd");
 
   // Privileged kernel task/VM/PM syscalls must be strictly rejected for ordinary users.
-  if(fork_frozen(0, 0) != -1 || fork_frozen(0, FORK_SVC) != -1)
-    fail("ordinary process allowed direct fork_frozen()");
+  if(fork_frozen(0, 0) != -1 || fork_frozen(0, FORK_SVC) != -1 ||
+     proc_create(0) != -1 || proc_create(FORK_SVC) != -1)
+    fail("ordinary process allowed direct fork_frozen() / proc_create()");
   if(proc_fork_cfg(FORK_SVC, 0, 0, 0) != -1 ||
      proc_fork_cfg(FORK_SVC | FORK_CLEAN_CAPS, 0, 0, 0) != -1 ||
      proc_fork_cfg(0x100, 0, 0, 0) != -1)
@@ -572,8 +573,6 @@ test_privilege_isolation(void)
     fail("fork for /boot exec isolation check failed");
   if(bpid == 0){
     char *bargv[] = { "init", 0 };
-    if(exec_boot("/boot/init", bargv) != -1)
-      exit(1);
     if(exec("/boot/init", bargv) != -1)
       exit(2);
     if(exec("/boot/procd", bargv) != -1)
@@ -584,7 +583,7 @@ test_privilege_isolation(void)
   }
   int bst = -1;
   if(wait(&bst) != bpid || bst != 0)
-    fail("ordinary process bypassed vfsd/procd into /boot initramfs");
+    fail("ordinary process bypassed vfsd/procd into /boot namespace");
 
   // Mid-exec OOM test across point_of_no_return:
   // Sibling holds nearly all physical RAM so a tiny victim child has enough

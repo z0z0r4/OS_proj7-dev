@@ -120,7 +120,7 @@ extern uint64 sys_proc_abort(void);
 extern uint64 sys_ipc_cap_grant(void);
 extern uint64 sys_proc_set_tier(void);
 extern uint64 sys_proc_get_tier(void);
-extern uint64 sys_exec_boot(void);
+extern uint64 sys_proc_create(void);
 extern uint64 sys_ipc_cap_set_name(void);
 extern uint64 sys_ipc_cap_get_name(void);
 extern uint64 sys_ipc_cap_find(void);
@@ -173,7 +173,7 @@ static uint64 (*syscalls[])(void) = {
 [SYS_ipc_cap_grant]      sys_ipc_cap_grant,
 [SYS_proc_set_tier]      sys_proc_set_tier,
 [SYS_proc_get_tier]      sys_proc_get_tier,
-[SYS_exec_boot]          sys_exec_boot,
+[SYS_proc_create]        sys_proc_create,
 [SYS_ipc_cap_set_name]   sys_ipc_cap_set_name,
 [SYS_ipc_cap_get_name]   sys_ipc_cap_get_name,
 [SYS_ipc_cap_find]       sys_ipc_cap_find,

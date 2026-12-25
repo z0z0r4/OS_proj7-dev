@@ -2,6 +2,8 @@
 #include "param.h"
 #include "memlayout.h"
 #include "riscv.h"
+#include "vm.h"
+#include "elf.h"
 #include "spinlock.h"
 #include "proc.h"
 #include "irq.h"
@@ -290,6 +292,7 @@ found:
   p->state = USED;
   p->flags = flags;
   p->frozen_owner = 0;
+  p->need_commit = 0;
   p->dead_next = 0;
   p->exit_queued = 0;
   p->reaped_by_pm = 0;
@@ -359,6 +362,7 @@ freeproc(struct proc *p)
   __atomic_store_n(&p->pid, 0, __ATOMIC_RELEASE);
   p->flags = 0;
   p->frozen_owner = 0;
+  p->need_commit = 0;
   p->dead_next = 0;
   p->exit_queued = 0;
   p->reaped_by_pm = 0;
@@ -424,16 +428,122 @@ proc_freepagetable(pagetable_t pagetable, uint64 sz)
   uvmfree(pagetable, sz);
 }
 
-// Set up first user process.
+extern const uchar _init_elf_start[];
+extern const uchar _init_elf_end[];
+
+// Load the single embedded root supervisor ELF (PID 1 / init) directly into
+// initproc's user page table at kernel boot. All other core services and user
+// programs are loaded entirely in user space by init and procd.
+static void
+load_root_init(struct proc *p)
+{
+  uint64 img_sz = (uint64)(_init_elf_end - _init_elf_start);
+  struct elfhdr elf;
+  if(img_sz < sizeof(elf))
+    panic("userinit: short init image");
+  memmove(&elf, _init_elf_start, sizeof(elf));
+  if(elf.magic != ELF_MAGIC || elf.phentsize != sizeof(struct proghdr) || elf.phnum == 0)
+    panic("userinit: bad init ELF");
+
+  int has_load = 0, entry_ok = 0;
+  uint64 sz = 0;
+  for(int i = 0; i < elf.phnum; i++){
+    uint64 poff = elf.phoff + (uint64)i * sizeof(struct proghdr);
+    if(poff > img_sz || sizeof(struct proghdr) > img_sz - poff)
+      panic("userinit: truncated phdr");
+    struct proghdr ph;
+    memmove(&ph, _init_elf_start + poff, sizeof(ph));
+    if(ph.type != ELF_PROG_LOAD)
+      continue;
+    if(ph.memsz < ph.filesz || (ph.vaddr % PGSIZE) != 0 || ph.vaddr < PGROUNDUP(sz))
+      panic("userinit: bad segment layout");
+    if(ph.vaddr + ph.memsz < ph.vaddr || ph.vaddr + ph.memsz > DEV_DMA_BASE)
+      panic("userinit: segment overflow");
+    if(ph.off > img_sz || ph.filesz > img_sz - ph.off)
+      panic("userinit: segment truncated");
+
+    if(ph.memsz > 0){
+      uint64 perm = (ph.flags & ELF_PROG_FLAG_EXEC) ? PTE_X : PTE_NX;
+      if(ph.flags & ELF_PROG_FLAG_WRITE)
+        perm |= PTE_W;
+      if(uvmalloc(p->pagetable, ph.vaddr, ph.vaddr + ph.memsz, perm) == 0)
+        panic("userinit: uvmalloc");
+      for(uint64 off = 0; off < ph.filesz; ){
+        uint64 va = ph.vaddr + off;
+        uint64 pa = walkaddr(p->pagetable, va);
+        if(pa == 0)
+          panic("userinit: walkaddr");
+        uint64 n = PGSIZE - (va & (PGSIZE - 1));
+        if(n > ph.filesz - off)
+          n = ph.filesz - off;
+        memmove((void *)VM_PA2KVA(pa + (va & (PGSIZE - 1))),
+                _init_elf_start + ph.off + off, n);
+        off += n;
+      }
+      sz = ph.vaddr + ph.memsz;
+    }
+    has_load = 1;
+    if((ph.flags & ELF_PROG_FLAG_EXEC) &&
+       elf.entry >= ph.vaddr && elf.entry < ph.vaddr + ph.memsz)
+      entry_ok = 1;
+  }
+  if(!has_load || !entry_ok)
+    panic("userinit: invalid entry");
+
+  uint64 stack_va = PGROUNDUP(sz);
+  uint64 stack_bytes = (uint64)(USERSTACK + 1) * PGSIZE;
+  if(stack_va + stack_bytes > DEV_DMA_BASE ||
+     uvmalloc(p->pagetable, stack_va, stack_va + stack_bytes, PTE_W | PTE_NX) == 0)
+    panic("userinit: stack alloc");
+  uvmclear(p->pagetable, stack_va);
+  p->sz = stack_va + stack_bytes;
+
+  uint64 sp = p->sz;
+  sp -= 5;
+  uint64 arg0_va = sp;
+  if(copyout(p->pagetable, sp, "init", 5) < 0)
+    panic("userinit: arg0");
+
+  uint64 uenv[1] = { 0 };
+  sp -= sizeof(uenv);
+  sp &= ~15ULL;
+  uint64 envp_sp = sp;
+  if(copyout(p->pagetable, sp, (char *)uenv, sizeof(uenv)) < 0)
+    panic("userinit: envp");
+
+  uint64 ustack[2] = { arg0_va, 0 };
+  sp -= sizeof(ustack);
+  sp &= ~15ULL;
+  uint64 argv_sp = sp;
+  if(copyout(p->pagetable, sp, (char *)ustack, sizeof(ustack)) < 0)
+    panic("userinit: argv");
+
+#ifdef ARCH_LOONGARCH
+  p->trapframe->era = elf.entry;
+#else
+  p->trapframe->epc = elf.entry;
+#endif
+  p->trapframe->sp = sp;
+  p->trapframe->a0 = 1;
+  p->trapframe->a1 = argv_sp;
+  p->trapframe->a2 = envp_sp;
+  safestrcpy(p->name, "init", sizeof(p->name));
+}
+
+// Set up first user process (root supervisor PID 1).
 void
 userinit(void)
 {
-  struct proc *p;
+  struct proc *p = allocproc(0);
+  if(p == 0)
+    panic("userinit: allocproc");
+  release(&p->lock);
 
-  p = allocproc(0);
+  load_root_init(p);
+
+  acquire(&p->lock);
   initproc = p;
   p->state = RUNNABLE;
-
   release(&p->lock);
 }
 
@@ -595,9 +705,37 @@ proc_find_frozen_owned(struct proc *owner, int pid)
   return 0;
 }
 
+// Create an empty cold FROZEN task owned by self (initproc or procd) with
+// sz == 0 and an empty capability table. Must be populated via proc_vm_alloc /
+// proc_vm_write and started via proc_resume(pid, &commit).
+int
+kproc_create(int flags)
+{
+  struct proc *self = myproc();
+  if(!pm_authorized(self))
+    return -1;
+  if((flags & ~FORK_SVC) != 0)
+    return -1;
+  if((flags & FORK_SVC) != 0 && self != initproc)
+    return -1;
+
+  int proc_flags = (flags & FORK_SVC) ? PFLAG_SERVICE : 0;
+  struct proc *np = allocproc(proc_flags);
+  if(np == 0)
+    return -1;
+
+  int pid = np->pid;
+  np->need_commit = 1;
+  np->frozen_owner = self;
+  np->state = FROZEN;
+  release(&np->lock);
+  return pid;
+}
+
 // Transition an exclusively owned task (`FROZEN` task owned by self, or
 // `exec_wip` `BLOCKED_REPLY` task served by self) to RUNNABLE, optionally
-// committing initial ELF entry registers from `ucommit` (required for `exec_wip`).
+// committing initial ELF entry registers from `ucommit` (required for `exec_wip`
+// and cold `proc_create` tasks).
 int
 kproc_resume(int pid, uint64 ucommit)
 {
@@ -627,7 +765,7 @@ kproc_resume(int pid, uint64 ucommit)
       continue;
     }
     if(p->state == FROZEN && p->frozen_owner == self){
-      if(p->killed){
+      if(p->killed || (p->need_commit && ucommit == 0)){
         unlock_proc_pair(self, p);
         return -1;
       }
@@ -643,6 +781,7 @@ kproc_resume(int pid, uint64 ucommit)
         p->trapframe->a2 = cm.envp_sp;
         safestrcpy(p->name, cm.name, sizeof(p->name));
       }
+      p->need_commit = 0;
       p->frozen_owner = 0;
       p->state = RUNNABLE;
       unlock_proc_pair(self, p);
@@ -1241,20 +1380,9 @@ forkret(void)
 #else
   extern void usertrapret(struct proc *);
 #endif
-  static int first = 1;
   struct proc *p = myproc();
 
   release(&p->lock);
-
-  if (__atomic_load_n(&first, __ATOMIC_ACQUIRE)) {
-    __atomic_store_n(&first, 0, __ATOMIC_RELEASE);
-
-    // Bootstrap PID 1 directly from the in-memory initramfs archive.
-    p->trapframe->a0 = kexec_boot("/boot/init", (char *[]){ "/init", 0 });
-    if (p->trapframe->a0 == -1) {
-      panic("exec");
-    }
-  }
 
   if(killed(p))
     kexit(-1);

@@ -28,8 +28,7 @@ main()
     trapinithart();  // install kernel trap vector
     hal_intr_init(); // set up interrupt controller
     hal_intr_inithart();
-    initramfsinit(); // read-only in-memory cpio boot archive
-    userinit();      // first user process
+    userinit();      // first user process (root supervisor PID 1)
     __atomic_store_n(&started, 1, __ATOMIC_RELEASE);
     hal_boot_secondary();
   } else {

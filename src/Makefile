@@ -15,13 +15,11 @@ COMMON_OBJS = \
   $K/core/proc.o \
   $K/core/syscall.o \
   $K/core/sysproc.o \
-  $K/core/exec.o \
   $K/ipc/ipc.o \
   $K/dev/irq.o \
   $K/dev/devmap.o \
   $K/mm/pmem.o \
-  $K/core/initramfs.o \
-  $K/initramfs_data.o
+  $K/init_elf_data.o
 
 ifeq ($(ARCH),riscv)
 ARCH_OBJS = \
@@ -149,7 +147,7 @@ endif
 
 LDFLAGS = -z max-page-size=4096
 
-.PHONY: kernel/kernel fs.img initramfs.cpio initramfs qemu qemu-prebuilt qemu-gdb clean clean-all print-gdbport check-qemu-version
+.PHONY: kernel/kernel fs.img services.cpio qemu qemu-prebuilt qemu-gdb clean clean-all print-gdbport check-qemu-version
 
 kernel/kernel: $(KERNEL_OUT)
 
@@ -203,29 +201,48 @@ $(BUILD)/$U/lib/usys.o: $(BUILD)/$U/lib/usys.S
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-INITRAMFS_CPIO = $(BUILD)/initramfs.cpio
-INITRAMFS_STAGE = $(BUILD)/initramfs_stage
-INITRAMFS_BINS = init procd uartd consoled vfsd virtio_diskd xv6fsd ext2d fat32d
-INITRAMFS_STAGED = $(addprefix $(INITRAMFS_STAGE)/, $(INITRAMFS_BINS))
+SVC_CPIO = $(BUILD)/services.cpio
+SVC_STAGE = $(BUILD)/svc_stage
+SVC_BINS = procd uartd consoled vfsd virtio_diskd xv6fsd ext2d fat32d
+SVC_STAGED = $(addprefix $(SVC_STAGE)/, $(SVC_BINS))
+INIT_ELF_STAGE = $(BUILD)/init_stage/init
 
-initramfs.cpio initramfs: $(INITRAMFS_CPIO)
+services.cpio: $(SVC_CPIO)
 
-$(INITRAMFS_STAGE)/%: $(BUILD)/$U/_%
+$(SVC_STAGE)/%: $(BUILD)/$U/_%
 	@mkdir -p $(dir $@)
 	$(OBJCOPY) --strip-all $< $@
 
-$(INITRAMFS_CPIO): $(INITRAMFS_STAGED)
+$(SVC_CPIO): $(SVC_STAGED)
 	@mkdir -p $(dir $@)
-	cd $(INITRAMFS_STAGE) && printf '%s\n' $(INITRAMFS_BINS) | cpio -o -H newc -R 0:0 --reproducible --quiet > $(abspath $@)
+	cd $(SVC_STAGE) && printf '%s\n' $(SVC_BINS) | cpio -o -H newc -R 0:0 --reproducible --quiet > $(abspath $@)
 # Fallback Python packer (mkfs/mkcpio.py):
 #	python3 mkfs/mkcpio.py $@ \
-#		$(foreach b,$(INITRAMFS_BINS),$(b)=$(INITRAMFS_STAGE)/$(b))
+#		$(foreach b,$(SVC_BINS),$(b)=$(SVC_STAGE)/$(b))
 
-$(BUILD)/$K/initramfs_data.S: $(INITRAMFS_CPIO)
+$(BUILD)/$U/srv/svc_cpio_data.S: $(SVC_CPIO)
 	@mkdir -p $(dir $@)
-	printf '.section .rodata\n.balign 16\n.global _initramfs_start\n_initramfs_start:\n.incbin "%s"\n.global _initramfs_end\n_initramfs_end:\n' "$(INITRAMFS_CPIO)" > $@
+	printf '.section .rodata\n.balign 16\n.global _svc_cpio_start\n_svc_cpio_start:\n.incbin "%s"\n.global _svc_cpio_end\n_svc_cpio_end:\n' "$(SVC_CPIO)" > $@
 
-$(BUILD)/$K/initramfs_data.o: $(BUILD)/$K/initramfs_data.S $(INITRAMFS_CPIO)
+$(BUILD)/$U/srv/svc_cpio_data.o: $(BUILD)/$U/srv/svc_cpio_data.S $(SVC_CPIO)
+	@mkdir -p $(dir $@)
+	$(CC) $(ARCH_ASFLAGS) -c -o $@ $<
+
+$(BUILD)/$U/_init: $(BUILD)/$U/srv/init.o $(BUILD)/$U/srv/svc_cpio_data.o $(ULIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(LD) $(LDFLAGS) -T $(USER_LD) -o $@ $(BUILD)/$U/srv/init.o $(BUILD)/$U/srv/svc_cpio_data.o $(ULIB)
+	$(OBJDUMP) -S $@ > $(BUILD)/$U/init.asm
+	$(OBJDUMP) -t $@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $(BUILD)/$U/init.sym
+
+$(INIT_ELF_STAGE): $(BUILD)/$U/_init
+	@mkdir -p $(dir $@)
+	$(OBJCOPY) --strip-all $< $@
+
+$(BUILD)/$K/init_elf_data.S: $(INIT_ELF_STAGE)
+	@mkdir -p $(dir $@)
+	printf '.section .rodata\n.balign 16\n.global _init_elf_start\n_init_elf_start:\n.incbin "%s"\n.global _init_elf_end\n_init_elf_end:\n' "$(INIT_ELF_STAGE)" > $@
+
+$(BUILD)/$K/init_elf_data.o: $(BUILD)/$K/init_elf_data.S $(INIT_ELF_STAGE)
 	@mkdir -p $(dir $@)
 	$(CC) $(ARCH_ASFLAGS) -c -o $@ $<
 
@@ -278,14 +295,13 @@ $(MKFAT32): mkfs/mkfat32.c
 # that disk image changes after first build are persistent until clean.  More
 # details:
 # http://www.gnu.org/software/make/manual/html_node/Chained-Rules.html
-.PRECIOUS: $(BUILD)/%.o $(BUILD)/$U/_% $(INITRAMFS_STAGE)/% $(FS_STAGE)/$U/%
+.PRECIOUS: $(BUILD)/%.o $(BUILD)/$U/_% $(SVC_STAGE)/% $(INIT_ELF_STAGE) $(FS_STAGE)/$U/%
 
 UPROGS=\
 	$(BUILD)/$U/_cat\
 	$(BUILD)/$U/_echo\
 	$(BUILD)/$U/_forktest\
 	$(BUILD)/$U/_grep\
-	$(BUILD)/$U/_init\
 	$(BUILD)/$U/_kill\
 	$(BUILD)/$U/_ln\
 	$(BUILD)/$U/_ls\

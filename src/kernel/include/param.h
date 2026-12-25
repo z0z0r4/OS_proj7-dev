@@ -16,11 +16,11 @@
 #define PROC_TIER_SVC_MIN 100              // min topology tier reserved for init-supervised services
 #define PROC_TIER_MAX     255              // maximum process dependency topology tier
 
-// fork_frozen() creation flags
+// fork_frozen() / proc_create() creation flags
 #define FORK_SVC        (1 << 0)           // init-only: allocate from reserved service pool
 #define FORK_CLEAN_CAPS (1 << 1)           // start child with empty IPC capability table
 
-// Microkernel IPC, IRQ, device-mapping, and boot-archive limits
+// Microkernel IPC, IRQ, and device-mapping limits
 #define NOIPC          16                  // max IPC capabilities per process
 #define NCAPNAME       32                  // max IPC capability name length (including NUL)
 #define NIPC_EP        64                  // max active IPC endpoints system-wide
@@ -30,6 +30,5 @@
 #define NDEVMAP         8                  // max concurrent user-space MMIO mappings per process
 #define NPMEM           8                  // max concurrent pinned physical memory mappings per process
 #define PMEM_MAX_PAGES 64                  // max total pinned physical pages per process (256 KiB)
-#define NINITRAMFS_MAX 16                  // max /boot/* entries in embedded initramfs archive
 
 #endif // _KERNEL_PARAM_H_

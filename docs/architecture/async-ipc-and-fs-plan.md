@@ -68,7 +68,7 @@
    - 置 `slot->grant_in_use++` 后释放槽锁，调用 `uvm_copy_between(dst_p, dst_va, src_p, src_va, len)`（内部已由 `lock_two_mm` 逐页保护）。
    - 拷贝返回后 `slot->grant_in_use--`；若降为 `0` 且 `slot->caller` 正在等待排空则 `wakeup`。
 2. **`exec()` / `exit()` 图像清理排空（`ipc_proc_clear_image`）**：
-   - 在 [exec.c](../../src/kernel/core/exec.c) 切换释放 `oldpagetable` 之前、[proc.c](../../src/kernel/core/proc.c) `kexit()` 释放地址空间之前，都会调用 `ipc_proc_clear_image(p)`。
+   - 在 [proc.c](../../src/kernel/core/proc.c) 的 `kproc_vm_reset()` 重置旧用户页表之前及 `kexit()` 释放地址空间之前，都会调用 `ipc_proc_clear_image(p)`。
    - 必须在 `ipc_proc_clear_image(p)` 中：
      1. 取消 `p` 拥有的所有异步槽：`ASYNC_QUEUED` 直接从 `target_ep->sendq` 摘除释放；`ASYNC_IN_SERVICE` 置为 `ASYNC_CANCELLED`；`ASYNC_COMPLETED` 直接回收；
      2. 若任一槽 `slot->grant_in_use > 0`，睡眠等待其归零后再返回，确保 `oldpagetable` 销毁时绝无在途跨空间拷贝。
