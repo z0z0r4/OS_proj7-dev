@@ -12,6 +12,8 @@
 2. **用户态参数打包与消除跨地址空间直读后门**：澄清原版 xv6 `badarg` / `envtest` 向 `exec` 传入野 `argv`/`envp` 指针断言返回 `-1` 系宏内核实现形态遗留惯性，采用 `ulib` 两级参数序列化（`<= 512 B` 栈缓冲零分配快路径 + `sbrk` 回退）配合标准 `ipc_call_grant`，无需新增 `SYS_proc_vm_read` 后门系统调用，并将相关测试升级为“用户态野指针隔离自毁 + 2000 次裸非法 Grant `PM_OP_EXEC` 零泄漏校验”。
 3. **`procd` 独占 `FROZEN` 原子装配、不可杀用户态 TCB、正交强类型任务原语与纯粹 `procstate` 状态机**：将所有跨进程内核控制原语统一收紧至 `pm_authorized`（`initproc` 与 `procd`），普通用户进程通过 `proc_fork_cfg` 由 `procd` 原子完成 `FROZEN` 装配，实现非特权用户态零 `pid` 内核系统调用；同时确认 `procd` 与 `init` 共同作为防杀用户态 TCB（`NPROC_SVC` 扩至 `10`），不伪造无后备存储的进程树崩溃重建；彻底移除 `ioctl` 式 `proc_ctl` 复用器及重复调用，与 `ipc_*`/`irq_*`/`dev_*` 统一为去重后的强类型正交系统调用（`proc_resume(pid, opt_commit)`、`proc_abort(pid)`、`proc_kill(pid)`、`proc_free(pid)`、`proc_set_tier(pid, tier)`、`proc_get_tier(pid)`，以及面向 `CREATED` / `EXEC_WIP` 任务的 `proc_vm_alloc(pid, ...)` / `proc_vm_write(pid, ...)`）；并将互斥生命周期阶段直接归入 `enum procstate`（新增冷创建态 `CREATED` 与跨不可逆点重装态 `EXEC_WIP`，在 `kproc_vm_reset` 中解绑 IPC 并重置 `context -> forkret`），一举删除 `need_commit`、`exit_queued`、`exec_wip`、`exec_committed` 四个布尔标志及 `ipc.c`/`syscall.c` 中的全部 `exec` 耦合（仅保留避免 `kproc_reap` 额外 SMP 退栈自旋的 `reaped_by_pm`）。
 
+4. **`init` 装载机制抽离与声明式表驱动监管重构**：将 `.rodata` 内嵌 `services.cpio` 解析与冷 ELF64 段/守护栈装载逻辑独立抽离为 `src/user/srv/init_loader.h` + `src/user/srv/init_loader.c`（仅暴露 3 个纯机制接口），并将 `src/user/srv/init.c` 中 8 个常驻服务的层级、设备/IRQ 授权、可选/代次徽章能力模板、存活/就绪依赖掩码与 VFS 故障恢复通知位统一收敛为静态声明表 `svcs[SVC_COUNT]`，消除全部手写 `launch_*` 重复样板代码。
+
 ## Prompt
 
 ```text
@@ -74,4 +76,12 @@ Side Question: 你这么多个 flag 有必要吗   int need_commit;             
 
 ```text
 如果要额外逻辑你再说
+```
+
+```text
+考虑一下应该设计 rc 吗？觉得 init 会不会太臃肿了
+```
+
+```text
+做1，给我看看
 ```

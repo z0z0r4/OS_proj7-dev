@@ -172,6 +172,7 @@ tags: $(OBJS)
 
 ULIB = $(BUILD)/$U/lib/ulib.o $(BUILD)/$U/lib/usys.o $(BUILD)/$U/lib/printf.o $(BUILD)/$U/lib/umalloc.o $(BUILD)/$U/lib/env.o
 BCACHE_LIB = $(BUILD)/$U/lib/bcache.o
+INIT_OBJS = $(BUILD)/$U/srv/init.o $(BUILD)/$U/srv/init_loader.o $(BUILD)/$U/srv/svc_cpio_data.o
 VFSD_OBJS = $(BUILD)/$U/srv/vfsd.o $(BUILD)/$U/srv/vfs_dcache.o $(BUILD)/$U/srv/vfs_fs.o $(BUILD)/$U/srv/vfs_mount.o $(BUILD)/$U/srv/vfs_fd.o $(BUILD)/$U/srv/vfs_async.o
 FS_SERVER_LIB = $(BUILD)/$U/srv/fs_server.o
 
@@ -228,9 +229,9 @@ $(BUILD)/$U/srv/svc_cpio_data.o: $(BUILD)/$U/srv/svc_cpio_data.S $(SVC_CPIO)
 	@mkdir -p $(dir $@)
 	$(CC) $(ARCH_ASFLAGS) -c -o $@ $<
 
-$(BUILD)/$U/_init: $(BUILD)/$U/srv/init.o $(BUILD)/$U/srv/svc_cpio_data.o $(ULIB) $(USER_LD)
+$(BUILD)/$U/_init: $(INIT_OBJS) $(ULIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(LD) $(LDFLAGS) -T $(USER_LD) -o $@ $(BUILD)/$U/srv/init.o $(BUILD)/$U/srv/svc_cpio_data.o $(ULIB)
+	$(LD) $(LDFLAGS) -T $(USER_LD) -o $@ $(INIT_OBJS) $(ULIB)
 	$(OBJDUMP) -S $@ > $(BUILD)/$U/init.asm
 	$(OBJDUMP) -t $@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $(BUILD)/$U/init.sym
 
