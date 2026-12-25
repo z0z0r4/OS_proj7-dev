@@ -813,9 +813,9 @@ uvm_reset_user(struct proc *p)
   release(&p->mm_lock);
 }
 
-// Copy [src_va, src_va + len) from src_p into [dst_va, dst_va + len) of an
-// exec_wip target process dst_p (including read-only .text/.rodata segments,
-// while rejecting non-user guard pages or COW pages).
+// Copy [src_va, src_va + len) from src_p into [dst_va, dst_va + len) of a
+// CREATED or EXEC_WIP target process dst_p (including read-only .text/.rodata
+// segments, while rejecting non-user guard pages or COW pages).
 int
 uvm_write_exec(struct proc *dst_p, uint64 dst_va,
                struct proc *src_p, uint64 src_va, uint64 len)

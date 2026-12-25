@@ -134,7 +134,9 @@ struct trapframe {
 enum procstate {
   UNUSED,
   USED,
+  CREATED,
   FROZEN,
+  EXEC_WIP,
   SLEEPING,
   RUNNABLE,
   RUNNING,
@@ -143,6 +145,12 @@ enum procstate {
   BLOCKED_RECV,
   BLOCKED_REPLY
 };
+
+static inline int
+proc_is_prestart(enum procstate st)
+{
+  return st == CREATED || st == FROZEN;
+}
 
 #define PFLAG_SERVICE     (1 << 0)  // resident microkernel service slot
 
@@ -175,13 +183,9 @@ struct proc {
   int xstate;                  // Exit status reported to procd via dead_queue
   int pid;                     // Process ID
   int flags;                   // Process role flags (e.g., PFLAG_SERVICE)
-  struct proc *frozen_owner;   // Creator (initproc or procd) while state == FROZEN
-  int need_commit;             // 1 when cold-created via proc_create (requires commit in proc_resume)
+  struct proc *frozen_owner;   // Owner (initproc or procd) in CREATED/FROZEN/EXEC_WIP
   struct proc *dead_next;      // Intrusive link on pm dead_queue (protected by pm_lock)
-  int exit_queued;             // 1 while queued on dead_queue awaiting proc_reap
   int reaped_by_pm;            // 1 after proc_reap until proc_free releases slot
-  int exec_wip;                // 1 across point_of_no_return VM reset..resume/abort
-  int exec_committed;          // 1 when woken by proc_resume(commit) (skip a0/reply write)
 
   // Per-process address-space lock serializing live user pagetable, sz,
   // devmaps[], and pmem_maps[] mutations/faults against cross-process copies.

@@ -648,10 +648,6 @@ cancel_all_pending_callers(struct proc *srv, int err)
       continue;
     lock_two_procs(srv, caller);
     if(caller->state == BLOCKED_REPLY && caller->ipc_replier == srv){
-      if(caller->exec_wip){
-        __atomic_store_n(&caller->killed, 1, __ATOMIC_RELEASE);
-        caller->exec_wip = 0;
-      }
       caller->ipc_replier = 0;
       caller->ipc_caller_gen = 0;
       caller->ipc_ret = err;
@@ -1190,7 +1186,6 @@ ipc_proc_kill(struct proc *p, int pid)
 
   // Loop in case p transitions from BLOCKED_SEND -> BLOCKED_REPLY during lock drop.
   while(p->pid == pid &&
-        !p->exec_wip &&
         (p->state == BLOCKED_SEND || p->state == BLOCKED_RECV || p->state == BLOCKED_REPLY)){
     if(p->state == BLOCKED_SEND || p->state == BLOCKED_RECV){
       struct ipc_endpoint *ep = p->ipc_wait_ep;
@@ -1200,7 +1195,7 @@ ipc_proc_kill(struct proc *p, int pid)
 
       acquire(&ep->lock);
       acquire(&p->lock);
-      if(p->pid == pid && !p->exec_wip && p->ipc_wait_ep == ep &&
+      if(p->pid == pid && p->ipc_wait_ep == ep &&
          (p->state == BLOCKED_SEND || p->state == BLOCKED_RECV)){
         if(p->state == BLOCKED_SEND)
           sendq_remove(ep, p);
@@ -1223,7 +1218,7 @@ ipc_proc_kill(struct proc *p, int pid)
         return;
 
       lock_two_procs(p, srv);
-      if(p->pid == pid && !p->exec_wip && p->state == BLOCKED_REPLY && p->ipc_replier == srv){
+      if(p->pid == pid && p->state == BLOCKED_REPLY && p->ipc_replier == srv){
         p->ipc_replier = 0;
         p->ipc_caller_gen = 0;
         p->ipc_ret = EIPC_INTR;
@@ -1377,11 +1372,10 @@ do_ipc_send(struct proc *self, struct ipc_endpoint *ep, uint64 badge,
     // Only self->lock is held here (noff == 1), satisfying sched().
     sched();
     drain_and_clear_grants_locked(self);
-    int committed = self->exec_committed;
     int ret = self->ipc_ret;
     release(&self->lock);
 
-    if(!committed && ret == EIPC_OK && uresp_addr != 0){
+    if(ret == EIPC_OK && uresp_addr != 0){
       if(copyout(self->pagetable, uresp_addr,
                  (char *)&self->ipc_reply_buf,
                  sizeof(self->ipc_reply_buf)) < 0)
@@ -1411,11 +1405,10 @@ do_ipc_send(struct proc *self, struct ipc_endpoint *ep, uint64 badge,
   sched();
   if(is_call)
     drain_and_clear_grants_locked(self);
-  int committed = self->exec_committed;
   int ret = self->ipc_ret;
   release(&self->lock);
 
-  if(!committed && is_call && ret == EIPC_OK && uresp_addr != 0){
+  if(is_call && ret == EIPC_OK && uresp_addr != 0){
     if(copyout(self->pagetable, uresp_addr,
                (char *)&self->ipc_reply_buf,
                sizeof(self->ipc_reply_buf)) < 0)
@@ -1642,7 +1635,6 @@ do_ipc_reply_inner(struct proc *self, uint64 rcvid, uint64 ureply_addr,
   int delivered = 0;
   lock_two_procs(self, caller);
   if(caller->state == BLOCKED_REPLY &&
-     !caller->exec_wip &&
      caller->ipc_replier == self &&
      caller->ipc_caller_gen == gen){
     caller->ipc_reply_buf = kreply;
@@ -2039,7 +2031,7 @@ do_ipc_grant_copy(struct proc *self, uint64 rcvid, int gslot, int dir,
       return EIPC_DEAD;
     lock_two_procs(self, caller);
     if(caller->state != BLOCKED_REPLY || caller->ipc_replier != self ||
-       caller->ipc_caller_gen != gen || caller->exec_wip || caller->killed){
+       caller->ipc_caller_gen != gen || caller->killed){
       unlock_two_procs(self, caller);
       return EIPC_DEAD;
     }
@@ -2139,7 +2131,7 @@ do_ipc_cap_grant(struct proc *self, uint64 src_rcvid, int pid, int src_cap,
 
     lock_two_procs(self, granter);
     if(granter->state != BLOCKED_REPLY || granter->ipc_replier != self ||
-       granter->ipc_caller_gen != gen || granter->exec_wip || granter->killed){
+       granter->ipc_caller_gen != gen || granter->killed){
       unlock_two_procs(self, granter);
       return EIPC_DEAD;
     }
@@ -2163,7 +2155,7 @@ do_ipc_cap_grant(struct proc *self, uint64 src_rcvid, int pid, int src_cap,
   // Preserve IPC lock ordering: ep->lock -> child->lock (single proc lock!).
   acquire(&ep->lock);
   acquire(&child->lock);
-  if(child->state != FROZEN || child->pid != pid ||
+  if(!proc_is_prestart(child->state) || child->pid != pid ||
      child->frozen_owner != self || child->killed){
     result = EIPC_PERM;
     goto out_unlock;
