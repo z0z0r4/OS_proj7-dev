@@ -29,7 +29,6 @@ _Static_assert(PM_MAX_PHDR * sizeof(struct proghdr) <= STAGE_SZ,
                "ELF proghdr table must fit in STAGE_SZ");
 
 _Static_assert(PM_CAP_NAME_MAX == NCAPNAME, "PM_CAP_NAME_MAX must match NCAPNAME");
-_Static_assert(PM_PROC_NAME_MAX == NPROCNAME, "PM_PROC_NAME_MAX must match NPROCNAME");
 
 enum pm_pstate {
   PM_P_UNUSED = 0,
@@ -43,15 +42,16 @@ struct pm_proc {
   enum pm_pstate state;
   int            pid;
   int            ppid;
+  int            tier;
   int            is_svc;
   int            aborted_frozen;
   int            exit_vfs_sent;
   int            exit_pending;
-  int            pending_xstate;
-  int            xstate;
+  int            pending_exit_code;
+  int            exit_code;
   uint64         wait_rcvid;
   int            wait_has_grant;
-  char           name[NPROCNAME];
+  char           name[PM_PROC_NAME_MAX];
 };
 
 enum pm_async_kind {
@@ -101,6 +101,7 @@ struct pm_exec_sess {
   struct elfhdr           elf;
   struct proghdr          phs[PM_MAX_PHDR];
   struct proc_exec_commit commit;
+  char                    exec_name[PM_PROC_NAME_MAX];
   char                    path[MAXPATH];
   uchar                   arg_buf[PM_EXEC_ARGS_MAX];
   uchar                   stage[STAGE_SZ];
@@ -118,6 +119,7 @@ static uint64                async_seq;
 
 static struct pm_exec_sess   exec_pool[PM_MAX_EXEC];
 static struct pm_cap_spec    fork_specs_scratch[NOIPC];
+static struct pm_proc_info   proclist_scratch[NPROC];
 static uchar                 pm_stack_scratch[USERSTACK * PGSIZE];
 
 static struct ipc_request_msg pending_q[PM_PENDING_MAX];
@@ -126,7 +128,7 @@ static uint                   pending_cnt;
 
 static void pm_dispatch_request(const struct ipc_request_msg *req);
 static void pm_pump_pending(void);
-static void pm_begin_exit(struct pm_proc *pp, int xstate);
+static void pm_begin_exit(struct pm_proc *pp, int exit_code);
 static void pm_try_wake_waiter(int ppid);
 
 static void
@@ -351,12 +353,11 @@ pm_submit_vfs_exit_proc(struct pm_proc *pp)
 
   pm_async_free(a);
   if(rc == EIPC_DEAD){
-    // vfsd is down (its old FD tables are already gone); finalize slot release.
+    // vfsd is down (its old FD tables are already gone); finalize zombie transition.
     if(pp->aborted_frozen){
       (void)proc_abort(pp->pid);
       memset(pp, 0, sizeof(*pp));
     } else {
-      (void)proc_free(pp->pid);
       pp->state = PM_P_ZOMBIE;
       pm_try_wake_waiter(pp->ppid);
     }
@@ -390,7 +391,7 @@ pm_try_wake_waiter(int ppid)
   parent->wait_has_grant = 0;
 
   if(has_grant){
-    int grc = ipc_grant_write(rcvid, 0, 0, &z->xstate, sizeof(int));
+    int grc = ipc_grant_write(rcvid, 0, 0, &z->exit_code, sizeof(int));
     if(grc == EIPC_DEAD)
       return; // Parent died before reap; keep zombie for reparenting to init.
     if(grc != EIPC_OK){
@@ -399,17 +400,17 @@ pm_try_wake_waiter(int ppid)
     }
   }
 
-  if(pm_reply_direct(rcvid, z->pid, (uint64)(uint32)z->xstate) == EIPC_DEAD)
+  if(pm_reply_direct(rcvid, z->pid, (uint64)(uint32)z->exit_code) == EIPC_DEAD)
     return; // Parent died concurrently; keep zombie for reparenting to init.
 
   memset(z, 0, sizeof(*z));
 }
 
 static void
-pm_begin_exit(struct pm_proc *pp, int xstate)
+pm_begin_exit(struct pm_proc *pp, int exit_code)
 {
   pp->exit_pending = 0;
-  pp->xstate = xstate;
+  pp->exit_code = exit_code;
   pp->wait_rcvid = 0;
   pp->wait_has_grant = 0;
 
@@ -428,7 +429,6 @@ pm_begin_exit(struct pm_proc *pp, int xstate)
     pm_try_wake_waiter(1);
 
   if(pp->is_svc){
-    (void)proc_free(pp->pid);
     pp->state = PM_P_ZOMBIE;
     pm_try_wake_waiter(pp->ppid);
     return;
@@ -447,12 +447,10 @@ procd_drain_exits(void)
   while((n = proc_reap(evs, 16)) > 0){
     for(int i = 0; i < n; i++){
       int pid = evs[i].pid;
-      int xstate = evs[i].xstate;
+      int exit_code = evs[i].exit_code;
       struct pm_proc *pp = find_pm_proc(pid);
-      if(pp == 0){
-        (void)proc_free(pid);
+      if(pp == 0)
         continue;
-      }
 
       pp->wait_rcvid = 0;
       pp->wait_has_grant = 0;
@@ -465,9 +463,9 @@ procd_drain_exits(void)
 
       if(pm_proc_has_inflight_ops(pid)){
         pp->exit_pending = 1;
-        pp->pending_xstate = xstate;
+        pp->pending_exit_code = exit_code;
       } else {
-        pm_begin_exit(pp, xstate);
+        pm_begin_exit(pp, exit_code);
       }
     }
   }
@@ -478,7 +476,7 @@ pm_check_deferred_exit(int pid)
 {
   struct pm_proc *pp = find_pm_proc(pid);
   if(pp != 0 && pp->exit_pending && !pm_proc_has_inflight_ops(pid))
-    pm_begin_exit(pp, pp->pending_xstate);
+    pm_begin_exit(pp, pp->pending_exit_code);
 }
 
 // ---- Streaming ELF64 point_of_no_return loader ----
@@ -506,13 +504,15 @@ exec_finalize_sess(struct pm_exec_sess *s, int ok)
   int aborted = s->aborted;
   int past_ponr = s->past_ponr;
   struct proc_exec_commit commit = s->commit;
+  char exec_name[PM_PROC_NAME_MAX];
+  pm_strcopy(exec_name, s->exec_name, PM_PROC_NAME_MAX);
 
   memset(s, 0, sizeof(*s));
 
   if(ok && !aborted){
     struct pm_proc *pp = find_pm_proc(pid);
     if(pp != 0)
-      pm_strcopy(pp->name, commit.name, NPROCNAME);
+      pm_strcopy(pp->name, exec_name, PM_PROC_NAME_MAX);
     if(proc_resume(pid, &commit) < 0)
       (void)proc_abort(pid);
   } else if(past_ponr){
@@ -728,7 +728,7 @@ exec_build_and_write_stack(struct pm_exec_sess *s)
   s->commit.argc = hdr.argc;
   s->commit.argv_sp = argv_sp;
   s->commit.envp_sp = envp_sp;
-  pm_strcopy(s->commit.name, pm_basename(s->path), PM_PROC_NAME_MAX);
+  pm_strcopy(s->exec_name, pm_basename(s->path), PM_PROC_NAME_MAX);
   return 0;
 }
 
@@ -1034,7 +1034,6 @@ pm_pump_async_completions(void)
             (void)proc_abort(pp->pid);
             memset(pp, 0, sizeof(*pp));
           } else {
-            (void)proc_free(pp->pid);
             pp->state = PM_P_ZOMBIE;
             pm_try_wake_waiter(pp->ppid);
           }
@@ -1087,6 +1086,8 @@ handle_fork(const struct ipc_request_msg *req)
     return -1;
   if(tier < PROC_TIER_FREE || tier > PROC_TIER_USER_MAX)
     return -1;
+  if(tier > PROC_TIER_FREE && parent->tier != PROC_TIER_FREE)
+    return -1;
   if(ncaps < 0 || ncaps > NOIPC)
     return -1;
 
@@ -1125,6 +1126,12 @@ handle_fork(const struct ipc_request_msg *req)
     memset(child, 0, sizeof(*child));
     return -1;
   }
+  if(find_pm_proc(cpid) != 0){
+    (void)proc_abort(cpid);
+    pm_async_free(a);
+    memset(child, 0, sizeof(*child));
+    return -1;
+  }
 
   if(tier > PROC_TIER_FREE && proc_set_tier(cpid, tier) < 0){
     (void)proc_abort(cpid);
@@ -1149,8 +1156,9 @@ handle_fork(const struct ipc_request_msg *req)
   child->state = PM_P_FORKING;
   child->pid = cpid;
   child->ppid = parent->pid;
+  child->tier = (tier > PROC_TIER_FREE) ? tier : parent->tier;
   child->is_svc = 0;
-  pm_strcopy(child->name, parent->name, NPROCNAME);
+  pm_strcopy(child->name, parent->name, PM_PROC_NAME_MAX);
 
   a->rcvid = req->rcvid;
   a->ppid = parent->pid;
@@ -1271,8 +1279,6 @@ handle_wait(const struct ipc_request_msg *req, uint64 *d0_out)
   }
 
   int havekids = 0;
-  int upward_live = 0;
-  int ptier = -1;
 
   for(int i = 0; i < NPROC; i++){
     struct pm_proc *c = &procs[i];
@@ -1283,33 +1289,23 @@ handle_wait(const struct ipc_request_msg *req, uint64 *d0_out)
     havekids = 1;
     if(c->state == PM_P_ZOMBIE){
       if(has_grant){
-        int grc = ipc_grant_write(req->rcvid, 0, 0, &c->xstate, sizeof(int));
+        int grc = ipc_grant_write(req->rcvid, 0, 0, &c->exit_code, sizeof(int));
         if(grc == EIPC_DEAD)
           return PM_DEFERRED;
         if(grc != EIPC_OK)
           return -1;
       }
       int zpid = c->pid;
-      uint64 zx = (uint64)(uint32)c->xstate;
+      uint64 zx = (uint64)(uint32)c->exit_code;
       if(pm_reply_direct(req->rcvid, zpid, zx) == EIPC_DEAD)
         return PM_DEFERRED;
       memset(c, 0, sizeof(*c));
       (void)d0_out;
       return PM_DEFERRED;
     }
-
-    if(c->state == PM_P_LIVE){
-      if(ptier < 0)
-        ptier = proc_get_tier(parent->pid);
-      if(ptier > PROC_TIER_FREE){
-        int ctier = proc_get_tier(c->pid);
-        if(ctier >= 0 && ctier < ptier)
-          upward_live = 1;
-      }
-    }
   }
 
-  if(!havekids || upward_live)
+  if(!havekids)
     return -1;
 
   parent->wait_rcvid = req->rcvid;
@@ -1333,7 +1329,7 @@ handle_findpid(const struct ipc_request_msg *req)
 {
   procd_drain_exits();
 
-  char name[NPROCNAME];
+  char name[PM_PROC_NAME_MAX];
   if(extract_cstr_grant(req, 0, name, sizeof(name)) < 0 || name[0] == '\0')
     return -1;
 
@@ -1341,7 +1337,7 @@ handle_findpid(const struct ipc_request_msg *req)
     if(procs[i].state == PM_P_LIVE &&
        !procs[i].exit_pending &&
        procs[i].name[0] != '\0' &&
-       pm_strncmp(procs[i].name, name, NPROCNAME) == 0)
+       pm_strncmp(procs[i].name, name, PM_PROC_NAME_MAX) == 0)
       return procs[i].pid;
   }
   return -1;
@@ -1356,7 +1352,9 @@ handle_register_svc(const struct ipc_request_msg *req)
   procd_drain_exits();
 
   int svc_pid = (int)req->data[0];
-  if(svc_pid <= 1 || svc_pid == pm_self_pid)
+  int svc_tier = (int)req->data[1];
+  if(svc_pid <= 1 || svc_pid == pm_self_pid ||
+     svc_tier < PROC_TIER_FREE || svc_tier > PROC_TIER_MAX)
     return -1;
 
   struct pm_proc *pp = find_pm_proc(svc_pid);
@@ -1370,6 +1368,7 @@ handle_register_svc(const struct ipc_request_msg *req)
   }
   pp->pid = svc_pid;
   pp->ppid = 1;
+  pp->tier = svc_tier;
   pp->is_svc = 1;
   pp->name[0] = '\0';
   return 0;
@@ -1384,15 +1383,78 @@ handle_publish_svc(const struct ipc_request_msg *req)
   procd_drain_exits();
 
   int svc_pid = (int)req->data[0];
-  char name[NPROCNAME];
+  char name[PM_PROC_NAME_MAX];
   if(extract_cstr_grant(req, 0, name, sizeof(name)) < 0 || name[0] == '\0')
     return -1;
 
   struct pm_proc *pp = find_pm_proc(svc_pid);
   if(pp == 0 || pp->state != PM_P_LIVE || !pp->is_svc)
     return -1;
-  pm_strcopy(pp->name, name, NPROCNAME);
+  pm_strcopy(pp->name, name, PM_PROC_NAME_MAX);
   return 0;
+}
+
+static int
+handle_proclist(const struct ipc_request_msg *req, uint64 *d0_out)
+{
+  procd_drain_exits();
+
+  int max_n = (int)req->data[0];
+  if(max_n < 0)
+    return -1;
+  if(max_n > 0){
+    uint64 need = (uint64)(uint32)max_n * sizeof(struct pm_proc_info);
+    if((req->grant_flags[0] & IPC_GRANT_W) == 0 ||
+       need > (uint64)req->grant_len[0])
+      return -1;
+  }
+
+  int total = 0;
+  for(int i = 0; i < NPROC; i++){
+    struct pm_proc *c = &procs[i];
+    if(c->state == PM_P_UNUSED || c->state == PM_P_FORKING ||
+       c->aborted_frozen || (c->is_svc && c->name[0] == '\0'))
+      continue;
+
+    uint16 st = PM_STATE_LIVE;
+    if(c->state == PM_P_ZOMBIE)
+      st = PM_STATE_ZOMBIE;
+    else if(c->state == PM_P_EXITING_VFS || c->exit_pending)
+      st = PM_STATE_EXITING;
+    else if(c->wait_rcvid != 0)
+      st = PM_STATE_WAIT;
+
+    struct pm_proc_info info;
+    memset(&info, 0, sizeof(info));
+    info.pid = c->pid;
+    info.ppid = c->ppid;
+    info.tier = c->tier;
+    info.state = st;
+    info.flags = c->is_svc ? PM_INFO_SVC : 0;
+    pm_strcopy(info.name, c->name, PM_PROC_NAME_MAX);
+
+    int pos = total++;
+    while(pos > 0 && proclist_scratch[pos - 1].pid > info.pid){
+      proclist_scratch[pos] = proclist_scratch[pos - 1];
+      pos--;
+    }
+    proclist_scratch[pos] = info;
+  }
+
+  *d0_out = (uint64)total;
+  if(max_n == 0)
+    return total;
+
+  int copy_n = (total < max_n) ? total : max_n;
+  if(copy_n > 0){
+    int grc = ipc_grant_write(req->rcvid, 0, 0, proclist_scratch,
+                              (uint64)copy_n * sizeof(struct pm_proc_info));
+    if(grc == EIPC_DEAD)
+      return PM_DEFERRED;
+    if(grc != EIPC_OK)
+      return -1;
+  }
+  return copy_n;
 }
 
 static void
@@ -1426,6 +1488,9 @@ pm_dispatch_request(const struct ipc_request_msg *req)
   case PM_OP_PUBLISH_SVC:
     status = handle_publish_svc(req);
     break;
+  case PM_OP_PROCLIST:
+    status = handle_proclist(req, &d0);
+    break;
   default:
     status = EIPC_INVAL;
     break;
@@ -1456,13 +1521,15 @@ main(void)
 
   init_p->pid = 1;
   init_p->ppid = 0;
+  init_p->tier = PROC_TIER_FREE;
   init_p->is_svc = 1;
-  pm_strcopy(init_p->name, "init", NPROCNAME);
+  pm_strcopy(init_p->name, "init", PM_PROC_NAME_MAX);
 
   self_p->pid = pm_self_pid;
   self_p->ppid = 1;
+  self_p->tier = 105;
   self_p->is_svc = 1;
-  pm_strcopy(self_p->name, "procd", NPROCNAME);
+  pm_strcopy(self_p->name, "procd", PM_PROC_NAME_MAX);
 
   procd_drain_exits();
 

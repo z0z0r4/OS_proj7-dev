@@ -104,22 +104,17 @@ extern uint64 sys_irq_ack(void);
 extern uint64 sys_dvmmap(void);
 extern uint64 sys_dvmunmap(void);
 extern uint64 sys_devinfo(void);
-extern uint64 sys_procdump(void);
 extern uint64 sys_fork_frozen(void);
-extern uint64 sys_irq_grant(void);
-extern uint64 sys_pm_grant(void);
 extern uint64 sys_pm_bind(void);
-extern uint64 sys_dev_grant(void);
 extern uint64 sys_pmem_alloc(void);
 extern uint64 sys_pmem_free(void);
 extern uint64 sys_proc_reap(void);
 extern uint64 sys_proc_kill(void);
-extern uint64 sys_proc_free(void);
 extern uint64 sys_proc_resume(void);
 extern uint64 sys_proc_abort(void);
 extern uint64 sys_ipc_cap_grant(void);
 extern uint64 sys_proc_set_tier(void);
-extern uint64 sys_proc_get_tier(void);
+extern uint64 sys_proc_set_priv(void);
 extern uint64 sys_proc_create(void);
 extern uint64 sys_ipc_cap_set_name(void);
 extern uint64 sys_ipc_cap_get_name(void);
@@ -157,22 +152,17 @@ static uint64 (*syscalls[])(void) = {
 [SYS_dvmmap]             sys_dvmmap,
 [SYS_dvmunmap]           sys_dvmunmap,
 [SYS_devinfo]            sys_devinfo,
-[SYS_procdump]           sys_procdump,
 [SYS_fork_frozen]        sys_fork_frozen,
-[SYS_irq_grant]          sys_irq_grant,
-[SYS_pm_grant]           sys_pm_grant,
 [SYS_pm_bind]            sys_pm_bind,
-[SYS_dev_grant]          sys_dev_grant,
 [SYS_pmem_alloc]         sys_pmem_alloc,
 [SYS_pmem_free]          sys_pmem_free,
 [SYS_proc_reap]          sys_proc_reap,
 [SYS_proc_kill]          sys_proc_kill,
-[SYS_proc_free]          sys_proc_free,
 [SYS_proc_resume]        sys_proc_resume,
 [SYS_proc_abort]         sys_proc_abort,
 [SYS_ipc_cap_grant]      sys_ipc_cap_grant,
 [SYS_proc_set_tier]      sys_proc_set_tier,
-[SYS_proc_get_tier]      sys_proc_get_tier,
+[SYS_proc_set_priv]      sys_proc_set_priv,
 [SYS_proc_create]        sys_proc_create,
 [SYS_ipc_cap_set_name]   sys_ipc_cap_set_name,
 [SYS_ipc_cap_get_name]   sys_ipc_cap_get_name,
@@ -184,19 +174,24 @@ static uint64 (*syscalls[])(void) = {
 [SYS_proc_vm_write]      sys_proc_vm_write,
 };
 
+_Static_assert(NELEM(syscalls) <= 64, "syscall numbers must fit in 64-bit syscall_mask");
+_Static_assert((SYSCALL_MASK_DELEGATABLE & SYSCALL_MASK_ROOT) == 0,
+               "SYSCALL_MASK_ROOT must never be delegatable");
+_Static_assert(((SYSCALL_MASK_DELEGATABLE | SYSCALL_MASK_ROOT) & 1ULL) == 0,
+               "syscall bit 0 must remain unused");
+
 void
 syscall(struct proc *p)
 {
-  uint64 num;
+  uint64 num = p->trapframe->a7;
 
-  num = p->trapframe->a7;
-  if(num > 0 && num < NELEM(syscalls) && syscalls[num]) {
-    // Use num to lookup the system call function for num, call it,
-    // and store its return value in p->trapframe->a0
-    p->trapframe->a0 = syscalls[num]();
-  } else {
-    printf("%d %s: unknown sys call %ld\n",
-            p->pid, p->name, num);
+  if(num == 0 || num >= NELEM(syscalls) || !syscalls[num]) {
+    printf("pid %d: unknown sys call %ld\n",
+            p->pid, num);
     p->trapframe->a0 = -1;
+  } else if((p->priv.syscall_mask & (1ULL << num)) == 0) {
+    p->trapframe->a0 = (uint64)-1;
+  } else {
+    p->trapframe->a0 = syscalls[num]();
   }
 }

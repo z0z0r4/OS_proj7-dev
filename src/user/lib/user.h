@@ -1,5 +1,10 @@
 #define SBRK_ERROR ((char *)-1)
 
+// User-space exec vector and pathname limits
+#define MAXARG         32
+#define MAXENV         32
+#define MAXPATH       512
+
 struct stat;
 struct ipc_grant;
 struct ipc_request_msg;
@@ -7,8 +12,10 @@ struct ipc_reply_msg;
 struct ipc_async_done;
 struct dev_info;
 struct pm_cap_spec;
+struct pm_proc_info;
 struct proc_exit_event;
 struct proc_exec_commit;
+struct proc_priv;
 
 // standard process, file, and system operations (routed via procd / vfsd / local traps)
 int fork(void);
@@ -33,6 +40,7 @@ int chdir(const char*);
 int dup(int);
 int getpid(void);
 int findpid(const char *name);
+int proclist(struct pm_proc_info *out, int max_n);
 int mount(const char*, const char*, int);
 int umount(const char*);
 int fsck(const char*, int);
@@ -102,20 +110,15 @@ int dvmunmap(uint64 va, uint64 size);
 uint64 pmem_alloc(uint64 npages, uint64 *pas_out);
 int pmem_free(uint64 va, uint64 npages);
 int devinfo(int dev_id, struct dev_info *out);
-int procdump(void);
 int fork_frozen(uint64 rcvid, int flags);
-int proc_create(int flags);
+int proc_create(void);
 int proc_resume(int pid, const struct proc_exec_commit *commit);
 int proc_abort(int pid);
 int proc_kill(int pid);
-int proc_free(int pid);
-int irq_grant(int pid, int irq);
-int dev_grant(int pid, int dev_id);
-int pm_grant(int pid);
 int pm_bind(int cap, uint64 bit);
 int proc_reap(struct proc_exit_event *out, int max_n);
 int proc_set_tier(int pid, int tier);
-int proc_get_tier(int pid);
+int proc_set_priv(int pid, const struct proc_priv *priv);
 int proc_vm_reset(uint64 rcvid);
 int proc_vm_alloc(int pid, uint64 va, uint64 memsz, uint32 flags);
 int proc_vm_write(int pid, uint64 dst_va, const void *src, uint64 len);

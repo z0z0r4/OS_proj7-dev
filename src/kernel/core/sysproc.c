@@ -88,16 +88,6 @@ sys_uptime(void)
 }
 
 uint64
-sys_procdump(void)
-{
-  struct proc *p = myproc();
-  if((p->flags & PFLAG_SERVICE) == 0 && p != initproc)
-    return (uint64)-1;
-  procdump();
-  return 0;
-}
-
-uint64
 sys_fork_frozen(void)
 {
   uint64 rcvid;
@@ -134,33 +124,6 @@ sys_proc_kill(void)
 }
 
 uint64
-sys_proc_free(void)
-{
-  int pid;
-  argint(0, &pid);
-  return (uint64)kproc_free(pid);
-}
-
-uint64
-sys_irq_grant(void)
-{
-  int pid, irq;
-  argint(0, &pid);
-  argint(1, &irq);
-  if(myproc() != initproc)
-    return (uint64)-1;
-  return (uint64)irq_grant_pid(pid, irq);
-}
-
-uint64
-sys_pm_grant(void)
-{
-  int pid;
-  argint(0, &pid);
-  return (uint64)pm_grant_pid(pid);
-}
-
-uint64
 sys_pm_bind(void)
 {
   int cap;
@@ -187,14 +150,6 @@ sys_proc_set_tier(void)
   argint(0, &pid);
   argint(1, &tier);
   return (uint64)kproc_set_tier(pid, tier);
-}
-
-uint64
-sys_proc_get_tier(void)
-{
-  int pid;
-  argint(0, &pid);
-  return (uint64)kproc_get_tier(pid);
 }
 
 uint64
@@ -230,9 +185,17 @@ sys_proc_vm_write(void)
 }
 
 uint64
+sys_proc_set_priv(void)
+{
+  int pid;
+  uint64 upriv;
+  argint(0, &pid);
+  argaddr(1, &upriv);
+  return (uint64)kproc_set_priv(pid, upriv);
+}
+
+uint64
 sys_proc_create(void)
 {
-  int flags;
-  argint(0, &flags);
-  return (uint64)kproc_create(flags);
+  return (uint64)kproc_create();
 }

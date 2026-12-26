@@ -2,7 +2,7 @@
 //
 // Standalone user-space console line-discipline service (consoled).
 // Sits above uartd (raw 16550A byte stream) and implements canonical line
-// editing (\b, Ctrl-U, Ctrl-D EOF, Ctrl-P procdump, \r->\n, echo), notifying
+// editing (\b, Ctrl-U, Ctrl-D EOF, \r->\n, echo), notifying
 // vfsd asynchronously whenever committed input lines become available.
 //
 
@@ -77,11 +77,6 @@ static int
 process_rx_char(uchar raw)
 {
   int c = (int)raw;
-  if(c == C('P')){
-    procdump();
-    return 0;
-  }
-
   int committed = 0;
   switch(c){
   case C('U'):

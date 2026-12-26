@@ -612,8 +612,8 @@ export class QemuSession extends EventEmitter {
     this.probeCollector = collector;
     this.suppressTerminal = true;
     try {
-      this.proc.stdin.write('\x10');
-      const deadline = Date.now() + 750;
+      this.proc.stdin.write('ps\n');
+      const deadline = Date.now() + 1200;
       let lastLen = beforeLen;
       let quietSince: number | null = null;
       while (Date.now() < deadline) {
@@ -1255,8 +1255,8 @@ export class QemuSession extends EventEmitter {
   }
 
   sendCtrlP(): void {
-    if (!this.proc?.stdin || this.proc.stdin.destroyed) return;
-    this.proc.stdin.write('\x10');
-    this.emitPulse(['uartd-consoled', 'consoled-vfsd'], 'notify', 'Ctrl-P procdump');
+    if (!this.proc?.stdin || this.proc.stdin.destroyed || this.busy) return;
+    this.proc.stdin.write('ps\n');
+    this.emitPulse(['sh-vfsd', 'vfsd-consoled'], 'call', 'ps -> procd');
   }
 }

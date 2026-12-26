@@ -194,6 +194,36 @@ findpid(const char *name)
   return resp.status;
 }
 
+int
+proclist(struct pm_proc_info *out, int max_n)
+{
+  if(max_n < 0 || (max_n > 0 && out == 0))
+    return -1;
+  if((uint64)(uint32)max_n > 0xffffffffULL / sizeof(struct pm_proc_info))
+    return -1;
+
+  struct ipc_request_msg req;
+  struct ipc_reply_msg resp;
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = PM_OP_PROCLIST;
+  req.data[0] = (uint64)(uint32)max_n;
+
+  int rc;
+  if(max_n == 0){
+    rc = ulib_pm_call(&req, &resp);
+  } else {
+    struct ipc_grant g;
+    g.va = (uint64)out;
+    g.len = (uint32)max_n * (uint32)sizeof(struct pm_proc_info);
+    g.flags = IPC_GRANT_W;
+    rc = ulib_pm_call_grant(&req, &resp, &g, 1);
+  }
+  if(rc != EIPC_OK)
+    return -1;
+  return resp.status;
+}
+
 static int
 ulib_vfs_call(const struct ipc_request_msg *req, struct ipc_reply_msg *resp)
 {

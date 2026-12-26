@@ -110,7 +110,7 @@ ELF_FORBIDDEN_SYMBOL_RULES = [
     (
         "process manager / boot CPIO / upward IPC hooks",
         re.compile(
-            r"^(?:kfork|kwait|kfindpid|reparent|kexec|kexec_boot|"
+            r"^(?:kfork|kwait|kfindpid|reparent|kexec|kexec_boot|procdump|sys_procdump|"
             r"initramfsinit|initramfs_lookup|proc_hook_register|exec_bind|"
             r"ipc_kcall|ipc_kcall_grant|ipc_kgrant)$"
         ),
@@ -121,7 +121,6 @@ ELF_FORBIDDEN_SYMBOL_RULES = [
 ELF_ALLOWED_SYMBOLS = {
     "early_putc",
     "consputc",
-    "procdump",
     "uartputc_sync",
 }
 

@@ -1,7 +1,10 @@
 #include "kernel/include/types.h"
+#include "kernel/include/param.h"
 #include "kernel/include/memlayout.h"
 #include "kernel/include/ipc.h"
 #include "kernel/include/irq.h"
+#include "kernel/include/devdrv.h"
+#include "kernel/include/syscall.h"
 #include "abi/pm_abi.h"
 #include "abi/vfs_abi.h"
 #include "user/lib/user.h"
@@ -688,48 +691,54 @@ test_irq_routing_and_bench(void)
   int ep_w = ipc_cap_mint(ep_raw, CAP_W, 0);
   ipc_close(ep_raw);
 
-  // Unprivileged processes cannot grant any IRQ (valid, service-owned, or invalid).
-  ASSERT_EQ(irq_grant(getpid(), -1), -1, "unprivileged irq_grant(-1) denied");
-  ASSERT_EQ(irq_grant(getpid(), 0), -1, "unprivileged irq_grant(0) denied");
-  ASSERT_EQ(irq_grant(getpid(), UART0_IRQ), -1, "unprivileged irq_grant(UART0_IRQ) denied");
-  ASSERT_EQ(irq_grant(getpid(), VIRTIO0_IRQ), -1, "unprivileged irq_grant(VIRTIO0_IRQ) denied");
-  ASSERT_EQ(irq_grant(getpid(), 15), -1, "unprivileged irq_grant(15) denied");
-  ASSERT_EQ(irq_grant(getpid(), NIRQ), -1, "unprivileged irq_grant(NIRQ) denied");
+  // Unprivileged processes cannot delegate any IRQ/syscall privileges via proc_set_priv.
+  struct proc_priv priv;
+  memset(&priv, 0, sizeof(priv));
+  priv.syscall_mask = SYSCALL_MASK_BASE | SYSCALL_MASK_IRQ;
+  priv.irq_mask = (1ULL << UART0_IRQ);
+  ASSERT_EQ(proc_set_priv(getpid(), &priv), -1, "unprivileged proc_set_priv(UART0_IRQ) denied");
+  priv.irq_mask = (1ULL << VIRTIO0_IRQ);
+  ASSERT_EQ(proc_set_priv(getpid(), &priv), -1, "unprivileged proc_set_priv(VIRTIO0_IRQ) denied");
+  priv.syscall_mask = SYSCALL_MASK_BASE | SYSCALL_MASK_ROOT;
+  priv.irq_mask = 0;
+  ASSERT_EQ(proc_set_priv(getpid(), &priv), -1, "unprivileged proc_set_priv(ROOT) denied");
+  ASSERT_EQ(proc_set_priv(1, &priv), -1, "unprivileged proc_set_priv(init) denied");
 
-  // Invalid IRQ numbers (0, -1, NIRQ), bad capabilities, and zero notify bits must fail.
+  // All SYSCALL_MASK_IRQ syscalls are rejected at the syscall_mask front door
+  // with -1 for unprivileged processes (leaking zero active-route state).
   int bad_irqs[3] = { -1, 0, NIRQ };
   for(int i = 0; i < 3; i++){
     int irq = bad_irqs[i];
-    ASSERT_EQ(irq_bind(irq, ep, 1ULL), EIPC_INVAL, "irq_bind invalid irq rejected");
-    ASSERT_EQ(irq_enable(irq, ep), EIPC_INVAL, "irq_enable invalid irq rejected");
-    ASSERT_EQ(irq_ack(irq, ep), EIPC_INVAL, "irq_ack invalid irq rejected");
-    ASSERT_EQ(irq_disable(irq, ep), EIPC_INVAL, "irq_disable invalid irq rejected");
-    ASSERT_EQ(irq_unbind(irq, ep), EIPC_INVAL, "irq_unbind invalid irq rejected");
+    ASSERT_EQ(irq_bind(irq, ep, 1ULL), -1, "irq_bind invalid irq rejected");
+    ASSERT_EQ(irq_enable(irq, ep), -1, "irq_enable invalid irq rejected");
+    ASSERT_EQ(irq_ack(irq, ep), -1, "irq_ack invalid irq rejected");
+    ASSERT_EQ(irq_disable(irq, ep), -1, "irq_disable invalid irq rejected");
+    ASSERT_EQ(irq_unbind(irq, ep), -1, "irq_unbind invalid irq rejected");
   }
-  ASSERT_EQ(irq_bind(15, -1, 1ULL), EIPC_INVAL, "irq_bind bad cap rejected");
-  ASSERT_EQ(irq_bind(15, ep_w, 1ULL), EIPC_PERM, "irq_bind non-CAP_R cap rejected");
-  ASSERT_EQ(irq_bind(15, ep, 0ULL), EIPC_INVAL, "irq_bind zero bit rejected");
+  ASSERT_EQ(irq_bind(15, -1, 1ULL), -1, "irq_bind bad cap rejected");
+  ASSERT_EQ(irq_bind(15, ep_w, 1ULL), -1, "irq_bind non-CAP_R cap rejected");
+  ASSERT_EQ(irq_bind(15, ep, 0ULL), -1, "irq_bind zero bit rejected");
 
   // Active service-owned hardware IRQs (UART0_IRQ, VIRTIO0_IRQ) cannot be hijacked or manipulated.
   int svc_irqs[2] = { UART0_IRQ, VIRTIO0_IRQ };
   for(int i = 0; i < 2; i++){
     int irq = svc_irqs[i];
-    ASSERT_EQ(irq_bind(irq, ep, 1ULL), EIPC_BUSY, "active driver IRQ bind rejected");
-    ASSERT_EQ(irq_enable(irq, ep), EIPC_PERM, "active driver IRQ enable denied");
-    ASSERT_EQ(irq_ack(irq, ep), EIPC_PERM, "active driver IRQ ack denied");
-    ASSERT_EQ(irq_disable(irq, ep), EIPC_PERM, "active driver IRQ disable denied");
-    ASSERT_EQ(irq_unbind(irq, ep), EIPC_PERM, "active driver IRQ unbind denied");
+    ASSERT_EQ(irq_bind(irq, ep, 1ULL), -1, "active driver IRQ bind rejected");
+    ASSERT_EQ(irq_enable(irq, ep), -1, "active driver IRQ enable denied");
+    ASSERT_EQ(irq_ack(irq, ep), -1, "active driver IRQ ack denied");
+    ASSERT_EQ(irq_disable(irq, ep), -1, "active driver IRQ disable denied");
+    ASSERT_EQ(irq_unbind(irq, ep), -1, "active driver IRQ unbind denied");
   }
 
   // Unbound hardware IRQs remain strictly default-deny for unprivileged processes.
   int ungranted_irqs[2] = { 15, NIRQ - 1 };
   for(int i = 0; i < 2; i++){
     int irq = ungranted_irqs[i];
-    ASSERT_EQ(irq_bind(irq, ep, (1ULL << i)), EIPC_PERM, "ungranted hw IRQ bind denied");
-    ASSERT_EQ(irq_enable(irq, ep), EIPC_INVAL, "unbound hw IRQ enable rejected");
-    ASSERT_EQ(irq_ack(irq, ep), EIPC_INVAL, "unbound hw IRQ ack rejected");
-    ASSERT_EQ(irq_disable(irq, ep), EIPC_INVAL, "unbound hw IRQ disable rejected");
-    ASSERT_EQ(irq_unbind(irq, ep), EIPC_INVAL, "unbound hw IRQ unbind rejected");
+    ASSERT_EQ(irq_bind(irq, ep, (1ULL << i)), -1, "ungranted hw IRQ bind denied");
+    ASSERT_EQ(irq_enable(irq, ep), -1, "unbound hw IRQ enable rejected");
+    ASSERT_EQ(irq_ack(irq, ep), -1, "unbound hw IRQ ack rejected");
+    ASSERT_EQ(irq_disable(irq, ep), -1, "unbound hw IRQ disable rejected");
+    ASSERT_EQ(irq_unbind(irq, ep), -1, "unbound hw IRQ unbind rejected");
   }
 
   ASSERT_EQ(ipc_close(ep_w), EIPC_OK, "close ep_w");
@@ -1420,18 +1429,19 @@ test_frozen_ipc_cap_grant_and_abort(void)
 
   // Direct privileged task/PM kernel primitives must be rejected for user apps.
   ASSERT_EQ(fork_frozen(0, 0), -1, "unprivileged direct fork_frozen rejected");
-  ASSERT_EQ(fork_frozen(0, FORK_SVC), -1, "unprivileged direct FORK_SVC rejected");
-  ASSERT_EQ(proc_create(0), -1, "unprivileged direct proc_create rejected");
-  ASSERT_EQ(proc_create(FORK_SVC), -1, "unprivileged proc_create FORK_SVC rejected");
+  ASSERT_EQ(fork_frozen(0, FORK_CLEAN_CAPS), -1, "unprivileged direct FORK_CLEAN_CAPS rejected");
+  ASSERT_EQ(proc_create(), -1, "unprivileged direct proc_create rejected");
   ASSERT_EQ(proc_resume(1, 0), -1, "unprivileged proc_resume rejected");
   ASSERT_EQ(proc_abort(1), -1, "unprivileged proc_abort rejected");
   ASSERT_EQ(proc_kill(1), -1, "unprivileged proc_kill rejected");
-  ASSERT_EQ(proc_free(1), -1, "unprivileged proc_free rejected");
-  ASSERT_EQ(pm_grant(getpid()), -1, "unprivileged pm_grant rejected");
-  ASSERT_EQ(proc_get_tier(1), -1, "unprivileged remote proc_get_tier rejected");
-  ASSERT_EQ(proc_get_tier(-1), -1, "negative pid proc_get_tier rejected");
+  struct proc_priv ppriv;
+  memset(&ppriv, 0, sizeof(ppriv));
+  ppriv.syscall_mask = SYSCALL_MASK_BASE | SYSCALL_MASK_TASK | SYSCALL_MASK_PM;
+  ASSERT_EQ(proc_set_priv(getpid(), &ppriv), -1, "unprivileged proc_set_priv rejected");
+  ASSERT_EQ(proc_set_tier(0, 10), -1, "unprivileged self proc_set_tier rejected");
+  ASSERT_EQ(proc_set_tier(1, 10), -1, "unprivileged remote proc_set_tier rejected");
 
-  ASSERT_EQ(proc_fork_cfg(FORK_SVC, 0, 0, 0), -1, "proc_fork_cfg FORK_SVC rejected");
+  ASSERT_EQ(proc_fork_cfg(0x2, 0, 0, 0), -1, "proc_fork_cfg invalid flag rejected");
   ASSERT_EQ(proc_fork_cfg(0x40, 0, 0, 0), -1, "proc_fork_cfg unknown flag rejected");
   ASSERT_EQ(proc_fork_cfg(0, -1, 0, 0), -1, "proc_fork_cfg negative tier rejected");
   ASSERT_EQ(proc_fork_cfg(0, PROC_TIER_SVC_MIN, 0, 0), -1, "proc_fork_cfg svc tier rejected");
@@ -1446,9 +1456,9 @@ test_frozen_ipc_cap_grant_and_abort(void)
   int echo_raw = ipc_ep_create();
   int echo_srv = ipc_cap_mint(echo_raw, CAP_R, 0);
 
-  ASSERT_EQ(ipc_cap_grant(0, getpid(), sup, CAP_W, 0, 0), EIPC_PERM,
+  ASSERT_EQ(ipc_cap_grant(0, getpid(), sup, CAP_W, 0, 0), -1,
             "unprivileged direct ipc_cap_grant rejected");
-  ASSERT_EQ(pm_bind(echo_srv, PM_NOTIFY_EXIT), EIPC_PERM,
+  ASSERT_EQ(pm_bind(echo_srv, PM_NOTIFY_EXIT), -1,
             "unprivileged pm_bind rejected");
 
   struct ipc_request_msg req;
@@ -1668,19 +1678,39 @@ test_aud02_restart_epoch_aba(void)
 
 #define TOPO_CHECK(cond, code) do { if(!(cond)) exit(code); } while(0)
 
-// 14. Test process-bound dependency topology tiers (proc_set_tier/proc_get_tier
-//     monotonicity & parent bootstrap gate, EIPC_TOPO truncation on self/lateral/
-//     upward/user-callback calls, CAP_N upward notification freedom, live vfsd
-//     tier=110 boundary, and kernel ipc_kcall / wait() enforcement)
+static int
+query_pid_tier(int pid)
+{
+  static struct pm_proc_info tier_plist[NPROC];
+  int n = proclist(tier_plist, NPROC);
+  if(n < 0)
+    return -1;
+  for(int i = 0; i < n; i++){
+    if(tier_plist[i].pid == pid)
+      return tier_plist[i].tier;
+  }
+  return -1;
+}
+
+static int
+query_self_tier(void)
+{
+  return query_pid_tier(getpid());
+}
+
+// 14. Test process-bound dependency topology tiers (pre-start write-once
+//     proc_fork_cfg / proc_set_tier isolation, EIPC_TOPO truncation on self/
+//     lateral/upward calls, CAP_N upward notification freedom, and live vfsd
+//     tier=110 boundary)
 static void
 test_ipc_topology_tier_truncation(void)
 {
   printf("[14/15] testing IPC dependency topology tier truncation... ");
 
-  // Ordinary user processes start untiered (PROC_TIER_FREE == 0) and are
-  // restricted to write-once assignment within [1, PROC_TIER_USER_MAX] (1..99).
-  ASSERT_EQ(proc_get_tier(0), PROC_TIER_FREE, "user process default tier == 0");
-  ASSERT_EQ(proc_get_tier(getpid()), PROC_TIER_FREE, "user process getpid() tier == 0");
+  // Ordinary user processes start untiered (PROC_TIER_FREE == 0) and may only
+  // assign a write-once tier in [1, PROC_TIER_USER_MAX] (1..99) to a pre-start
+  // child via procd's proc_fork_cfg(). Direct proc_set_tier() is forbidden.
+  ASSERT_EQ(query_self_tier(), PROC_TIER_FREE, "user process default tier == 0");
 
   // Untiered self-call on an endpoint owned by the caller must fail with
   // EIPC_BUSY instead of blocking forever on its own receive queue.
@@ -1703,6 +1733,8 @@ test_ipc_topology_tier_truncation(void)
   ASSERT_EQ(ipc_close(self_r), EIPC_INVAL, "self-call CAP_R slot released");
   ASSERT_EQ(ipc_close(self_ep), EIPC_INVAL, "self-call factory slot released");
 
+  ASSERT_EQ(proc_set_tier(0, 10), -1, "direct self proc_set_tier(0, 10) rejected");
+  ASSERT_EQ(proc_set_tier(getpid(), 10), -1, "direct self proc_set_tier(getpid(), 10) rejected");
   ASSERT_EQ(proc_set_tier(0, PROC_TIER_FREE), -1, "tier == 0 rejected");
   ASSERT_EQ(proc_set_tier(0, -1), -1, "negative proc tier rejected");
   ASSERT_EQ(proc_set_tier(0, PROC_TIER_MAX + 1), -1, "overflow proc tier rejected");
@@ -1712,8 +1744,7 @@ test_ipc_topology_tier_truncation(void)
   ASSERT_EQ(proc_set_tier(-5, 10), -1, "negative pid rejected");
   ASSERT_EQ(proc_set_tier(1, 10), -1, "setting init (non-child) tier rejected");
 
-  // Remote proc_set_tier(child_pid, tier) must ONLY succeed while child is FROZEN
-  // prior to proc_resume() (rejected when child is already running or sleeping).
+  // Direct proc_set_tier(child_pid, tier) must also be rejected for ordinary users.
   int free_child = fork();
   ASSERT_EQ(free_child >= 0, 1, "fork free_child");
   if(free_child == 0){
@@ -1721,7 +1752,7 @@ test_ipc_topology_tier_truncation(void)
     exit(0);
   }
   pause(1);
-  ASSERT_EQ(proc_set_tier(free_child, 15), -1, "remote set_tier on non-BLOCKED_REPLY child rejected");
+  ASSERT_EQ(proc_set_tier(free_child, 15), -1, "direct set_tier on running child rejected");
   int st = 0;
   wait(&st);
   ASSERT_EQ(st, 0, "free_child clean exit");
@@ -1745,11 +1776,11 @@ test_ipc_topology_tier_truncation(void)
   struct cap_grant_spec sib_spec = { sib_ep, CAP_R, 0 };
   int sib_r = -1;
   if(fork_with_caps_tiered(&sib_spec, 1, &sib_r, 15) == 0){
-    TOPO_CHECK(proc_get_tier(0) == 15, 10);
-    // Write-once: neither same-tier, raising, nor lowering is allowed once set!
+    TOPO_CHECK(query_self_tier() == 15, 10);
+    // Write-once: neither direct proc_set_tier nor proc_fork_cfg re-tiering is allowed!
     TOPO_CHECK(proc_set_tier(0, 15) == -1, 11);
-    TOPO_CHECK(proc_set_tier(0, 20) == -1, 12);
-    TOPO_CHECK(proc_set_tier(0, 14) == -1, 13);
+    TOPO_CHECK(proc_set_tier(getpid(), 20) == -1, 12);
+    TOPO_CHECK(proc_fork_cfg(0, 14, 0, 0) == -1, 13);
     struct ipc_request_msg sreq;
     int rc = ipc_recv(sib_r, &sreq);
     TOPO_CHECK(rc == EIPC_DEAD, 14);
@@ -1768,10 +1799,10 @@ test_ipc_topology_tier_truncation(void)
   };
   int leaf_slots[5];
   if(fork_with_caps_tiered(leaf_specs, 5, leaf_slots, 25) == 0){
-    TOPO_CHECK(proc_get_tier(0) == 25, 20);
+    TOPO_CHECK(query_self_tier() == 25, 20);
     TOPO_CHECK(proc_set_tier(0, 25) == -1, 21);
-    TOPO_CHECK(proc_set_tier(0, 30) == -1, 22);
-    TOPO_CHECK(proc_set_tier(0, 15) == -1, 23);
+    TOPO_CHECK(proc_set_tier(getpid(), 30) == -1, 22);
+    TOPO_CHECK(proc_fork_cfg(0, 15, 0, 0) == -1, 23);
 
     struct ipc_request_msg lreq, bad_req;
     struct ipc_reply_msg bad_rep, lrep;
@@ -1814,7 +1845,7 @@ test_ipc_topology_tier_truncation(void)
   };
   int mid_slots[5];
   if(fork_with_caps_tiered(mid_specs, 5, mid_slots, 15) == 0){
-    TOPO_CHECK(proc_get_tier(0) == 15, 40);
+    TOPO_CHECK(query_self_tier() == 15, 40);
 
     struct ipc_request_msg mreq, dreq;
     struct ipc_reply_msg drep, mrep;
@@ -1885,43 +1916,30 @@ test_ipc_topology_tier_truncation(void)
   }
 
   // Verify write-once immutability across fork/proc_fork_cfg, user domain ceiling
-  // (99 < procd 105 < vfsd 110), service domain gate (< 100), and upward wait() rejection.
+  // (99 < procd 105 < vfsd 110), and service domain gate (< 100).
   ASSERT_EQ(proc_fork_cfg(0, PROC_TIER_SVC_MIN, 0, 0), -1, "remote service tier 100 rejected");
   int bg_pid = proc_fork_cfg(0, PROC_TIER_USER_MAX, 0, 0);
   ASSERT_EQ(bg_pid >= 0, 1, "proc_fork_cfg boot_gate child");
   if(bg_pid == 0){
-    TOPO_CHECK(proc_get_tier(0) == PROC_TIER_USER_MAX, 59);
+    TOPO_CHECK(query_self_tier() == PROC_TIER_USER_MAX, 59);
     TOPO_CHECK(proc_set_tier(0, PROC_TIER_USER_MAX) == -1, 60);
     // Write-once: child already at tier 99 cannot spawn grandchild with a new tier arg!
     TOPO_CHECK(proc_fork_cfg(0, 50, 0, 0) == -1, 60);
+    TOPO_CHECK(proc_fork_cfg(0, PROC_TIER_USER_MAX, 0, 0) == -1, 60);
     exit(0);
   }
   wait(&st);
   ASSERT_EQ(st, 0, "boot_gate child clean exit");
 
-  int p1 = fork();
-  ASSERT_EQ(p1 >= 0, 1, "fork user ceiling & upward-wait probe");
+  int p1 = proc_fork_cfg(0, PROC_TIER_USER_MAX, 0, 0);
+  ASSERT_EQ(p1 >= 0, 1, "proc_fork_cfg user ceiling probe");
   if(p1 == 0){
-    TOPO_CHECK(proc_get_tier(0) == PROC_TIER_FREE, 61);
-    // Fork an untiered live child (tier 0) BEFORE locking p1 itself to tier 99!
-    int p_up = fork();
-    TOPO_CHECK(p_up >= 0, 62);
-    if(p_up == 0){
-      pause(3);
-      exit(0);
-    }
-
-    TOPO_CHECK(proc_set_tier(0, PROC_TIER_USER_MAX) == 0, 63);
-    TOPO_CHECK(proc_get_tier(0) == PROC_TIER_USER_MAX, 64);
-    // Write-once: cannot re-set or alter after locking!
+    TOPO_CHECK(query_self_tier() == PROC_TIER_USER_MAX, 64);
     TOPO_CHECK(proc_set_tier(0, PROC_TIER_USER_MAX) == -1, 65);
-    TOPO_CHECK(proc_set_tier(0, 50) == -1, 66);
-    // Upward wait() on live tier-0 child while p1 is tier 99 must fail (-1)!
-    int gst = 0;
-    TOPO_CHECK(wait(&gst) == -1, 67);
+    TOPO_CHECK(proc_set_tier(getpid(), 50) == -1, 66);
 
-    // At max user tier 99 (< vfsd 110), VFS IPC, fork(), and disk exec() still work,
-    // and forked grandchild inherits locked tier 99!
+    // At max user tier 99 (< procd 105 < vfsd 110), VFS IPC, fork(), wait(),
+    // and disk exec() still work, and forked grandchild inherits locked tier 99!
     struct ipc_request_msg vreq;
     struct ipc_reply_msg vrep;
     memset(&vreq, 0, sizeof(vreq));
@@ -1932,23 +1950,16 @@ test_ipc_topology_tier_truncation(void)
     int p2 = fork();
     TOPO_CHECK(p2 >= 0, 69);
     if(p2 == 0){
-      TOPO_CHECK(proc_get_tier(0) == PROC_TIER_USER_MAX, 70);
+      TOPO_CHECK(query_self_tier() == PROC_TIER_USER_MAX, 70);
       TOPO_CHECK(proc_set_tier(0, PROC_TIER_USER_MAX) == -1, 71);
-      TOPO_CHECK(proc_set_tier(0, 10) == -1, 72);
+      TOPO_CHECK(proc_fork_cfg(0, 10, 0, 0) == -1, 72);
       close(1);
       char *eargv[] = { "echo", 0 };
       exec("echo", eargv);
       exit(73);
     }
-    // Wait until p_up (tier 0) has also exited to ZOMBIE so non-blocking reaping succeeds.
-    pause(4);
-    int reaped = 0;
-    for(int i = 0; i < 2; i++){
-      int w = wait(&gst);
-      TOPO_CHECK(w > 0 && gst == 0, 74);
-      reaped++;
-    }
-    TOPO_CHECK(reaped == 2, 75);
+    int gst = -1;
+    TOPO_CHECK(wait(&gst) == p2 && gst == 0, 74);
     exit(0);
   }
   wait(&st);
@@ -1971,7 +1982,7 @@ test_ipc_topology_tier_truncation(void)
     memset(&hrep, 0, sizeof(hrep));
     hreq.tag = 0x42;
     TOPO_CHECK(ipc_call(inv_cli, &hreq, &hrep) == EIPC_OK && hrep.status == 7, 76);
-    TOPO_CHECK(proc_get_tier(0) == PROC_TIER_FREE, 77);
+    TOPO_CHECK(query_self_tier() == PROC_TIER_FREE, 77);
     ipc_close(inv_cli);
     exit(0);
   }
@@ -1982,7 +1993,7 @@ test_ipc_topology_tier_truncation(void)
   memset(&irep, 0, sizeof(irep));
   ASSERT_EQ(ipc_recv(inv_srv, &ireq), EIPC_OK, "recv BLOCKED_REPLY handshake");
   ASSERT_EQ(proc_set_tier(inv_child, 20), -1, "remote set_tier on BLOCKED_REPLY child rejected");
-  ASSERT_EQ(ipc_cap_grant(0, inv_child, inv_srv, CAP_R, 0, 0), EIPC_PERM,
+  ASSERT_EQ(ipc_cap_grant(0, inv_child, inv_srv, CAP_R, 0, 0), -1,
             "ipc_cap_grant on BLOCKED_REPLY child rejected");
   irep.status = 7;
   ASSERT_EQ(ipc_reply(ireq.rcvid, &irep), EIPC_OK, "reply to BLOCKED_REPLY child");
@@ -2798,10 +2809,10 @@ test_async_call_primitive(void)
   }
   ipc_close(t_ep);
 
-  int t_cli = fork();
-  ASSERT_EQ(t_cli >= 0, 1, "acall topo child fork");
+  int t_cli = proc_fork_cfg(0, 20, 0, 0); // same tier as target (20 >= 20 -> EIPC_TOPO!)
+  ASSERT_EQ(t_cli >= 0, 1, "acall topo child proc_fork_cfg");
   if(t_cli == 0){
-    if(proc_set_tier(0, 20) != 0) // same tier as target (20 >= 20 -> EIPC_TOPO!)
+    if(query_self_tier() != 20)
       exit(1);
     int cr_ep = ipc_ep_create();
     int cr = ipc_cap_mint(cr_ep, CAP_R, 0);

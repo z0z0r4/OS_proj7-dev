@@ -11,7 +11,7 @@
 #define NDENTRY             NVNODE              // maximum directory entry nodes in vfsd
 #define DENTRY_CACHE_PER_MNT 48                 // maximum cached leaf dentries per mount
 #define NMOUNT               8                  // maximum active mount table entries
-#define NEXEC_SLOT          16                  // maximum concurrent kernel exec stream handles
+#define NEXEC_SLOT          16                  // maximum concurrent procd exec stream handles
 #define NDEV                10                  // maximum major device number
 
 // Block cache, WAL redo log, and logical volume layout parameters

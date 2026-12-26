@@ -13,6 +13,7 @@
 #include "include/fcntl.h"
 #include "kernel/include/ipc.h"
 #include "kernel/include/devdrv.h"
+#include "kernel/include/syscall.h"
 #include "abi/pm_abi.h"
 #include "abi/uart_abi.h"
 #include "abi/console_abi.h"
@@ -56,7 +57,7 @@ enum svc_id {
 #define CAP_TMPL_OPT             (1U << 0) // omit if target endpoint was closed
 #define CAP_TMPL_VFS_EPOCH       (1U << 1) // stamp monotonic vfs_client_epoch badge
 
-#define SVC_FLAG_GRANT_PM        (1U << 0) // kernel pm_grant() + non-restartable TCB
+#define SVC_FLAG_GRANT_PM        (1U << 0) // grant SYSCALL_MASK_TASK | SYSCALL_MASK_PM + non-restartable TCB
 #define SVC_FLAG_PASS_DEV_ARG    (1U << 1) // pass decimal dev_id as argv[1]
 #define SVC_FLAG_STDIO_DEP       (1U << 2) // reopen init stdio once console stack recovers
 
@@ -361,7 +362,7 @@ sleep_and_reap(int ticks)
 {
   if(ticks <= 0)
     ticks = 1;
-  int timer_pid = fork_frozen(0, FORK_SVC | FORK_CLEAN_CAPS);
+  int timer_pid = fork_frozen(0, FORK_CLEAN_CAPS);
   if(timer_pid == 0){
     pause(ticks);
     exit(0);
@@ -478,19 +479,35 @@ launch_service(enum svc_id id)
     sargv[1] = 0;
   }
 
-  int pid = proc_create(FORK_SVC);
+  int pid = proc_create();
   if(pid < 0)
     return -1;
 
   int is_pm = (m->flags & SVC_FLAG_GRANT_PM) != 0;
   int irq = (m->dev_id > 0 && m->dev_id < NDEV_ID) ? dev_irqs[m->dev_id] : 0;
-  struct proc_exec_commit commit;
+  if(m->dev_id > 0 && irq <= 0){
+    (void)proc_abort(pid);
+    return -1;
+  }
 
+  struct proc_priv priv;
+  int need_priv = 0;
+  memset(&priv, 0, sizeof(priv));
+  if(is_pm){
+    priv.syscall_mask = SYSCALL_MASK_BASE | SYSCALL_MASK_TASK | SYSCALL_MASK_PM;
+    need_priv = 1;
+  } else if(m->dev_id > 0){
+    priv.syscall_mask = SYSCALL_MASK_BASE | SYSCALL_MASK_IRQ | SYSCALL_MASK_DEV |
+                        (m->dev_id == DEV_ID_BLK0 ? SYSCALL_MASK_DMA : 0);
+    priv.irq_mask = (1ULL << irq);
+    priv.dev_mask = (1U << m->dev_id);
+    need_priv = 1;
+  }
+
+  struct proc_exec_commit commit;
   if(init_load_service(pid, m->name, sargv, &commit) < 0 ||
      proc_set_tier(pid, m->tier) < 0 ||
-     (is_pm && pm_grant(pid) < 0) ||
-     (m->dev_id > 0 && (irq <= 0 || dev_grant(pid, m->dev_id) < 0 ||
-                        irq_grant(pid, irq) < 0))){
+     (need_priv && proc_set_priv(pid, &priv) < 0)){
     (void)proc_abort(pid);
     return -1;
   }

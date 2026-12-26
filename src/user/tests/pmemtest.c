@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: BSD-2-Clause
 //
 // Security verification for pinned DMA physical memory (pmem_alloc / pmem_free).
-// Because pmem_alloc() is restricted to PFLAG_SERVICE drivers and initproc
-// (XV6-SEC-002), an ordinary shell-launched process must be denied allocating
-// pinned physical pages or freeing unowned DMA virtual addresses.
+// Because pmem_alloc() is restricted to the DEV_ID_BLK0 driver granted
+// SYSCALL_MASK_DMA via proc_set_priv() (XV6-SEC-002), an ordinary shell-launched
+// process must be denied allocating pinned physical pages or freeing DMA VAs.
 //
 
 #include "kernel/include/types.h"
 #include "include/stat.h"
 #include "kernel/include/devdrv.h"
+#include "kernel/include/syscall.h"
+#include "abi/pm_abi.h"
 #include "user/lib/user.h"
 
 #define PMEM_FAILED ((uint64)-1)
@@ -27,8 +29,12 @@ main(void)
   uint64 pas[4];
   memset(pas, 0, sizeof(pas));
 
-  if(dev_grant(getpid(), DEV_ID_BLK0) != -1)
-    fail("unprivileged dev_grant(DEV_ID_BLK0) unexpectedly succeeded");
+  struct proc_priv priv;
+  memset(&priv, 0, sizeof(priv));
+  priv.syscall_mask = SYSCALL_MASK_BASE | SYSCALL_MASK_DEV | SYSCALL_MASK_DMA;
+  priv.dev_mask = (1U << DEV_ID_BLK0);
+  if(proc_set_priv(getpid(), &priv) != -1)
+    fail("unprivileged proc_set_priv(DEV_ID_BLK0) unexpectedly succeeded");
 
   // Unprivileged processes must be rejected for valid and invalid requests alike.
   if(pmem_alloc(1, &pa) != PMEM_FAILED)

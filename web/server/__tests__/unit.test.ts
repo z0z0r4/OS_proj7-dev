@@ -47,10 +47,10 @@ describe('telemetry-parser', () => {
       raw: 'init: starting sh',
     });
 
-    expect(parseTelemetryLine('4 brecv  virtio_diskd')).toEqual({
+    expect(parseTelemetryLine('5     1     svc   130   live    virtio_diskd')).toEqual({
       kind: 'procdump_row',
-      pid: 4,
-      procState: 'brecv',
+      pid: 5,
+      procState: 'live',
       name: 'virtio_diskd',
     });
 

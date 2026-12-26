@@ -51,17 +51,13 @@ void            printfinit(void);
 int             cpuid(void);
 void            kexit(int);
 int             kfork_frozen(uint64, int);
-int             kproc_create(int);
+int             kproc_create(void);
 int             kproc_resume(int, uint64);
 int             kproc_abort(int);
 int             kproc_kill(int);
-int             kproc_free(int);
-struct proc*    proc_find_frozen_owned(struct proc*, int);
+struct proc*    proc_resolve_owned(struct proc*, int, uint32, int, int);
 int             kproc_set_tier(int, int);
-int             kproc_get_tier(int);
-int             pm_authorized(struct proc*);
-int             is_pm_owner(struct proc*);
-int             pm_grant_pid(int);
+int             kproc_set_priv(int, uint64);
 int             pm_bind_ep(int, uint64);
 void            pm_unbind_ep(struct ipc_endpoint*, uint64);
 int             kproc_reap(uint64, int);
@@ -90,7 +86,6 @@ void            wakeup_n_idle_cpus(int);
 void            yield(void);
 int             either_copyout(int user_dst, uint64 dst, void *src, uint64 len);
 int             either_copyin(void *dst, int user_src, uint64 src, uint64 len);
-void            procdump(void);
 
 // swtch.S
 void            swtch(struct context*, struct context*);
@@ -189,21 +184,18 @@ int             ipc_resolve_sync_caller(struct proc *, uint64, struct proc **, u
 
 // irq.c
 void            irqinit(void);
+int             irq_delegatable(int);
 int             irq_dispatch(int);
 void            irq_unbind_ep(struct ipc_endpoint *, uint64);
 int             irq_route_bound(int);
-int             irq_authority_grant(struct proc *, int);
-int             irq_grant_pid(int, int);
-void            irq_authority_release(struct proc *);
 void            irq_proc_exit(struct proc *);
 int             proc_irq_authorized(struct proc *, int);
 
 // devmap.c
-void            devmapinit(void);
+int             dev_delegatable(int);
 void            devmap_init(struct proc *);
 void            devmap_cleanup(struct proc *, pagetable_t);
 void            devmap_exit_cleanup(struct proc *);
-int             dev_grant_pid(int, int);
 int             proc_dev_authorized(struct proc *, int);
 int             hal_dev_mmio_allowed(uint64, uint64);
 int             hal_dev_info(int, struct dev_info *);

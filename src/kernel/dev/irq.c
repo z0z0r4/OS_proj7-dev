@@ -20,7 +20,6 @@
 //               (clears pending_ack state and calls plic_complete_on_hart).
 //
 // Lock ordering:
-//   irq_lock -> irq_auth_lock (leaf, for delegated-IRQ authority checks)
 //   irq_lock -> ep->lock (inside ipc_ep_*) / plic_lock (inside plic_*)
 //
 
@@ -37,35 +36,24 @@ struct irq_route {
 static struct spinlock irq_lock;
 static struct irq_route irq_routes[NIRQ];
 
-// IRQ authority (Patch 1A Stage 1):
-//   - A delegated IRQ (currently only UART0_IRQ) may be granted to at most
-//     one service process at a time.
-//   - The global owner table is the single source of truth; deliberately no
-//     per-process bitmap duplicates the same relationship.
-//   - irq_auth_pid is a generation tag so a stale owner pointer can never
-//     authorize a different process that reuses the same proc slot.
-//   - irq_auth_lock is a leaf lock: callers may hold p->lock (grant from
-//     kfork_service, release from freeproc) or irq_lock (Stage 2 permission
-//     gates), but nothing is acquired while holding it.
+// IRQ authority:
+//   - Delegatable hardware IRQs (UART0_IRQ, VIRTIO0_IRQ) are assigned
+//     exclusively pre-start to at most one driver process via
+//     SYS_proc_set_priv (p->priv.irq_mask, guarded by proc.c::claimed_irqs).
 _Static_assert(UART0_IRQ < NIRQ, "UART0_IRQ must fit in the IRQ tables");
 _Static_assert(VIRTIO0_IRQ < NIRQ, "VIRTIO0_IRQ must fit in the IRQ tables");
 _Static_assert(UART0_IRQ != VIRTIO0_IRQ, "UART0_IRQ and VIRTIO0_IRQ must be distinct");
 
-static struct spinlock irq_auth_lock;
-static struct proc *irq_auth_owner[NIRQ];
-static int irq_auth_pid[NIRQ];
-
-static int
+int
 irq_delegatable(int irq)
 {
-  return irq == UART0_IRQ || irq == VIRTIO0_IRQ;
+  return irq > 0 && irq < NIRQ && (irq == UART0_IRQ || irq == VIRTIO0_IRQ);
 }
 
 void
 irqinit(void)
 {
   initlock(&irq_lock, "irq_route");
-  initlock(&irq_auth_lock, "irq_auth");
   for(int i = 0; i < NIRQ; i++){
     irq_routes[i].active = 0;
     irq_routes[i].irq_enabled = 0;
@@ -74,8 +62,6 @@ irqinit(void)
     irq_routes[i].bit = 0;
     irq_routes[i].ep = 0;
     irq_routes[i].ep_gen = 0;
-    irq_auth_owner[i] = 0;
-    irq_auth_pid[i] = 0;
   }
 }
 
@@ -93,89 +79,15 @@ irq_route_bound(int irq)
   return bound;
 }
 
-// Grant exclusive management authority for a delegatable IRQ to service p.
-// The caller must hold p->lock (p->flags is protected by it) or otherwise
-// guarantee p's role cannot change concurrently; do_fork() calls this with
-// the not-yet-RUNNABLE child's lock held. Returns 0 on success, -1 if the
-// IRQ is not delegatable, p is not a service process, or another process
-// owns it.
-int
-irq_authority_grant(struct proc *p, int irq)
-{
-  if(p == 0 || irq <= 0 || irq >= NIRQ)
-    return -1;
-  if((p->flags & PFLAG_SERVICE) == 0 || !irq_delegatable(irq))
-    return -1;
-
-  acquire(&irq_auth_lock);
-  if(irq_auth_owner[irq] != 0){
-    release(&irq_auth_lock);
-    return -1;
-  }
-  irq_auth_owner[irq] = p;
-  irq_auth_pid[irq] = __atomic_load_n(&p->pid, __ATOMIC_ACQUIRE);
-  release(&irq_auth_lock);
-  return 0;
-}
-
-extern struct proc *initproc;
-
-int
-irq_grant_pid(int pid, int irq)
-{
-  if(pid <= 0 || irq <= 0 || irq >= NIRQ)
-    return -1;
-  if(!irq_delegatable(irq) || irq_route_bound(irq))
-    return -1;
-
-  for(struct proc *p = proc; p < &proc[NPROC]; p++){
-    acquire(&p->lock);
-    if(proc_is_prestart(p->state) && p->pid == pid &&
-       p->frozen_owner == initproc && !p->killed){
-      int rc = irq_authority_grant(p, irq);
-      release(&p->lock);
-      return rc;
-    }
-    release(&p->lock);
-  }
-  return -1;
-}
-
-// Drop every IRQ authority held by p. Idempotent and safe for processes
-// that never held one; only entries owned by p are cleared, so one service
-// exiting can never revoke another service's authority.
-void
-irq_authority_release(struct proc *p)
-{
-  if(p == 0)
-    return;
-  acquire(&irq_auth_lock);
-  for(int i = 0; i < NIRQ; i++){
-    if(irq_auth_owner[i] == p){
-      irq_auth_owner[i] = 0;
-      irq_auth_pid[i] = 0;
-    }
-  }
-  release(&irq_auth_lock);
-}
-
 // Return 1 if p may manage irq (and thus receive its notifications).
-// Default-deny for all external hardware IRQs (1..NIRQ-1): only a service
-// explicitly granted exclusive authority via irq_grant() may bind/control
+// Default-deny for all external hardware IRQs (1..NIRQ-1): only a driver
+// explicitly granted exclusive authority in p->priv.irq_mask may bind/control
 // a hardware IRQ.
 int
 proc_irq_authorized(struct proc *p, int irq)
 {
-  if(p == 0 || irq <= 0 || irq >= NIRQ)
-    return 0;
-  if(!irq_delegatable(irq))
-    return 0;
-
-  acquire(&irq_auth_lock);
-  int ok = (irq_auth_owner[irq] == p &&
-            irq_auth_pid[irq] == __atomic_load_n(&p->pid, __ATOMIC_ACQUIRE));
-  release(&irq_auth_lock);
-  return ok;
+  return p != 0 && irq > 0 && irq < NIRQ && irq_delegatable(irq) &&
+         ((p->priv.irq_mask & (1ULL << irq)) != 0);
 }
 
 // Disable hardware delivery on a bound route before completing any claimed
@@ -212,28 +124,18 @@ irq_teardown_locked(int irq)
     ipc_ep_detach_ksource(ep, ep_gen);
 }
 
-// Called from kexit() with no locks held. Revokes p's delegated IRQ authority
-// and tears down any remaining active route for those IRQs as a safety net so
-// a restarted service can cleanly re-bind.
+// Called from kexit() / kproc_abort() with no locks held before priv_release.
+// Tears down any remaining active route for p's delegated IRQs so a restarted
+// driver can cleanly re-bind.
 void
 irq_proc_exit(struct proc *p)
 {
-  if(p == 0)
+  if(p == 0 || p->priv.irq_mask == 0)
     return;
 
+  uint64 owned_mask = p->priv.irq_mask;
   acquire(&irq_lock);
-  acquire(&irq_auth_lock);
-  uint64 owned_mask = 0;
-  for(int i = 0; i < NIRQ; i++){
-    if(irq_auth_owner[i] == p){
-      irq_auth_owner[i] = 0;
-      irq_auth_pid[i] = 0;
-      owned_mask |= (1ULL << i);
-    }
-  }
-  release(&irq_auth_lock);
-
-  for(int i = 0; i < NIRQ; i++){
+  for(int i = 1; i < NIRQ; i++){
     if((owned_mask & (1ULL << i)) && irq_routes[i].active)
       irq_teardown_locked(i);
   }
@@ -264,7 +166,7 @@ irq_lookup_owned_locked(int irq, int cap)
     release(&irq_lock);
     return EIPC_PERM;
   }
-  // External IRQs require service-pool authority granted via irq_grant();
+  // External IRQs require exclusive authority in p->priv.irq_mask;
   // holding CAP_R on the route endpoint alone is never sufficient.
   if(!proc_irq_authorized(myproc(), irq)){
     release(&irq_lock);
@@ -331,6 +233,8 @@ sys_irq_bind(void)
     return EIPC_INVAL;
 
   struct proc *p = myproc();
+  if(!proc_irq_authorized(p, irq))
+    return EIPC_PERM;
 
   struct ipc_endpoint *ep = 0;
   uint64 ep_gen = 0;
@@ -347,14 +251,6 @@ sys_irq_bind(void)
     // Reap zombie route whose receiver already closed CAP_R / exited before
     // its delayed irq_unbind_ep() acquired irq_lock.
     irq_teardown_locked(irq);
-  }
-
-  // Strict default-deny authority gate for all external hardware IRQs.
-  // Existing route conflicts deliberately win with EIPC_BUSY above; only an
-  // unbound IRQ can reach this check and fail with EIPC_PERM.
-  if(!proc_irq_authorized(p, irq)){
-    release(&irq_lock);
-    return EIPC_PERM;
   }
 
   rc = ipc_ep_attach_ksource(ep, ep_gen);

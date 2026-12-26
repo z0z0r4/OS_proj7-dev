@@ -454,7 +454,7 @@ export const KERNEL_SOURCES = (arch: Arch): SourceLink[] => [
     highlightEnd: 285,
     anchor: 'sys_dvmmap(void)',
     spanLines: 44,
-    note: '仅允许经 init 显式 dev_grant() 授权的驱动进程通过 dvmmap() 映射指定外设 MMIO 页',
+    note: '仅允许经 init 显式 proc_set_priv() 授予 SYSCALL_MASK_DEV 与 dev_mask 的驱动进程通过 dvmmap() 映射指定外设 MMIO 页',
   },
   {
     label: 'proc.c · 进程退出硬件资源自动清理',

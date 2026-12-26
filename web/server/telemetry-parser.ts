@@ -53,8 +53,8 @@ const RE_CRASH_LOOP_GLOBAL =
 const RE_FAILED_RESTART_GLOBAL =
   /init:\s+failed to restart\s+([a-z0-9_]+),\s*endpoint closed/g;
 const RE_SH_STARTED_GLOBAL = /init:\s+starting sh(?:\b|$)/g;
-const RE_PROCDUMP =
-  /^\s*(\d+)\s+(sleep|runble|run|zombie|bsend|brecv|breply|used)\s+([a-zA-Z0-9_]+)\s*$/;
+const RE_PS_ROW =
+  /^\s*(\d+)\s+\d+\s+(?:svc|user)\s+\d+\s+(live|wait|exit|zombie)\s+([a-zA-Z0-9_]+)\s*$/;
 const RE_MOUNT = /^mount:\s+(xv6|ext2|fat32)\s+on\s+(\S+)\s+dev\s+(\d+)\s*$/;
 const RE_UMOUNT = /^umount:\s+(\S+)\s*$/;
 const RE_FSCK_CLEAN =
@@ -127,7 +127,7 @@ export function parseTelemetryLineEvents(rawLine: string): TelemetryEvent[] {
     return events;
   }
 
-  let m = RE_PROCDUMP.exec(line);
+  let m = RE_PS_ROW.exec(line);
   if (m) {
     events.push({
       kind: 'procdump_row',

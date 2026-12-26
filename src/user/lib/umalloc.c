@@ -1,7 +1,6 @@
 #include "kernel/include/types.h"
 #include "include/stat.h"
 #include "user/lib/user.h"
-#include "kernel/include/param.h"
 #include "include/fs_param.h"
 
 // Memory allocator by Kernighan and Ritchie,

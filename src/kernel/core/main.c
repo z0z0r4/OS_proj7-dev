@@ -22,7 +22,6 @@ main()
     procinit();      // process table
     ipcinit();       // microkernel IPC endpoints
     irqinit();       // user-space IRQ routing table
-    devmapinit();    // user-space device authority table
     pmeminit();      // user-space DMA page quarantine table
     trapinit();      // trap vectors
     trapinithart();  // install kernel trap vector
