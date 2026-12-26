@@ -1427,7 +1427,6 @@ test_frozen_ipc_cap_grant_and_abort(void)
   ASSERT_EQ(proc_resume(1, 0), -1, "unprivileged proc_resume rejected");
   ASSERT_EQ(proc_abort(1), -1, "unprivileged proc_abort rejected");
   ASSERT_EQ(proc_kill(1), -1, "unprivileged proc_kill rejected");
-  ASSERT_EQ(proc_free(1), -1, "unprivileged proc_free rejected");
   ASSERT_EQ(pm_grant(getpid()), -1, "unprivileged pm_grant rejected");
   ASSERT_EQ(proc_set_tier(0, 10), -1, "unprivileged self proc_set_tier rejected");
   ASSERT_EQ(proc_set_tier(1, 10), -1, "unprivileged remote proc_set_tier rejected");

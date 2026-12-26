@@ -511,8 +511,7 @@ test_privilege_isolation(void)
   if(proc_reap(&ev, 1) != -1)
     fail("ordinary process allowed proc_reap()");
   if(proc_set_tier(0, 10) != -1 || proc_set_tier(1, 10) != -1 ||
-     proc_kill(getpid()) != -1 ||
-     proc_free(getpid()) != -1 || proc_abort(getpid()) != -1)
+     proc_kill(getpid()) != -1 || proc_abort(getpid()) != -1)
     fail("ordinary process allowed privileged proc_* control");
   if(proc_vm_reset(1) != -1 || proc_vm_alloc(1, 0, 4096, PROC_VM_PROT_READ) != -1 ||
      proc_vm_write(1, 0, &ev, 0) != -1)

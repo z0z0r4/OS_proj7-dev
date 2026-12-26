@@ -60,7 +60,6 @@ entry("pmem_alloc");
 entry("pmem_free");
 entry("proc_reap");
 entry("proc_kill");
-entry("proc_free");
 entry("proc_resume");
 entry("proc_abort");
 entry("ipc_cap_grant");

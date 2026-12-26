@@ -55,7 +55,6 @@ int             kproc_create(int);
 int             kproc_resume(int, uint64);
 int             kproc_abort(int);
 int             kproc_kill(int);
-int             kproc_free(int);
 struct proc*    proc_find_frozen_owned(struct proc*, int);
 int             kproc_set_tier(int, int);
 int             pm_authorized(struct proc*);

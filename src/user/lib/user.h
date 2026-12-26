@@ -109,7 +109,6 @@ int proc_create(int flags);
 int proc_resume(int pid, const struct proc_exec_commit *commit);
 int proc_abort(int pid);
 int proc_kill(int pid);
-int proc_free(int pid);
 int irq_grant(int pid, int irq);
 int dev_grant(int pid, int dev_id);
 int pm_grant(int pid);

@@ -292,7 +292,6 @@ found:
   p->flags = flags;
   p->frozen_owner = 0;
   p->dead_next = 0;
-  p->reaped_by_pm = 0;
   __atomic_store_n(&p->killed, 0, __ATOMIC_RELEASE);
   p->xstate = 0;
   p->chan = 0;
@@ -358,7 +357,6 @@ freeproc(struct proc *p)
   p->flags = 0;
   p->frozen_owner = 0;
   p->dead_next = 0;
-  p->reaped_by_pm = 0;
   p->chan = 0;
   __atomic_store_n(&p->killed, 0, __ATOMIC_RELEASE);
   p->xstate = 0;
@@ -817,7 +815,8 @@ kproc_set_tier(int pid, int tier)
   return -1;
 }
 
-// Non-blocking batch reap of exited tasks from dead_queue for procd.
+// Non-blocking batch reap of exited tasks from dead_queue for procd,
+// immediately reclaiming each popped 0-page ZOMBIE slot back to UNUSED.
 int
 kproc_reap(uint64 uout, int max_n)
 {
@@ -847,17 +846,28 @@ kproc_reap(uint64 uout, int max_n)
       break;
     }
 
+    int popped = 0;
     acquire(&pm_lock);
     if(dead_head == d){
       dead_head = d->dead_next;
       if(dead_head == 0)
         dead_tail = 0;
       d->dead_next = 0;
-      acquire(&d->lock);
-      d->reaped_by_pm = 1;
-      release(&d->lock);
+      popped = 1;
     }
     release(&pm_lock);
+
+    if(popped){
+      for(;;){
+        acquire(&d->lock);
+        if(d->state == ZOMBIE){
+          freeproc(d);
+          release(&d->lock);
+          break;
+        }
+        release(&d->lock);
+      }
+    }
     reaped++;
   }
 
@@ -934,35 +944,6 @@ kproc_kill(int pid)
   if(!pm_authorized(self) || pid <= 0)
     return -1;
   return kkill(pid);
-}
-
-// Release a reaped 0-page ZOMBIE slot back to UNUSED once procd finishes VFS teardown.
-int
-kproc_free(int pid)
-{
-  struct proc *self = myproc();
-  if(!is_pm_owner(self) || pid <= 0)
-    return -1;
-
-  for(struct proc *p = proc; p < &proc[NPROC]; p++){
-    if(__atomic_load_n(&p->pid, __ATOMIC_ACQUIRE) != pid)
-      continue;
-    for(;;){
-      acquire(&p->lock);
-      if(p->pid != pid || !p->reaped_by_pm){
-        release(&p->lock);
-        break;
-      }
-      if(p->state == ZOMBIE){
-        p->reaped_by_pm = 0;
-        freeproc(p);
-        release(&p->lock);
-        return 0;
-      }
-      release(&p->lock);
-    }
-  }
-  return -1;
 }
 
 static int

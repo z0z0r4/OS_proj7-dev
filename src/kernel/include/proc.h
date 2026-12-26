@@ -185,7 +185,6 @@ struct proc {
   int flags;                   // Process role flags (e.g., PFLAG_SERVICE)
   struct proc *frozen_owner;   // Owner (initproc or procd) in CREATED/FROZEN/EXEC_WIP
   struct proc *dead_next;      // Intrusive link on pm dead_queue (protected by pm_lock)
-  int reaped_by_pm;            // 1 after proc_reap until proc_free releases slot
 
   // Per-process address-space lock serializing live user pagetable, sz,
   // devmaps[], and pmem_maps[] mutations/faults against cross-process copies.

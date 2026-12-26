@@ -353,12 +353,11 @@ pm_submit_vfs_exit_proc(struct pm_proc *pp)
 
   pm_async_free(a);
   if(rc == EIPC_DEAD){
-    // vfsd is down (its old FD tables are already gone); finalize slot release.
+    // vfsd is down (its old FD tables are already gone); finalize zombie transition.
     if(pp->aborted_frozen){
       (void)proc_abort(pp->pid);
       memset(pp, 0, sizeof(*pp));
     } else {
-      (void)proc_free(pp->pid);
       pp->state = PM_P_ZOMBIE;
       pm_try_wake_waiter(pp->ppid);
     }
@@ -430,7 +429,6 @@ pm_begin_exit(struct pm_proc *pp, int xstate)
     pm_try_wake_waiter(1);
 
   if(pp->is_svc){
-    (void)proc_free(pp->pid);
     pp->state = PM_P_ZOMBIE;
     pm_try_wake_waiter(pp->ppid);
     return;
@@ -451,10 +449,8 @@ procd_drain_exits(void)
       int pid = evs[i].pid;
       int xstate = evs[i].xstate;
       struct pm_proc *pp = find_pm_proc(pid);
-      if(pp == 0){
-        (void)proc_free(pid);
+      if(pp == 0)
         continue;
-      }
 
       pp->wait_rcvid = 0;
       pp->wait_has_grant = 0;
@@ -1038,7 +1034,6 @@ pm_pump_async_completions(void)
             (void)proc_abort(pp->pid);
             memset(pp, 0, sizeof(*pp));
           } else {
-            (void)proc_free(pp->pid);
             pp->state = PM_P_ZOMBIE;
             pm_try_wake_waiter(pp->ppid);
           }
@@ -1127,6 +1122,12 @@ handle_fork(const struct ipc_request_msg *req)
 
   int cpid = fork_frozen(req->rcvid, flags);
   if(cpid <= 0){
+    pm_async_free(a);
+    memset(child, 0, sizeof(*child));
+    return -1;
+  }
+  if(find_pm_proc(cpid) != 0){
+    (void)proc_abort(cpid);
     pm_async_free(a);
     memset(child, 0, sizeof(*child));
     return -1;

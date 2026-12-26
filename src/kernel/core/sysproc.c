@@ -124,14 +124,6 @@ sys_proc_kill(void)
 }
 
 uint64
-sys_proc_free(void)
-{
-  int pid;
-  argint(0, &pid);
-  return (uint64)kproc_free(pid);
-}
-
-uint64
 sys_irq_grant(void)
 {
   int pid, irq;

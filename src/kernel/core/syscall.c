@@ -113,7 +113,6 @@ extern uint64 sys_pmem_alloc(void);
 extern uint64 sys_pmem_free(void);
 extern uint64 sys_proc_reap(void);
 extern uint64 sys_proc_kill(void);
-extern uint64 sys_proc_free(void);
 extern uint64 sys_proc_resume(void);
 extern uint64 sys_proc_abort(void);
 extern uint64 sys_ipc_cap_grant(void);
@@ -164,7 +163,6 @@ static uint64 (*syscalls[])(void) = {
 [SYS_pmem_free]          sys_pmem_free,
 [SYS_proc_reap]          sys_proc_reap,
 [SYS_proc_kill]          sys_proc_kill,
-[SYS_proc_free]          sys_proc_free,
 [SYS_proc_resume]        sys_proc_resume,
 [SYS_proc_abort]         sys_proc_abort,
 [SYS_ipc_cap_grant]      sys_ipc_cap_grant,

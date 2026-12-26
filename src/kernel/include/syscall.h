@@ -32,7 +32,6 @@
 #define SYS_pmem_free         50
 #define SYS_proc_reap         51
 #define SYS_proc_kill         52
-#define SYS_proc_free         53
 #define SYS_proc_resume       54
 #define SYS_proc_abort        55
 #define SYS_ipc_cap_grant     56
