@@ -69,7 +69,7 @@ struct pm_exec_hdr {
 // Exited task record drained by procd via SYS_proc_reap
 struct proc_exit_event {
   int pid;
-  int xstate;
+  int exit_code;
 };
 
 // Initial execution registers committed via SYS_proc_resume

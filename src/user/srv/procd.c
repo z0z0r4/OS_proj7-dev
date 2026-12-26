@@ -47,8 +47,8 @@ struct pm_proc {
   int            aborted_frozen;
   int            exit_vfs_sent;
   int            exit_pending;
-  int            pending_xstate;
-  int            xstate;
+  int            pending_exit_code;
+  int            exit_code;
   uint64         wait_rcvid;
   int            wait_has_grant;
   char           name[PM_PROC_NAME_MAX];
@@ -128,7 +128,7 @@ static uint                   pending_cnt;
 
 static void pm_dispatch_request(const struct ipc_request_msg *req);
 static void pm_pump_pending(void);
-static void pm_begin_exit(struct pm_proc *pp, int xstate);
+static void pm_begin_exit(struct pm_proc *pp, int exit_code);
 static void pm_try_wake_waiter(int ppid);
 
 static void
@@ -391,7 +391,7 @@ pm_try_wake_waiter(int ppid)
   parent->wait_has_grant = 0;
 
   if(has_grant){
-    int grc = ipc_grant_write(rcvid, 0, 0, &z->xstate, sizeof(int));
+    int grc = ipc_grant_write(rcvid, 0, 0, &z->exit_code, sizeof(int));
     if(grc == EIPC_DEAD)
       return; // Parent died before reap; keep zombie for reparenting to init.
     if(grc != EIPC_OK){
@@ -400,17 +400,17 @@ pm_try_wake_waiter(int ppid)
     }
   }
 
-  if(pm_reply_direct(rcvid, z->pid, (uint64)(uint32)z->xstate) == EIPC_DEAD)
+  if(pm_reply_direct(rcvid, z->pid, (uint64)(uint32)z->exit_code) == EIPC_DEAD)
     return; // Parent died concurrently; keep zombie for reparenting to init.
 
   memset(z, 0, sizeof(*z));
 }
 
 static void
-pm_begin_exit(struct pm_proc *pp, int xstate)
+pm_begin_exit(struct pm_proc *pp, int exit_code)
 {
   pp->exit_pending = 0;
-  pp->xstate = xstate;
+  pp->exit_code = exit_code;
   pp->wait_rcvid = 0;
   pp->wait_has_grant = 0;
 
@@ -447,7 +447,7 @@ procd_drain_exits(void)
   while((n = proc_reap(evs, 16)) > 0){
     for(int i = 0; i < n; i++){
       int pid = evs[i].pid;
-      int xstate = evs[i].xstate;
+      int exit_code = evs[i].exit_code;
       struct pm_proc *pp = find_pm_proc(pid);
       if(pp == 0)
         continue;
@@ -463,9 +463,9 @@ procd_drain_exits(void)
 
       if(pm_proc_has_inflight_ops(pid)){
         pp->exit_pending = 1;
-        pp->pending_xstate = xstate;
+        pp->pending_exit_code = exit_code;
       } else {
-        pm_begin_exit(pp, xstate);
+        pm_begin_exit(pp, exit_code);
       }
     }
   }
@@ -476,7 +476,7 @@ pm_check_deferred_exit(int pid)
 {
   struct pm_proc *pp = find_pm_proc(pid);
   if(pp != 0 && pp->exit_pending && !pm_proc_has_inflight_ops(pid))
-    pm_begin_exit(pp, pp->pending_xstate);
+    pm_begin_exit(pp, pp->pending_exit_code);
 }
 
 // ---- Streaming ELF64 point_of_no_return loader ----
@@ -1289,14 +1289,14 @@ handle_wait(const struct ipc_request_msg *req, uint64 *d0_out)
     havekids = 1;
     if(c->state == PM_P_ZOMBIE){
       if(has_grant){
-        int grc = ipc_grant_write(req->rcvid, 0, 0, &c->xstate, sizeof(int));
+        int grc = ipc_grant_write(req->rcvid, 0, 0, &c->exit_code, sizeof(int));
         if(grc == EIPC_DEAD)
           return PM_DEFERRED;
         if(grc != EIPC_OK)
           return -1;
       }
       int zpid = c->pid;
-      uint64 zx = (uint64)(uint32)c->xstate;
+      uint64 zx = (uint64)(uint32)c->exit_code;
       if(pm_reply_direct(req->rcvid, zpid, zx) == EIPC_DEAD)
         return PM_DEFERRED;
       memset(c, 0, sizeof(*c));

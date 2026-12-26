@@ -286,7 +286,7 @@ found:
   p->frozen_owner = 0;
   p->dead_next = 0;
   __atomic_store_n(&p->killed, 0, __ATOMIC_RELEASE);
-  p->xstate = 0;
+  p->exit_code = 0;
   p->chan = 0;
 
   // Allocate a trapframe page.
@@ -353,7 +353,7 @@ freeproc(struct proc *p)
   p->dead_next = 0;
   p->chan = 0;
   __atomic_store_n(&p->killed, 0, __ATOMIC_RELEASE);
-  p->xstate = 0;
+  p->exit_code = 0;
   ipc_proc_init(p);
   p->state = UNUSED;
 
@@ -895,7 +895,7 @@ kproc_reap(uint64 uout, int max_n)
       break;
     }
     ev.pid = __atomic_load_n(&d->pid, __ATOMIC_ACQUIRE);
-    ev.xstate = d->xstate;
+    ev.exit_code = d->exit_code;
     release(&pm_lock);
 
     if(copyout(self->pagetable, uout + (uint64)reaped * sizeof(ev),
@@ -1149,7 +1149,7 @@ kexit(int status)
 
   acquire(&pm_lock);
   acquire(&p->lock);
-  p->xstate = status;
+  p->exit_code = status;
   p->dead_next = 0;
   if(dead_tail != 0)
     dead_tail->dead_next = p;

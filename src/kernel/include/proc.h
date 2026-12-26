@@ -184,7 +184,7 @@ struct proc {
   enum procstate state;        // Process state
   void *chan;                  // If non-zero, sleeping on chan
   int killed;                  // If non-zero, have been killed
-  int xstate;                  // Exit status reported to procd via dead_queue
+  int exit_code;               // Task exit code reported via dead_queue
   int pid;                     // Process ID
   struct proc_priv priv;       // Write-once syscall, IRQ, and device privilege masks
   struct proc *frozen_owner;   // Owner (initproc or procd) in CREATED/FROZEN/EXEC_WIP
