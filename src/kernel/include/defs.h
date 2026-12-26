@@ -58,7 +58,6 @@ int             kproc_kill(int);
 int             kproc_free(int);
 struct proc*    proc_find_frozen_owned(struct proc*, int);
 int             kproc_set_tier(int, int);
-int             kproc_get_tier(int);
 int             pm_authorized(struct proc*);
 int             is_pm_owner(struct proc*);
 int             pm_grant_pid(int);

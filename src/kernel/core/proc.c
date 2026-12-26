@@ -776,40 +776,25 @@ kproc_resume(int pid, uint64 ucommit)
   return -1;
 }
 
-// Write-once process dependency topology tier assignment:
-// - A process may transition from PROC_TIER_FREE (0) to a non-zero tier AT MOST ONCE.
-// - Non-init processes (including procd acting on behalf of user callers) are
-//   restricted strictly to [1, PROC_TIER_USER_MAX] (1..99); system service tiers
-//   [PROC_TIER_SVC_MIN, PROC_TIER_MAX] (100..255) are reserved exclusively for
-//   initproc (PID 1).
-// - pid == 0 or pid == self->pid: self-assignment (rejected for initproc itself).
-// - pid > 0: pm_authorized caller (initproc or procd) assigning a FROZEN task
-//   that it owns prior to proc_resume().
+// Write-once pre-start process dependency topology tier assignment:
+// - Only pm_authorized callers (initproc or procd) may assign a tier, and only
+//   on an exclusively owned pre-start (CREATED or FROZEN) task prior to
+//   proc_resume(). Self-assignment and runtime mutation are disallowed.
+// - Non-init callers (procd acting on behalf of user callers) are restricted
+//   strictly to [1, PROC_TIER_USER_MAX] (1..99); system service tiers
+//   [PROC_TIER_SVC_MIN, PROC_TIER_MAX] (100..255) are reserved exclusively
+//   for initproc (PID 1).
+// - A task may transition from PROC_TIER_FREE (0) to a non-zero tier AT MOST ONCE.
 int
 kproc_set_tier(int pid, int tier)
 {
-  if(tier <= PROC_TIER_FREE || tier > PROC_TIER_MAX)
+  if(pid <= 0 || tier <= PROC_TIER_FREE || tier > PROC_TIER_MAX)
     return -1;
 
   struct proc *self = myproc();
-  if(self != initproc && tier > PROC_TIER_USER_MAX)
+  if(!pm_authorized(self))
     return -1;
-
-  if(pid == 0 || pid == self->pid){
-    if(self == initproc)
-      return -1;
-    acquire(&self->lock);
-    int cur = __atomic_load_n(&self->topo_tier, __ATOMIC_RELAXED);
-    if(cur != PROC_TIER_FREE){
-      release(&self->lock);
-      return -1;
-    }
-    __atomic_store_n(&self->topo_tier, tier, __ATOMIC_RELEASE);
-    release(&self->lock);
-    return 0;
-  }
-
-  if(pid < 0 || !pm_authorized(self))
+  if(self != initproc && tier > PROC_TIER_USER_MAX)
     return -1;
 
   for(struct proc *p = proc; p < &proc[NPROC]; p++){
@@ -826,28 +811,6 @@ kproc_set_tier(int pid, int tier)
       __atomic_store_n(&p->topo_tier, tier, __ATOMIC_RELEASE);
       release(&p->lock);
       return 0;
-    }
-    release(&p->lock);
-  }
-  return -1;
-}
-
-int
-kproc_get_tier(int pid)
-{
-  struct proc *self = myproc();
-  if(pid == 0 || pid == self->pid)
-    return __atomic_load_n(&self->topo_tier, __ATOMIC_RELAXED);
-
-  if(pid < 0 || !pm_authorized(self))
-    return -1;
-
-  for(struct proc *p = proc; p < &proc[NPROC]; p++){
-    acquire(&p->lock);
-    if(p->state != UNUSED && p->pid == pid){
-      int tier = __atomic_load_n(&p->topo_tier, __ATOMIC_ACQUIRE);
-      release(&p->lock);
-      return tier;
     }
     release(&p->lock);
   }

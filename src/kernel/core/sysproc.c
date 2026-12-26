@@ -180,14 +180,6 @@ sys_proc_set_tier(void)
 }
 
 uint64
-sys_proc_get_tier(void)
-{
-  int pid;
-  argint(0, &pid);
-  return (uint64)kproc_get_tier(pid);
-}
-
-uint64
 sys_proc_vm_reset(void)
 {
   uint64 rcvid;

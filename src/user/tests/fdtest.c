@@ -510,7 +510,8 @@ test_privilege_isolation(void)
   struct proc_exit_event ev;
   if(proc_reap(&ev, 1) != -1)
     fail("ordinary process allowed proc_reap()");
-  if(proc_get_tier(1) != -1 || proc_kill(getpid()) != -1 ||
+  if(proc_set_tier(0, 10) != -1 || proc_set_tier(1, 10) != -1 ||
+     proc_kill(getpid()) != -1 ||
      proc_free(getpid()) != -1 || proc_abort(getpid()) != -1)
     fail("ordinary process allowed privileged proc_* control");
   if(proc_vm_reset(1) != -1 || proc_vm_alloc(1, 0, 4096, PROC_VM_PROT_READ) != -1 ||
@@ -606,14 +607,11 @@ test_privilege_isolation(void)
 
   // Spawn a tiered child that exits into PM_STATE_ZOMBIE before wait(), so
   // proclist() verifies live services, self, and zombie tier/state tracking.
-  int zchild = fork();
+  int zchild = proc_fork_cfg(0, 37, 0, 0);
   if(zchild < 0)
-    fail("fork for proclist zombie check failed");
-  if(zchild == 0){
-    if(proc_set_tier(0, 37) < 0)
-      exit(2);
+    fail("proc_fork_cfg for proclist zombie check failed");
+  if(zchild == 0)
     exit(0);
-  }
 
   static struct pm_proc_info plist[NPROC];
   int nlist = 0;

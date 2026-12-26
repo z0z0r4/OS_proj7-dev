@@ -37,7 +37,6 @@
 #define SYS_proc_abort        55
 #define SYS_ipc_cap_grant     56
 #define SYS_proc_set_tier     57
-#define SYS_proc_get_tier     58
 #define SYS_proc_create       59
 #define SYS_ipc_cap_set_name  60
 #define SYS_ipc_cap_get_name  61

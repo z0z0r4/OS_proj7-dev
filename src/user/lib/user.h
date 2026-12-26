@@ -116,7 +116,6 @@ int pm_grant(int pid);
 int pm_bind(int cap, uint64 bit);
 int proc_reap(struct proc_exit_event *out, int max_n);
 int proc_set_tier(int pid, int tier);
-int proc_get_tier(int pid);
 int proc_vm_reset(uint64 rcvid);
 int proc_vm_alloc(int pid, uint64 va, uint64 memsz, uint32 flags);
 int proc_vm_write(int pid, uint64 dst_va, const void *src, uint64 len);

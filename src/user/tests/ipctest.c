@@ -1,4 +1,5 @@
 #include "kernel/include/types.h"
+#include "kernel/include/param.h"
 #include "kernel/include/memlayout.h"
 #include "kernel/include/ipc.h"
 #include "kernel/include/irq.h"
@@ -1428,8 +1429,8 @@ test_frozen_ipc_cap_grant_and_abort(void)
   ASSERT_EQ(proc_kill(1), -1, "unprivileged proc_kill rejected");
   ASSERT_EQ(proc_free(1), -1, "unprivileged proc_free rejected");
   ASSERT_EQ(pm_grant(getpid()), -1, "unprivileged pm_grant rejected");
-  ASSERT_EQ(proc_get_tier(1), -1, "unprivileged remote proc_get_tier rejected");
-  ASSERT_EQ(proc_get_tier(-1), -1, "negative pid proc_get_tier rejected");
+  ASSERT_EQ(proc_set_tier(0, 10), -1, "unprivileged self proc_set_tier rejected");
+  ASSERT_EQ(proc_set_tier(1, 10), -1, "unprivileged remote proc_set_tier rejected");
 
   ASSERT_EQ(proc_fork_cfg(FORK_SVC, 0, 0, 0), -1, "proc_fork_cfg FORK_SVC rejected");
   ASSERT_EQ(proc_fork_cfg(0x40, 0, 0, 0), -1, "proc_fork_cfg unknown flag rejected");
@@ -1668,19 +1669,39 @@ test_aud02_restart_epoch_aba(void)
 
 #define TOPO_CHECK(cond, code) do { if(!(cond)) exit(code); } while(0)
 
-// 14. Test process-bound dependency topology tiers (proc_set_tier/proc_get_tier
-//     monotonicity & parent bootstrap gate, EIPC_TOPO truncation on self/lateral/
-//     upward/user-callback calls, CAP_N upward notification freedom, live vfsd
-//     tier=110 boundary, and kernel ipc_kcall / wait() enforcement)
+static int
+query_pid_tier(int pid)
+{
+  static struct pm_proc_info tier_plist[NPROC];
+  int n = proclist(tier_plist, NPROC);
+  if(n < 0)
+    return -1;
+  for(int i = 0; i < n; i++){
+    if(tier_plist[i].pid == pid)
+      return tier_plist[i].tier;
+  }
+  return -1;
+}
+
+static int
+query_self_tier(void)
+{
+  return query_pid_tier(getpid());
+}
+
+// 14. Test process-bound dependency topology tiers (pre-start write-once
+//     proc_fork_cfg / proc_set_tier isolation, EIPC_TOPO truncation on self/
+//     lateral/upward calls, CAP_N upward notification freedom, and live vfsd
+//     tier=110 boundary)
 static void
 test_ipc_topology_tier_truncation(void)
 {
   printf("[14/15] testing IPC dependency topology tier truncation... ");
 
-  // Ordinary user processes start untiered (PROC_TIER_FREE == 0) and are
-  // restricted to write-once assignment within [1, PROC_TIER_USER_MAX] (1..99).
-  ASSERT_EQ(proc_get_tier(0), PROC_TIER_FREE, "user process default tier == 0");
-  ASSERT_EQ(proc_get_tier(getpid()), PROC_TIER_FREE, "user process getpid() tier == 0");
+  // Ordinary user processes start untiered (PROC_TIER_FREE == 0) and may only
+  // assign a write-once tier in [1, PROC_TIER_USER_MAX] (1..99) to a pre-start
+  // child via procd's proc_fork_cfg(). Direct proc_set_tier() is forbidden.
+  ASSERT_EQ(query_self_tier(), PROC_TIER_FREE, "user process default tier == 0");
 
   // Untiered self-call on an endpoint owned by the caller must fail with
   // EIPC_BUSY instead of blocking forever on its own receive queue.
@@ -1703,6 +1724,8 @@ test_ipc_topology_tier_truncation(void)
   ASSERT_EQ(ipc_close(self_r), EIPC_INVAL, "self-call CAP_R slot released");
   ASSERT_EQ(ipc_close(self_ep), EIPC_INVAL, "self-call factory slot released");
 
+  ASSERT_EQ(proc_set_tier(0, 10), -1, "direct self proc_set_tier(0, 10) rejected");
+  ASSERT_EQ(proc_set_tier(getpid(), 10), -1, "direct self proc_set_tier(getpid(), 10) rejected");
   ASSERT_EQ(proc_set_tier(0, PROC_TIER_FREE), -1, "tier == 0 rejected");
   ASSERT_EQ(proc_set_tier(0, -1), -1, "negative proc tier rejected");
   ASSERT_EQ(proc_set_tier(0, PROC_TIER_MAX + 1), -1, "overflow proc tier rejected");
@@ -1712,8 +1735,7 @@ test_ipc_topology_tier_truncation(void)
   ASSERT_EQ(proc_set_tier(-5, 10), -1, "negative pid rejected");
   ASSERT_EQ(proc_set_tier(1, 10), -1, "setting init (non-child) tier rejected");
 
-  // Remote proc_set_tier(child_pid, tier) must ONLY succeed while child is FROZEN
-  // prior to proc_resume() (rejected when child is already running or sleeping).
+  // Direct proc_set_tier(child_pid, tier) must also be rejected for ordinary users.
   int free_child = fork();
   ASSERT_EQ(free_child >= 0, 1, "fork free_child");
   if(free_child == 0){
@@ -1721,7 +1743,7 @@ test_ipc_topology_tier_truncation(void)
     exit(0);
   }
   pause(1);
-  ASSERT_EQ(proc_set_tier(free_child, 15), -1, "remote set_tier on non-BLOCKED_REPLY child rejected");
+  ASSERT_EQ(proc_set_tier(free_child, 15), -1, "direct set_tier on running child rejected");
   int st = 0;
   wait(&st);
   ASSERT_EQ(st, 0, "free_child clean exit");
@@ -1745,11 +1767,11 @@ test_ipc_topology_tier_truncation(void)
   struct cap_grant_spec sib_spec = { sib_ep, CAP_R, 0 };
   int sib_r = -1;
   if(fork_with_caps_tiered(&sib_spec, 1, &sib_r, 15) == 0){
-    TOPO_CHECK(proc_get_tier(0) == 15, 10);
-    // Write-once: neither same-tier, raising, nor lowering is allowed once set!
+    TOPO_CHECK(query_self_tier() == 15, 10);
+    // Write-once: neither direct proc_set_tier nor proc_fork_cfg re-tiering is allowed!
     TOPO_CHECK(proc_set_tier(0, 15) == -1, 11);
-    TOPO_CHECK(proc_set_tier(0, 20) == -1, 12);
-    TOPO_CHECK(proc_set_tier(0, 14) == -1, 13);
+    TOPO_CHECK(proc_set_tier(getpid(), 20) == -1, 12);
+    TOPO_CHECK(proc_fork_cfg(0, 14, 0, 0) == -1, 13);
     struct ipc_request_msg sreq;
     int rc = ipc_recv(sib_r, &sreq);
     TOPO_CHECK(rc == EIPC_DEAD, 14);
@@ -1768,10 +1790,10 @@ test_ipc_topology_tier_truncation(void)
   };
   int leaf_slots[5];
   if(fork_with_caps_tiered(leaf_specs, 5, leaf_slots, 25) == 0){
-    TOPO_CHECK(proc_get_tier(0) == 25, 20);
+    TOPO_CHECK(query_self_tier() == 25, 20);
     TOPO_CHECK(proc_set_tier(0, 25) == -1, 21);
-    TOPO_CHECK(proc_set_tier(0, 30) == -1, 22);
-    TOPO_CHECK(proc_set_tier(0, 15) == -1, 23);
+    TOPO_CHECK(proc_set_tier(getpid(), 30) == -1, 22);
+    TOPO_CHECK(proc_fork_cfg(0, 15, 0, 0) == -1, 23);
 
     struct ipc_request_msg lreq, bad_req;
     struct ipc_reply_msg bad_rep, lrep;
@@ -1814,7 +1836,7 @@ test_ipc_topology_tier_truncation(void)
   };
   int mid_slots[5];
   if(fork_with_caps_tiered(mid_specs, 5, mid_slots, 15) == 0){
-    TOPO_CHECK(proc_get_tier(0) == 15, 40);
+    TOPO_CHECK(query_self_tier() == 15, 40);
 
     struct ipc_request_msg mreq, dreq;
     struct ipc_reply_msg drep, mrep;
@@ -1885,43 +1907,30 @@ test_ipc_topology_tier_truncation(void)
   }
 
   // Verify write-once immutability across fork/proc_fork_cfg, user domain ceiling
-  // (99 < procd 105 < vfsd 110), service domain gate (< 100), and upward wait() rejection.
+  // (99 < procd 105 < vfsd 110), and service domain gate (< 100).
   ASSERT_EQ(proc_fork_cfg(0, PROC_TIER_SVC_MIN, 0, 0), -1, "remote service tier 100 rejected");
   int bg_pid = proc_fork_cfg(0, PROC_TIER_USER_MAX, 0, 0);
   ASSERT_EQ(bg_pid >= 0, 1, "proc_fork_cfg boot_gate child");
   if(bg_pid == 0){
-    TOPO_CHECK(proc_get_tier(0) == PROC_TIER_USER_MAX, 59);
+    TOPO_CHECK(query_self_tier() == PROC_TIER_USER_MAX, 59);
     TOPO_CHECK(proc_set_tier(0, PROC_TIER_USER_MAX) == -1, 60);
     // Write-once: child already at tier 99 cannot spawn grandchild with a new tier arg!
     TOPO_CHECK(proc_fork_cfg(0, 50, 0, 0) == -1, 60);
+    TOPO_CHECK(proc_fork_cfg(0, PROC_TIER_USER_MAX, 0, 0) == -1, 60);
     exit(0);
   }
   wait(&st);
   ASSERT_EQ(st, 0, "boot_gate child clean exit");
 
-  int p1 = fork();
-  ASSERT_EQ(p1 >= 0, 1, "fork user ceiling & upward-wait probe");
+  int p1 = proc_fork_cfg(0, PROC_TIER_USER_MAX, 0, 0);
+  ASSERT_EQ(p1 >= 0, 1, "proc_fork_cfg user ceiling probe");
   if(p1 == 0){
-    TOPO_CHECK(proc_get_tier(0) == PROC_TIER_FREE, 61);
-    // Fork an untiered live child (tier 0) BEFORE locking p1 itself to tier 99!
-    int p_up = fork();
-    TOPO_CHECK(p_up >= 0, 62);
-    if(p_up == 0){
-      pause(3);
-      exit(0);
-    }
-
-    TOPO_CHECK(proc_set_tier(0, PROC_TIER_USER_MAX) == 0, 63);
-    TOPO_CHECK(proc_get_tier(0) == PROC_TIER_USER_MAX, 64);
-    // Write-once: cannot re-set or alter after locking!
+    TOPO_CHECK(query_self_tier() == PROC_TIER_USER_MAX, 64);
     TOPO_CHECK(proc_set_tier(0, PROC_TIER_USER_MAX) == -1, 65);
-    TOPO_CHECK(proc_set_tier(0, 50) == -1, 66);
-    // Upward wait() on live tier-0 child while p1 is tier 99 must fail (-1)!
-    int gst = 0;
-    TOPO_CHECK(wait(&gst) == -1, 67);
+    TOPO_CHECK(proc_set_tier(getpid(), 50) == -1, 66);
 
-    // At max user tier 99 (< vfsd 110), VFS IPC, fork(), and disk exec() still work,
-    // and forked grandchild inherits locked tier 99!
+    // At max user tier 99 (< procd 105 < vfsd 110), VFS IPC, fork(), wait(),
+    // and disk exec() still work, and forked grandchild inherits locked tier 99!
     struct ipc_request_msg vreq;
     struct ipc_reply_msg vrep;
     memset(&vreq, 0, sizeof(vreq));
@@ -1932,23 +1941,16 @@ test_ipc_topology_tier_truncation(void)
     int p2 = fork();
     TOPO_CHECK(p2 >= 0, 69);
     if(p2 == 0){
-      TOPO_CHECK(proc_get_tier(0) == PROC_TIER_USER_MAX, 70);
+      TOPO_CHECK(query_self_tier() == PROC_TIER_USER_MAX, 70);
       TOPO_CHECK(proc_set_tier(0, PROC_TIER_USER_MAX) == -1, 71);
-      TOPO_CHECK(proc_set_tier(0, 10) == -1, 72);
+      TOPO_CHECK(proc_fork_cfg(0, 10, 0, 0) == -1, 72);
       close(1);
       char *eargv[] = { "echo", 0 };
       exec("echo", eargv);
       exit(73);
     }
-    // Wait until p_up (tier 0) has also exited to ZOMBIE so non-blocking reaping succeeds.
-    pause(4);
-    int reaped = 0;
-    for(int i = 0; i < 2; i++){
-      int w = wait(&gst);
-      TOPO_CHECK(w > 0 && gst == 0, 74);
-      reaped++;
-    }
-    TOPO_CHECK(reaped == 2, 75);
+    int gst = -1;
+    TOPO_CHECK(wait(&gst) == p2 && gst == 0, 74);
     exit(0);
   }
   wait(&st);
@@ -1971,7 +1973,7 @@ test_ipc_topology_tier_truncation(void)
     memset(&hrep, 0, sizeof(hrep));
     hreq.tag = 0x42;
     TOPO_CHECK(ipc_call(inv_cli, &hreq, &hrep) == EIPC_OK && hrep.status == 7, 76);
-    TOPO_CHECK(proc_get_tier(0) == PROC_TIER_FREE, 77);
+    TOPO_CHECK(query_self_tier() == PROC_TIER_FREE, 77);
     ipc_close(inv_cli);
     exit(0);
   }
@@ -2798,10 +2800,10 @@ test_async_call_primitive(void)
   }
   ipc_close(t_ep);
 
-  int t_cli = fork();
-  ASSERT_EQ(t_cli >= 0, 1, "acall topo child fork");
+  int t_cli = proc_fork_cfg(0, 20, 0, 0); // same tier as target (20 >= 20 -> EIPC_TOPO!)
+  ASSERT_EQ(t_cli >= 0, 1, "acall topo child proc_fork_cfg");
   if(t_cli == 0){
-    if(proc_set_tier(0, 20) != 0) // same tier as target (20 >= 20 -> EIPC_TOPO!)
+    if(query_self_tier() != 20)
       exit(1);
     int cr_ep = ipc_ep_create();
     int cr = ipc_cap_mint(cr_ep, CAP_R, 0);

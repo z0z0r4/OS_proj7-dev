@@ -456,9 +456,6 @@ procd_drain_exits(void)
         continue;
       }
 
-      int kt = proc_get_tier(pid);
-      if(kt >= 0)
-        pp->tier = kt;
       pp->wait_rcvid = 0;
       pp->wait_has_grant = 0;
       pm_purge_pending_for(pid);
@@ -1094,6 +1091,8 @@ handle_fork(const struct ipc_request_msg *req)
     return -1;
   if(tier < PROC_TIER_FREE || tier > PROC_TIER_USER_MAX)
     return -1;
+  if(tier > PROC_TIER_FREE && parent->tier != PROC_TIER_FREE)
+    return -1;
   if(ncaps < 0 || ncaps > NOIPC)
     return -1;
 
@@ -1279,8 +1278,6 @@ handle_wait(const struct ipc_request_msg *req, uint64 *d0_out)
   }
 
   int havekids = 0;
-  int upward_live = 0;
-  int ptier = -1;
 
   for(int i = 0; i < NPROC; i++){
     struct pm_proc *c = &procs[i];
@@ -1305,19 +1302,9 @@ handle_wait(const struct ipc_request_msg *req, uint64 *d0_out)
       (void)d0_out;
       return PM_DEFERRED;
     }
-
-    if(c->state == PM_P_LIVE){
-      if(ptier < 0)
-        ptier = proc_get_tier(parent->pid);
-      if(ptier > PROC_TIER_FREE){
-        int ctier = proc_get_tier(c->pid);
-        if(ctier >= 0 && ctier < ptier)
-          upward_live = 1;
-      }
-    }
   }
 
-  if(!havekids || upward_live)
+  if(!havekids)
     return -1;
 
   parent->wait_rcvid = req->rcvid;
@@ -1428,12 +1415,6 @@ handle_proclist(const struct ipc_request_msg *req, uint64 *d0_out)
        c->aborted_frozen || (c->is_svc && c->name[0] == '\0'))
       continue;
 
-    if(c->state == PM_P_LIVE && !c->exit_pending){
-      int kt = proc_get_tier(c->pid);
-      if(kt >= 0)
-        c->tier = kt;
-    }
-
     uint16 st = PM_STATE_LIVE;
     if(c->state == PM_P_ZOMBIE)
       st = PM_STATE_ZOMBIE;
@@ -1543,10 +1524,9 @@ main(void)
   init_p->is_svc = 1;
   pm_strcopy(init_p->name, "init", PM_PROC_NAME_MAX);
 
-  int self_tier = proc_get_tier(0);
   self_p->pid = pm_self_pid;
   self_p->ppid = 1;
-  self_p->tier = (self_tier >= 0) ? self_tier : PROC_TIER_FREE;
+  self_p->tier = 105;
   self_p->is_svc = 1;
   pm_strcopy(self_p->name, "procd", PM_PROC_NAME_MAX);
 
