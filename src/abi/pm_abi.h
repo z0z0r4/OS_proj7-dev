@@ -91,10 +91,19 @@ struct pm_proc_info {
   char   name[PM_PROC_NAME_MAX];
 };
 
+// Per-process kernel privilege descriptor assigned pre-start via SYS_proc_set_priv
+struct proc_priv {
+  uint64 syscall_mask;
+  uint64 irq_mask;
+  uint32 dev_mask;
+  uint32 reserved;
+};
+
 _Static_assert(sizeof(struct pm_cap_spec) == 48, "pm_cap_spec must be 48 bytes");
 _Static_assert(sizeof(struct pm_exec_hdr) == 16, "pm_exec_hdr must be 16 bytes");
 _Static_assert(sizeof(struct proc_exit_event) == 8, "proc_exit_event must be 8 bytes");
 _Static_assert(sizeof(struct proc_exec_commit) == 40, "proc_exec_commit must be 40 bytes");
 _Static_assert(sizeof(struct pm_proc_info) == 32, "pm_proc_info must be 32 bytes");
+_Static_assert(sizeof(struct proc_priv) == 24, "proc_priv must be 24 bytes");
 
 #endif // _ABI_PM_ABI_H_

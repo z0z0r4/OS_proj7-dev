@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: BSD-2-Clause
 //
 // Security verification for user-space MMIO mapping (dvmmap / dvmunmap).
-// Because dvmmap() is restricted to PFLAG_SERVICE drivers and initproc
-// (XV6-SEC-001), an ordinary shell-launched process must be denied mapping
-// both whitelisted device MMIO ranges and arbitrary physical addresses.
+// Because dvmmap() is restricted to drivers granted SYSCALL_MASK_DEV + dev_mask
+// via proc_set_priv() (XV6-SEC-001), an ordinary shell-launched process must be
+// denied mapping both whitelisted device MMIO ranges and arbitrary physical addresses.
 //
 
 #include "kernel/include/types.h"
 #include "include/stat.h"
 #include "kernel/include/devdrv.h"
+#include "kernel/include/syscall.h"
+#include "abi/pm_abi.h"
 #include "user/lib/user.h"
 
 #define MAP_FAILED      ((uint64)-1)
@@ -36,12 +38,17 @@ main(void)
   if(uart_info.pa != 0 || blk_info.pa != 0)
     fail("rejected devinfo() leaked physical addresses");
 
-  if(dev_grant(getpid(), DEV_ID_UART0) != -1)
-    fail("unprivileged dev_grant(DEV_ID_UART0) unexpectedly succeeded");
-  if(dev_grant(getpid(), DEV_ID_BLK0) != -1)
-    fail("unprivileged dev_grant(DEV_ID_BLK0) unexpectedly succeeded");
-  if(dev_grant(getpid(), 0) != -1 || dev_grant(getpid(), NDEV_ID) != -1)
-    fail("unprivileged dev_grant(invalid) unexpectedly succeeded");
+  struct proc_priv priv;
+  memset(&priv, 0, sizeof(priv));
+  priv.syscall_mask = SYSCALL_MASK_BASE | SYSCALL_MASK_DEV;
+  priv.dev_mask = (1U << DEV_ID_UART0);
+  if(proc_set_priv(getpid(), &priv) != -1)
+    fail("unprivileged proc_set_priv(DEV_ID_UART0) unexpectedly succeeded");
+  priv.dev_mask = (1U << DEV_ID_BLK0);
+  if(proc_set_priv(getpid(), &priv) != -1)
+    fail("unprivileged proc_set_priv(DEV_ID_BLK0) unexpectedly succeeded");
+  if(proc_set_priv(getpid(), 0) != -1)
+    fail("unprivileged proc_set_priv(NULL) unexpectedly succeeded");
 
   // Unprivileged processes must be rejected for page-aligned device/physical ranges.
   if(dvmmap(DUMMY_MMIO_PA_A, DUMMY_MMIO_SZ) != MAP_FAILED)

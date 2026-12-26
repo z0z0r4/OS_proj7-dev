@@ -15,6 +15,7 @@
 #include "include/stat.h"
 #include "include/fcntl.h"
 #include "kernel/include/ipc.h"
+#include "kernel/include/syscall.h"
 #include "abi/pm_abi.h"
 #include "abi/vfs_abi.h"
 #include "user/lib/user.h"
@@ -494,19 +495,22 @@ test_privilege_isolation(void)
     fail("ordinary process allowed to kill init or procd");
 
   // Privileged kernel task/VM/PM syscalls must be strictly rejected for ordinary users.
-  if(fork_frozen(0, 0) != -1 || fork_frozen(0, FORK_SVC) != -1 ||
-     proc_create(0) != -1 || proc_create(FORK_SVC) != -1)
+  if(fork_frozen(0, 0) != -1 || fork_frozen(0, FORK_CLEAN_CAPS) != -1 ||
+     proc_create() != -1)
     fail("ordinary process allowed direct fork_frozen() / proc_create()");
-  if(proc_fork_cfg(FORK_SVC, 0, 0, 0) != -1 ||
-     proc_fork_cfg(FORK_SVC | FORK_CLEAN_CAPS, 0, 0, 0) != -1 ||
+  if(proc_fork_cfg(0x2, 0, 0, 0) != -1 ||
+     proc_fork_cfg(FORK_CLEAN_CAPS | 0x2, 0, 0, 0) != -1 ||
      proc_fork_cfg(0x100, 0, 0, 0) != -1)
     fail("procd accepted invalid proc_fork_cfg flags");
   if(proc_resume(1, 0) != -1 || proc_resume(getpid(), 0) != -1)
     fail("ordinary process allowed proc_resume()");
-  if(ipc_cap_grant(0, getpid(), vcap, CAP_W, 0, 0) != EIPC_PERM)
+  if(ipc_cap_grant(0, getpid(), vcap, CAP_W, 0, 0) != -1)
     fail("ordinary process allowed ipc_cap_grant()");
-  if(pm_grant(getpid()) != -1)
-    fail("ordinary process allowed pm_grant()");
+  struct proc_priv priv;
+  memset(&priv, 0, sizeof(priv));
+  priv.syscall_mask = SYSCALL_MASK_BASE | SYSCALL_MASK_TASK | SYSCALL_MASK_PM;
+  if(proc_set_priv(getpid(), &priv) != -1 || proc_set_priv(1, &priv) != -1)
+    fail("ordinary process allowed proc_set_priv()");
   struct proc_exit_event ev;
   if(proc_reap(&ev, 1) != -1)
     fail("ordinary process allowed proc_reap()");
@@ -521,7 +525,7 @@ test_privilege_isolation(void)
   int priv_r = (priv_ep >= 0) ? ipc_cap_mint(priv_ep, CAP_R, 0) : -1;
   if(priv_ep < 0 || priv_r < 0)
     fail("failed to create local CAP_R for pm_bind privilege test");
-  if(pm_bind(priv_r, PM_NOTIFY_EXIT) != EIPC_PERM)
+  if(pm_bind(priv_r, PM_NOTIFY_EXIT) != -1)
     fail("ordinary process allowed pm_bind()");
   ipc_close(priv_r);
   ipc_close(priv_ep);

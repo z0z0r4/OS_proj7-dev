@@ -3,6 +3,7 @@
 #include "riscv.h"
 #include "spinlock.h"
 #include "proc.h"
+#include "syscall.h"
 #include "defs.h"
 
 #define READ_ONCE(x) (*(const volatile __typeof__(x) *)&(x))
@@ -2099,7 +2100,7 @@ static int
 do_ipc_cap_grant(struct proc *self, uint64 src_rcvid, int pid, int src_cap,
                  uint32 new_rights, uint64 badge, uint64 uname)
 {
-  if(!pm_authorized(self))
+  if(self == 0 || (self->priv.syscall_mask & SYSCALL_BIT(SYS_ipc_cap_grant)) == 0)
     return EIPC_PERM;
   if(pid <= 0)
     return EIPC_INVAL;
@@ -2148,14 +2149,14 @@ do_ipc_cap_grant(struct proc *self, uint64 src_rcvid, int pid, int src_cap,
   }
 
   int result = EIPC_PERM;
-  struct proc *child = proc_find_frozen_owned(self, pid);
+  struct proc *child = proc_resolve_owned(self, pid, PSTATE_PRESTART, 1, 0);
   if(child == 0 || child == self || child == granter)
     goto out_unpin;
 
   // Preserve IPC lock ordering: ep->lock -> child->lock (single proc lock!).
   acquire(&ep->lock);
   acquire(&child->lock);
-  if(!proc_is_prestart(child->state) || child->pid != pid ||
+  if(!proc_is_prestart(child->state) ||
      child->frozen_owner != self || child->killed){
     result = EIPC_PERM;
     goto out_unlock;

@@ -11,6 +11,8 @@
 #include "include/fcntl.h"
 #include "kernel/include/ipc.h"
 #include "kernel/include/devdrv.h"
+#include "kernel/include/syscall.h"
+#include "abi/pm_abi.h"
 #include "user/lib/user.h"
 
 #define DUMMY_MMIO_PA 0x10000000UL
@@ -45,10 +47,13 @@ test_devinfo_and_security(void)
     fail("devinfo(NULL) should fail");
 
   // Unprivileged processes must not grant/hijack/manipulate UART0_IRQ/DEV_ID_UART0.
-  if(dev_grant(getpid(), DEV_ID_UART0) != -1)
-    fail("unprivileged dev_grant should fail");
-  if(irq_grant(getpid(), UART0_IRQ) != -1)
-    fail("unprivileged irq_grant should fail");
+  struct proc_priv priv;
+  memset(&priv, 0, sizeof(priv));
+  priv.syscall_mask = SYSCALL_MASK_BASE | SYSCALL_MASK_IRQ | SYSCALL_MASK_DEV;
+  priv.irq_mask = (1ULL << UART0_IRQ);
+  priv.dev_mask = (1U << DEV_ID_UART0);
+  if(proc_set_priv(getpid(), &priv) != -1)
+    fail("unprivileged proc_set_priv should fail");
 
   int ep = ipc_ep_create();
   if(ep < 0)
@@ -57,16 +62,16 @@ test_devinfo_and_security(void)
   if(rcap < 0)
     fail("ipc_cap_mint CAP_R failed");
 
-  if(irq_bind(UART0_IRQ, rcap, 1) != EIPC_BUSY)
-    fail("hijacking active UART0_IRQ should return EIPC_BUSY");
-  if(irq_ack(UART0_IRQ, rcap) != EIPC_PERM)
-    fail("unprivileged irq_ack should return EIPC_PERM");
-  if(irq_enable(UART0_IRQ, rcap) != EIPC_PERM)
-    fail("unprivileged irq_enable should return EIPC_PERM");
-  if(irq_disable(UART0_IRQ, rcap) != EIPC_PERM)
-    fail("unprivileged irq_disable should return EIPC_PERM");
-  if(irq_unbind(UART0_IRQ, rcap) != EIPC_PERM)
-    fail("unprivileged irq_unbind should return EIPC_PERM");
+  if(irq_bind(UART0_IRQ, rcap, 1) != -1)
+    fail("unprivileged irq_bind(UART0_IRQ) should return -1");
+  if(irq_ack(UART0_IRQ, rcap) != -1)
+    fail("unprivileged irq_ack should return -1");
+  if(irq_enable(UART0_IRQ, rcap) != -1)
+    fail("unprivileged irq_enable should return -1");
+  if(irq_disable(UART0_IRQ, rcap) != -1)
+    fail("unprivileged irq_disable should return -1");
+  if(irq_unbind(UART0_IRQ, rcap) != -1)
+    fail("unprivileged irq_unbind should return -1");
 
   ipc_close(rcap);
   ipc_close(ep);

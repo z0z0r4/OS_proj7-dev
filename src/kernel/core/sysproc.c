@@ -124,25 +124,6 @@ sys_proc_kill(void)
 }
 
 uint64
-sys_irq_grant(void)
-{
-  int pid, irq;
-  argint(0, &pid);
-  argint(1, &irq);
-  if(myproc() != initproc)
-    return (uint64)-1;
-  return (uint64)irq_grant_pid(pid, irq);
-}
-
-uint64
-sys_pm_grant(void)
-{
-  int pid;
-  argint(0, &pid);
-  return (uint64)pm_grant_pid(pid);
-}
-
-uint64
 sys_pm_bind(void)
 {
   int cap;
@@ -204,9 +185,17 @@ sys_proc_vm_write(void)
 }
 
 uint64
+sys_proc_set_priv(void)
+{
+  int pid;
+  uint64 upriv;
+  argint(0, &pid);
+  argaddr(1, &upriv);
+  return (uint64)kproc_set_priv(pid, upriv);
+}
+
+uint64
 sys_proc_create(void)
 {
-  int flags;
-  argint(0, &flags);
-  return (uint64)kproc_create(flags);
+  return (uint64)kproc_create();
 }

@@ -3,6 +3,8 @@
 #include "kernel/include/memlayout.h"
 #include "kernel/include/ipc.h"
 #include "kernel/include/irq.h"
+#include "kernel/include/devdrv.h"
+#include "kernel/include/syscall.h"
 #include "abi/pm_abi.h"
 #include "abi/vfs_abi.h"
 #include "user/lib/user.h"
@@ -689,48 +691,54 @@ test_irq_routing_and_bench(void)
   int ep_w = ipc_cap_mint(ep_raw, CAP_W, 0);
   ipc_close(ep_raw);
 
-  // Unprivileged processes cannot grant any IRQ (valid, service-owned, or invalid).
-  ASSERT_EQ(irq_grant(getpid(), -1), -1, "unprivileged irq_grant(-1) denied");
-  ASSERT_EQ(irq_grant(getpid(), 0), -1, "unprivileged irq_grant(0) denied");
-  ASSERT_EQ(irq_grant(getpid(), UART0_IRQ), -1, "unprivileged irq_grant(UART0_IRQ) denied");
-  ASSERT_EQ(irq_grant(getpid(), VIRTIO0_IRQ), -1, "unprivileged irq_grant(VIRTIO0_IRQ) denied");
-  ASSERT_EQ(irq_grant(getpid(), 15), -1, "unprivileged irq_grant(15) denied");
-  ASSERT_EQ(irq_grant(getpid(), NIRQ), -1, "unprivileged irq_grant(NIRQ) denied");
+  // Unprivileged processes cannot delegate any IRQ/syscall privileges via proc_set_priv.
+  struct proc_priv priv;
+  memset(&priv, 0, sizeof(priv));
+  priv.syscall_mask = SYSCALL_MASK_BASE | SYSCALL_MASK_IRQ;
+  priv.irq_mask = (1ULL << UART0_IRQ);
+  ASSERT_EQ(proc_set_priv(getpid(), &priv), -1, "unprivileged proc_set_priv(UART0_IRQ) denied");
+  priv.irq_mask = (1ULL << VIRTIO0_IRQ);
+  ASSERT_EQ(proc_set_priv(getpid(), &priv), -1, "unprivileged proc_set_priv(VIRTIO0_IRQ) denied");
+  priv.syscall_mask = SYSCALL_MASK_BASE | SYSCALL_MASK_ROOT;
+  priv.irq_mask = 0;
+  ASSERT_EQ(proc_set_priv(getpid(), &priv), -1, "unprivileged proc_set_priv(ROOT) denied");
+  ASSERT_EQ(proc_set_priv(1, &priv), -1, "unprivileged proc_set_priv(init) denied");
 
-  // Invalid IRQ numbers (0, -1, NIRQ), bad capabilities, and zero notify bits must fail.
+  // All SYSCALL_MASK_IRQ syscalls are rejected at the syscall_mask front door
+  // with -1 for unprivileged processes (leaking zero active-route state).
   int bad_irqs[3] = { -1, 0, NIRQ };
   for(int i = 0; i < 3; i++){
     int irq = bad_irqs[i];
-    ASSERT_EQ(irq_bind(irq, ep, 1ULL), EIPC_INVAL, "irq_bind invalid irq rejected");
-    ASSERT_EQ(irq_enable(irq, ep), EIPC_INVAL, "irq_enable invalid irq rejected");
-    ASSERT_EQ(irq_ack(irq, ep), EIPC_INVAL, "irq_ack invalid irq rejected");
-    ASSERT_EQ(irq_disable(irq, ep), EIPC_INVAL, "irq_disable invalid irq rejected");
-    ASSERT_EQ(irq_unbind(irq, ep), EIPC_INVAL, "irq_unbind invalid irq rejected");
+    ASSERT_EQ(irq_bind(irq, ep, 1ULL), -1, "irq_bind invalid irq rejected");
+    ASSERT_EQ(irq_enable(irq, ep), -1, "irq_enable invalid irq rejected");
+    ASSERT_EQ(irq_ack(irq, ep), -1, "irq_ack invalid irq rejected");
+    ASSERT_EQ(irq_disable(irq, ep), -1, "irq_disable invalid irq rejected");
+    ASSERT_EQ(irq_unbind(irq, ep), -1, "irq_unbind invalid irq rejected");
   }
-  ASSERT_EQ(irq_bind(15, -1, 1ULL), EIPC_INVAL, "irq_bind bad cap rejected");
-  ASSERT_EQ(irq_bind(15, ep_w, 1ULL), EIPC_PERM, "irq_bind non-CAP_R cap rejected");
-  ASSERT_EQ(irq_bind(15, ep, 0ULL), EIPC_INVAL, "irq_bind zero bit rejected");
+  ASSERT_EQ(irq_bind(15, -1, 1ULL), -1, "irq_bind bad cap rejected");
+  ASSERT_EQ(irq_bind(15, ep_w, 1ULL), -1, "irq_bind non-CAP_R cap rejected");
+  ASSERT_EQ(irq_bind(15, ep, 0ULL), -1, "irq_bind zero bit rejected");
 
   // Active service-owned hardware IRQs (UART0_IRQ, VIRTIO0_IRQ) cannot be hijacked or manipulated.
   int svc_irqs[2] = { UART0_IRQ, VIRTIO0_IRQ };
   for(int i = 0; i < 2; i++){
     int irq = svc_irqs[i];
-    ASSERT_EQ(irq_bind(irq, ep, 1ULL), EIPC_BUSY, "active driver IRQ bind rejected");
-    ASSERT_EQ(irq_enable(irq, ep), EIPC_PERM, "active driver IRQ enable denied");
-    ASSERT_EQ(irq_ack(irq, ep), EIPC_PERM, "active driver IRQ ack denied");
-    ASSERT_EQ(irq_disable(irq, ep), EIPC_PERM, "active driver IRQ disable denied");
-    ASSERT_EQ(irq_unbind(irq, ep), EIPC_PERM, "active driver IRQ unbind denied");
+    ASSERT_EQ(irq_bind(irq, ep, 1ULL), -1, "active driver IRQ bind rejected");
+    ASSERT_EQ(irq_enable(irq, ep), -1, "active driver IRQ enable denied");
+    ASSERT_EQ(irq_ack(irq, ep), -1, "active driver IRQ ack denied");
+    ASSERT_EQ(irq_disable(irq, ep), -1, "active driver IRQ disable denied");
+    ASSERT_EQ(irq_unbind(irq, ep), -1, "active driver IRQ unbind denied");
   }
 
   // Unbound hardware IRQs remain strictly default-deny for unprivileged processes.
   int ungranted_irqs[2] = { 15, NIRQ - 1 };
   for(int i = 0; i < 2; i++){
     int irq = ungranted_irqs[i];
-    ASSERT_EQ(irq_bind(irq, ep, (1ULL << i)), EIPC_PERM, "ungranted hw IRQ bind denied");
-    ASSERT_EQ(irq_enable(irq, ep), EIPC_INVAL, "unbound hw IRQ enable rejected");
-    ASSERT_EQ(irq_ack(irq, ep), EIPC_INVAL, "unbound hw IRQ ack rejected");
-    ASSERT_EQ(irq_disable(irq, ep), EIPC_INVAL, "unbound hw IRQ disable rejected");
-    ASSERT_EQ(irq_unbind(irq, ep), EIPC_INVAL, "unbound hw IRQ unbind rejected");
+    ASSERT_EQ(irq_bind(irq, ep, (1ULL << i)), -1, "ungranted hw IRQ bind denied");
+    ASSERT_EQ(irq_enable(irq, ep), -1, "unbound hw IRQ enable rejected");
+    ASSERT_EQ(irq_ack(irq, ep), -1, "unbound hw IRQ ack rejected");
+    ASSERT_EQ(irq_disable(irq, ep), -1, "unbound hw IRQ disable rejected");
+    ASSERT_EQ(irq_unbind(irq, ep), -1, "unbound hw IRQ unbind rejected");
   }
 
   ASSERT_EQ(ipc_close(ep_w), EIPC_OK, "close ep_w");
@@ -1421,17 +1429,19 @@ test_frozen_ipc_cap_grant_and_abort(void)
 
   // Direct privileged task/PM kernel primitives must be rejected for user apps.
   ASSERT_EQ(fork_frozen(0, 0), -1, "unprivileged direct fork_frozen rejected");
-  ASSERT_EQ(fork_frozen(0, FORK_SVC), -1, "unprivileged direct FORK_SVC rejected");
-  ASSERT_EQ(proc_create(0), -1, "unprivileged direct proc_create rejected");
-  ASSERT_EQ(proc_create(FORK_SVC), -1, "unprivileged proc_create FORK_SVC rejected");
+  ASSERT_EQ(fork_frozen(0, FORK_CLEAN_CAPS), -1, "unprivileged direct FORK_CLEAN_CAPS rejected");
+  ASSERT_EQ(proc_create(), -1, "unprivileged direct proc_create rejected");
   ASSERT_EQ(proc_resume(1, 0), -1, "unprivileged proc_resume rejected");
   ASSERT_EQ(proc_abort(1), -1, "unprivileged proc_abort rejected");
   ASSERT_EQ(proc_kill(1), -1, "unprivileged proc_kill rejected");
-  ASSERT_EQ(pm_grant(getpid()), -1, "unprivileged pm_grant rejected");
+  struct proc_priv ppriv;
+  memset(&ppriv, 0, sizeof(ppriv));
+  ppriv.syscall_mask = SYSCALL_MASK_BASE | SYSCALL_MASK_TASK | SYSCALL_MASK_PM;
+  ASSERT_EQ(proc_set_priv(getpid(), &ppriv), -1, "unprivileged proc_set_priv rejected");
   ASSERT_EQ(proc_set_tier(0, 10), -1, "unprivileged self proc_set_tier rejected");
   ASSERT_EQ(proc_set_tier(1, 10), -1, "unprivileged remote proc_set_tier rejected");
 
-  ASSERT_EQ(proc_fork_cfg(FORK_SVC, 0, 0, 0), -1, "proc_fork_cfg FORK_SVC rejected");
+  ASSERT_EQ(proc_fork_cfg(0x2, 0, 0, 0), -1, "proc_fork_cfg invalid flag rejected");
   ASSERT_EQ(proc_fork_cfg(0x40, 0, 0, 0), -1, "proc_fork_cfg unknown flag rejected");
   ASSERT_EQ(proc_fork_cfg(0, -1, 0, 0), -1, "proc_fork_cfg negative tier rejected");
   ASSERT_EQ(proc_fork_cfg(0, PROC_TIER_SVC_MIN, 0, 0), -1, "proc_fork_cfg svc tier rejected");
@@ -1446,9 +1456,9 @@ test_frozen_ipc_cap_grant_and_abort(void)
   int echo_raw = ipc_ep_create();
   int echo_srv = ipc_cap_mint(echo_raw, CAP_R, 0);
 
-  ASSERT_EQ(ipc_cap_grant(0, getpid(), sup, CAP_W, 0, 0), EIPC_PERM,
+  ASSERT_EQ(ipc_cap_grant(0, getpid(), sup, CAP_W, 0, 0), -1,
             "unprivileged direct ipc_cap_grant rejected");
-  ASSERT_EQ(pm_bind(echo_srv, PM_NOTIFY_EXIT), EIPC_PERM,
+  ASSERT_EQ(pm_bind(echo_srv, PM_NOTIFY_EXIT), -1,
             "unprivileged pm_bind rejected");
 
   struct ipc_request_msg req;
@@ -1983,7 +1993,7 @@ test_ipc_topology_tier_truncation(void)
   memset(&irep, 0, sizeof(irep));
   ASSERT_EQ(ipc_recv(inv_srv, &ireq), EIPC_OK, "recv BLOCKED_REPLY handshake");
   ASSERT_EQ(proc_set_tier(inv_child, 20), -1, "remote set_tier on BLOCKED_REPLY child rejected");
-  ASSERT_EQ(ipc_cap_grant(0, inv_child, inv_srv, CAP_R, 0, 0), EIPC_PERM,
+  ASSERT_EQ(ipc_cap_grant(0, inv_child, inv_srv, CAP_R, 0, 0), -1,
             "ipc_cap_grant on BLOCKED_REPLY child rejected");
   irep.status = 7;
   ASSERT_EQ(ipc_reply(ireq.rcvid, &irep), EIPC_OK, "reply to BLOCKED_REPLY child");

@@ -18,32 +18,12 @@
 
 extern struct proc *initproc;
 
-// Orthogonal per-device exclusive authority table (mirrors irq_auth_* in irq.c,
-// never overloading IPC endpoint capabilities).
-//   - Granted exclusively by initproc via SYS_dev_grant(pid, dev_id) to a
-//     PFLAG_SERVICE driver process.
-//   - Preserved across kexec() so initproc can grant device ownership before
-//     the child executes its driver binary.
-//   - Released on kexit() / freeproc() via devmap_exit_cleanup(p) after DMA
-//     quiescence and MMIO unmap complete.
-static struct spinlock dev_auth_lock;
-static struct proc *dev_auth_owner[NDEV_ID];
-static int dev_auth_pid[NDEV_ID];
+_Static_assert(NDEV_ID <= 32, "NDEV_ID must fit in uint32 dev_mask");
 
-static int
+int
 dev_delegatable(int dev_id)
 {
   return dev_id == DEV_ID_UART0 || dev_id == DEV_ID_BLK0;
-}
-
-void
-devmapinit(void)
-{
-  initlock(&dev_auth_lock, "dev_auth");
-  for(int i = 0; i < NDEV_ID; i++){
-    dev_auth_owner[i] = 0;
-    dev_auth_pid[i] = 0;
-  }
 }
 
 void
@@ -67,80 +47,19 @@ devmap_cleanup(struct proc *p, pagetable_t pt)
 void
 devmap_exit_cleanup(struct proc *p)
 {
-  if(p == 0)
-    return;
-
-  // Quiesce DMA while p still holds exclusive DEV_ID_BLK0 ownership so a
-  // crashing driver with no active pmem_maps cannot leave bus-master DMA on,
-  // and no restarted driver can claim DEV_ID_BLK0 before quiescence completes.
-  acquire(&dev_auth_lock);
-  int owns_blk = (dev_auth_owner[DEV_ID_BLK0] == p);
-  release(&dev_auth_lock);
-
-  if(owns_blk)
+  // Quiesce DMA while p still holds exclusive DEV_ID_BLK0 ownership (before
+  // priv_release clears claimed_devs) so a crashing driver with no active
+  // pmem_maps cannot leave bus-master DMA on, and no restarted driver can
+  // claim DEV_ID_BLK0 before quiescence completes.
+  if(p != 0 && (p->priv.dev_mask & (1U << DEV_ID_BLK0)) != 0)
     (void)hal_dev_quiesce_dma();
-
-  acquire(&dev_auth_lock);
-  for(int i = 0; i < NDEV_ID; i++){
-    if(dev_auth_owner[i] == p){
-      dev_auth_owner[i] = 0;
-      dev_auth_pid[i] = 0;
-    }
-  }
-  release(&dev_auth_lock);
-}
-
-static int
-dev_authority_grant(struct proc *p, int dev_id)
-{
-  if(p == 0 || !dev_delegatable(dev_id))
-    return -1;
-  if((p->flags & PFLAG_SERVICE) == 0)
-    return -1;
-
-  acquire(&dev_auth_lock);
-  if(dev_auth_owner[dev_id] != 0){
-    release(&dev_auth_lock);
-    return -1;
-  }
-  dev_auth_owner[dev_id] = p;
-  dev_auth_pid[dev_id] = __atomic_load_n(&p->pid, __ATOMIC_ACQUIRE);
-  release(&dev_auth_lock);
-  return 0;
-}
-
-int
-dev_grant_pid(int pid, int dev_id)
-{
-  if(pid <= 0 || !dev_delegatable(dev_id))
-    return -1;
-
-  for(struct proc *p = proc; p < &proc[NPROC]; p++){
-    acquire(&p->lock);
-    if(proc_is_prestart(p->state) && p->pid == pid &&
-       p->frozen_owner == initproc && !p->killed){
-      int rc = dev_authority_grant(p, dev_id);
-      release(&p->lock);
-      return rc;
-    }
-    release(&p->lock);
-  }
-  return -1;
 }
 
 int
 proc_dev_authorized(struct proc *p, int dev_id)
 {
-  if(p == 0 || !dev_delegatable(dev_id))
-    return 0;
-  if((p->flags & PFLAG_SERVICE) == 0)
-    return 0;
-
-  acquire(&dev_auth_lock);
-  int ok = (dev_auth_owner[dev_id] == p &&
-            dev_auth_pid[dev_id] == __atomic_load_n(&p->pid, __ATOMIC_ACQUIRE));
-  release(&dev_auth_lock);
-  return ok;
+  return p != 0 && dev_delegatable(dev_id) &&
+         ((p->priv.dev_mask & (1U << dev_id)) != 0);
 }
 
 static int
@@ -355,15 +274,4 @@ sys_devinfo(void)
   if(copyout(p->pagetable, out_va, (char *)&info, sizeof(info)) < 0)
     return (uint64)-1;
   return 0;
-}
-
-uint64
-sys_dev_grant(void)
-{
-  int pid, dev_id;
-  argint(0, &pid);
-  argint(1, &dev_id);
-  if(myproc() != initproc)
-    return (uint64)-1;
-  return (uint64)dev_grant_pid(pid, dev_id);
 }

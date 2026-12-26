@@ -2,7 +2,7 @@
 #define _KERNEL_PARAM_H_
 
 // Process, CPU, and user execution limits
-#define NPROC_SVC      10                  // reserved process slots for microkernel services
+#define NPROC_SVC      12                  // reserved process slots for init & core services
 #define NPROC_USER     64                  // maximum number of ordinary user processes
 #define NPROC          (NPROC_SVC + NPROC_USER) // total process table slots
 #define NCPU            8                  // maximum number of CPUs
@@ -15,9 +15,8 @@
 #define PROC_TIER_SVC_MIN 100              // min topology tier reserved for init-supervised services
 #define PROC_TIER_MAX     255              // maximum process dependency topology tier
 
-// fork_frozen() / proc_create() creation flags
-#define FORK_SVC        (1 << 0)           // init-only: allocate from reserved service pool
-#define FORK_CLEAN_CAPS (1 << 1)           // start child with empty IPC capability table
+// fork_frozen() creation flags
+#define FORK_CLEAN_CAPS (1 << 0)           // start child with empty IPC capability table
 
 // Microkernel IPC, IRQ, and device-mapping limits
 #define NOIPC          16                  // max IPC capabilities per process

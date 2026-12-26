@@ -130,6 +130,7 @@ struct trapframe {
 #endif
 
 #include "ipc.h"
+#include "abi/pm_abi.h"
 
 enum procstate {
   UNUSED,
@@ -152,7 +153,10 @@ proc_is_prestart(enum procstate st)
   return st == CREATED || st == FROZEN;
 }
 
-#define PFLAG_SERVICE     (1 << 0)  // resident microkernel service slot
+#define PSTATE_BIT(st)      (1U << (st))
+#define PSTATE_PRESTART     (PSTATE_BIT(CREATED) | PSTATE_BIT(FROZEN))
+#define PSTATE_LOADABLE     (PSTATE_BIT(CREATED) | PSTATE_BIT(EXEC_WIP))
+#define PSTATE_OWNED_ALL    (PSTATE_PRESTART | PSTATE_BIT(EXEC_WIP))
 
 struct devmap {
   uint64 va;      // page-aligned base user VA in [DEV_MMIO_BASE, DEV_MMIO_TOP)
@@ -182,7 +186,7 @@ struct proc {
   int killed;                  // If non-zero, have been killed
   int xstate;                  // Exit status reported to procd via dead_queue
   int pid;                     // Process ID
-  int flags;                   // Process role flags (e.g., PFLAG_SERVICE)
+  struct proc_priv priv;       // Write-once syscall, IRQ, and device privilege masks
   struct proc *frozen_owner;   // Owner (initproc or procd) in CREATED/FROZEN/EXEC_WIP
   struct proc *dead_next;      // Intrusive link on pm dead_queue (protected by pm_lock)
 
