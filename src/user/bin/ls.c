@@ -1,5 +1,4 @@
 #include "kernel/include/types.h"
-#include "kernel/include/param.h"
 #include "include/stat.h"
 #include "abi/fs_abi.h"
 #include "user/lib/user.h"

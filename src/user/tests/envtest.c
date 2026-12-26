@@ -1,5 +1,4 @@
 #include "kernel/include/types.h"
-#include "kernel/include/param.h"
 #include "kernel/include/ipc.h"
 #include "abi/pm_abi.h"
 #include "include/fcntl.h"

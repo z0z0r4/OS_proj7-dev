@@ -1,5 +1,10 @@
 #define SBRK_ERROR ((char *)-1)
 
+// User-space exec vector and pathname limits
+#define MAXARG         32
+#define MAXENV         32
+#define MAXPATH       512
+
 struct stat;
 struct ipc_grant;
 struct ipc_request_msg;

@@ -1,5 +1,4 @@
 #include "kernel/include/types.h"
-#include "kernel/include/param.h"
 #include "user/lib/user.h"
 
 static char **env_heap;

@@ -6,9 +6,6 @@
 #define NPROC_USER     64                  // maximum number of ordinary user processes
 #define NPROC          (NPROC_SVC + NPROC_USER) // total process table slots
 #define NCPU            8                  // maximum number of CPUs
-#define MAXARG         32                  // max exec arguments
-#define MAXENV         32                  // max execve environment variables
-#define MAXPATH       512                  // maximum program/argument path length
 #define USERSTACK       2                  // user stack pages (8 KiB)
 #define PROC_TIER_FREE      0              // untiered process (init & ordinary user apps)
 #define PROC_TIER_USER_MAX 99              // max topology tier assignable by non-init processes
