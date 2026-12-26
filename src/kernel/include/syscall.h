@@ -23,7 +23,6 @@
 #define SYS_dvmmap            40
 #define SYS_dvmunmap          41
 #define SYS_devinfo           42
-#define SYS_procdump          43
 #define SYS_fork_frozen       44
 #define SYS_irq_grant         45
 #define SYS_pm_grant          46

@@ -278,11 +278,11 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(
             <button
               type="button"
               className="keycap"
-              disabled={!ready}
+              disabled={!ready || busy}
               onClick={onCtrlP}
-              title="发送 Ctrl-P 查看内核实时 procdump() 进程表"
+              title="执行用户态 ps 查询 procd 服务与进程目录"
             >
-              Ctrl-P
+              ps
             </button>
           </div>
           <button

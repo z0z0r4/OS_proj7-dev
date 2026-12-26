@@ -81,19 +81,6 @@ strip_cpio_prefix(const char *name)
   return name;
 }
 
-static void
-loader_strcopy(char *dst, const char *src, uint max)
-{
-  if(max == 0)
-    return;
-  uint i = 0;
-  while(i + 1 < max && src[i] != '\0'){
-    dst[i] = src[i];
-    i++;
-  }
-  dst[i] = '\0';
-}
-
 static int
 svc_archive_lookup(const char *name, const uchar **data_out, uint64 *sz_out)
 {
@@ -299,6 +286,5 @@ init_load_service(int pid, const char *name, char **sargv,
   cm_out->argc = argc;
   cm_out->argv_sp = argv_sp;
   cm_out->envp_sp = envp_sp;
-  loader_strcopy(cm_out->name, name, PM_PROC_NAME_MAX);
   return 0;
 }

@@ -51,7 +51,6 @@ entry("irq_ack");
 entry("dvmmap");
 entry("dvmunmap");
 entry("devinfo");
-entry("procdump");
 entry("fork_frozen");
 entry("irq_grant");
 entry("dev_grant");

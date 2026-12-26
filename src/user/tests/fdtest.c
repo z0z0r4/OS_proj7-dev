@@ -568,6 +568,141 @@ test_privilege_isolation(void)
   if(ipc_call(pcap, &req, &resp) != EIPC_OK || resp.status != -1)
     fail("spoofed PM_OP_PUBLISH_SVC was not rejected");
 
+  // Verify PM_OP_PROCLIST / proclist() directory query & /ps utility:
+  if(proclist(0, -1) != -1 || proclist(0, 4) != -1)
+    fail("proclist() accepted invalid NULL/negative arguments");
+
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  req.tag = PM_OP_PROCLIST;
+  req.data[0] = 2;
+  struct pm_proc_info tiny_info;
+  struct ipc_grant bad_g;
+  bad_g.va = (uint64)&tiny_info;
+  bad_g.len = sizeof(tiny_info); // smaller than 2 * sizeof(pm_proc_info)
+  bad_g.flags = IPC_GRANT_W;
+  if(ipc_call_grant(pcap, &req, &resp, &bad_g, 1) != EIPC_OK || resp.status != -1)
+    fail("PM_OP_PROCLIST accepted undersized grant buffer");
+
+  int total_cnt = proclist(0, 0);
+  if(total_cnt < 10)
+    fail("proclist(0, 0) returned fewer than 10 active system/user tasks");
+
+  static const struct {
+    const char *name;
+    int         tier;
+    int         ppid;
+  } expected_svcs[] = {
+    { "init",         0,   0 },
+    { "procd",        105, 1 },
+    { "vfsd",         110, 1 },
+    { "consoled",     120, 1 },
+    { "xv6fsd",       120, 1 },
+    { "ext2d",        120, 1 },
+    { "fat32d",       120, 1 },
+    { "uartd",        130, 1 },
+    { "virtio_diskd", 130, 1 },
+  };
+
+  // Spawn a tiered child that exits into PM_STATE_ZOMBIE before wait(), so
+  // proclist() verifies live services, self, and zombie tier/state tracking.
+  int zchild = fork();
+  if(zchild < 0)
+    fail("fork for proclist zombie check failed");
+  if(zchild == 0){
+    if(proc_set_tier(0, 37) < 0)
+      exit(2);
+    exit(0);
+  }
+
+  static struct pm_proc_info plist[NPROC];
+  int nlist = 0;
+  for(int tries = 0; tries < 50; tries++){
+    nlist = proclist(plist, NPROC);
+    int zready = 0;
+    for(int i = 0; i < nlist; i++){
+      if(plist[i].pid == zchild && plist[i].state == PM_STATE_ZOMBIE){
+        zready = 1;
+        break;
+      }
+    }
+    if(zready)
+      break;
+    pause(1);
+  }
+  if(nlist < 11)
+    fail("proclist(plist, NPROC) missing expected tasks");
+
+  int saw_self = 0, saw_zchild = 0;
+  uint svc_seen_mask = 0;
+  for(int i = 0; i < nlist; i++){
+    if(i > 0 && plist[i - 1].pid >= plist[i].pid)
+      fail("proclist() output not strictly sorted by ascending PID");
+
+    if(plist[i].pid == getpid()){
+      if((plist[i].flags & PM_INFO_SVC) != 0 || plist[i].state != PM_STATE_LIVE)
+        fail("self entry in proclist() has wrong role or state");
+      saw_self = 1;
+    }
+    if(plist[i].pid == zchild){
+      if((plist[i].flags & PM_INFO_SVC) != 0 ||
+         plist[i].ppid != getpid() ||
+         plist[i].tier != 37 ||
+         plist[i].state != PM_STATE_ZOMBIE)
+        fail("zombie child entry in proclist() mismatch");
+      saw_zchild = 1;
+    }
+    for(uint s = 0; s < sizeof(expected_svcs) / sizeof(expected_svcs[0]); s++){
+      if(strcmp(plist[i].name, expected_svcs[s].name) == 0){
+        if((plist[i].flags & PM_INFO_SVC) == 0 ||
+           plist[i].tier != expected_svcs[s].tier ||
+           plist[i].ppid != expected_svcs[s].ppid ||
+           plist[i].pid != findpid(expected_svcs[s].name))
+          fail("service directory entry in proclist() mismatch");
+        svc_seen_mask |= (1U << s);
+      }
+    }
+  }
+  if(!saw_self || !saw_zchild || svc_seen_mask != ((1U << 9) - 1U))
+    fail("proclist() missing self, zombie child, or resident services");
+
+  int zst = -1;
+  if(wait(&zst) != zchild || zst != 0)
+    fail("wait for proclist zombie child failed");
+  nlist = proclist(plist, NPROC);
+  for(int i = 0; i < nlist; i++){
+    if(plist[i].pid == zchild)
+      fail("reaped zombie child still present in proclist()");
+  }
+
+  int ps_pipe[2];
+  if(pipe(ps_pipe) < 0)
+    fail("pipe for /ps execution check failed");
+  int pspid = fork();
+  if(pspid < 0)
+    fail("fork for /ps execution check failed");
+  if(pspid == 0){
+    close(ps_pipe[0]);
+    close(1);
+    if(dup(ps_pipe[1]) != 1)
+      exit(2);
+    close(ps_pipe[1]);
+    char *ps_argv[] = { "ps", "-s", 0 };
+    exec("/ps", ps_argv);
+    exit(3);
+  }
+  close(ps_pipe[1]);
+  char ps_out[512];
+  int ps_len = 0, nr;
+  while(ps_len < (int)sizeof(ps_out) - 1 &&
+        (nr = read(ps_pipe[0], ps_out + ps_len, (int)sizeof(ps_out) - 1 - ps_len)) > 0)
+    ps_len += nr;
+  ps_out[ps_len] = '\0';
+  close(ps_pipe[0]);
+  int ps_st = -1;
+  if(wait(&ps_st) != pspid || ps_st != 0 || ps_len < 120)
+    fail("/ps -s execution failed");
+
   int bpid = fork();
   if(bpid < 0)
     fail("fork for /boot exec isolation check failed");

@@ -30,6 +30,16 @@
 #define PM_OP_FINDPID         6
 #define PM_OP_REGISTER_SVC    7
 #define PM_OP_PUBLISH_SVC     8
+#define PM_OP_PROCLIST        9
+
+// Observable process states in struct pm_proc_info::state (PM_OP_PROCLIST)
+#define PM_STATE_LIVE         1U
+#define PM_STATE_WAIT         2U
+#define PM_STATE_EXITING      3U
+#define PM_STATE_ZOMBIE       4U
+
+// Process role flags in struct pm_proc_info::flags (PM_OP_PROCLIST)
+#define PM_INFO_SVC           (1U << 0)
 
 // Architecture-neutral user VM mapping flags (SYS_proc_vm_alloc)
 #define PROC_VM_PROT_READ     (1U << 0)
@@ -62,19 +72,29 @@ struct proc_exit_event {
   int xstate;
 };
 
-// Initial execution state committed via SYS_proc_resume
+// Initial execution registers committed via SYS_proc_resume
 struct proc_exec_commit {
   uint64 entry;
   uint64 sp;
   uint64 argc;
   uint64 argv_sp;
   uint64 envp_sp;
+};
+
+// Process / service directory entry returned by PM_OP_PROCLIST
+struct pm_proc_info {
+  int    pid;
+  int    ppid;
+  int    tier;
+  uint16 state;
+  uint16 flags;
   char   name[PM_PROC_NAME_MAX];
 };
 
 _Static_assert(sizeof(struct pm_cap_spec) == 48, "pm_cap_spec must be 48 bytes");
 _Static_assert(sizeof(struct pm_exec_hdr) == 16, "pm_exec_hdr must be 16 bytes");
 _Static_assert(sizeof(struct proc_exit_event) == 8, "proc_exit_event must be 8 bytes");
-_Static_assert(sizeof(struct proc_exec_commit) == 56, "proc_exec_commit must be 56 bytes");
+_Static_assert(sizeof(struct proc_exec_commit) == 40, "proc_exec_commit must be 40 bytes");
+_Static_assert(sizeof(struct pm_proc_info) == 32, "pm_proc_info must be 32 bytes");
 
 #endif // _ABI_PM_ABI_H_

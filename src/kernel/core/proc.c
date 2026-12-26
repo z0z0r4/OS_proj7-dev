@@ -13,7 +13,6 @@
 #define READ_ONCE(x) (*(const volatile __typeof__(x) *)&(x))
 
 _Static_assert(PM_CAP_NAME_MAX == NCAPNAME, "PM_CAP_NAME_MAX must match NCAPNAME");
-_Static_assert(PM_PROC_NAME_MAX == NPROCNAME, "PM_PROC_NAME_MAX must match NPROCNAME");
 
 struct cpu cpus[NCPU];
 
@@ -360,7 +359,6 @@ freeproc(struct proc *p)
   p->frozen_owner = 0;
   p->dead_next = 0;
   p->reaped_by_pm = 0;
-  p->name[0] = 0;
   p->chan = 0;
   __atomic_store_n(&p->killed, 0, __ATOMIC_RELEASE);
   p->xstate = 0;
@@ -519,7 +517,6 @@ load_root_init(struct proc *p)
   p->trapframe->a0 = 1;
   p->trapframe->a1 = argv_sp;
   p->trapframe->a2 = envp_sp;
-  safestrcpy(p->name, "init", sizeof(p->name));
 }
 
 // Set up first user process (root supervisor PID 1).
@@ -613,13 +610,11 @@ kfork_frozen(uint64 rcvid, int flags)
       return -1;
     }
     *(np->trapframe) = *(src->trapframe);
-    safestrcpy(np->name, src->name, sizeof(np->name));
     src->ipc_grant_in_use++;
     pinned_src = 1;
     unlock_proc_pair(self, src);
   } else {
     *(np->trapframe) = *(self->trapframe);
-    safestrcpy(np->name, self->name, sizeof(np->name));
   }
 
   trapframe_init_kernel(np);
@@ -739,7 +734,6 @@ kproc_resume(int pid, uint64 ucommit)
       return -1;
     if(cm.entry >= DEV_DMA_BASE || cm.sp > DEV_DMA_BASE || (cm.sp % 16) != 0)
       return -1;
-    cm.name[PM_PROC_NAME_MAX - 1] = '\0';
   }
 
   for(struct proc *p = proc; p < &proc[NPROC]; p++){
@@ -770,7 +764,6 @@ kproc_resume(int pid, uint64 ucommit)
         p->trapframe->a0 = cm.argc;
         p->trapframe->a1 = cm.argv_sp;
         p->trapframe->a2 = cm.envp_sp;
-        safestrcpy(p->name, cm.name, sizeof(p->name));
       }
       p->frozen_owner = 0;
       p->state = RUNNABLE;
@@ -1518,39 +1511,5 @@ either_copyin(void *dst, int user_src, uint64 src, uint64 len)
   } else {
     memmove(dst, (char*)src, len);
     return 0;
-  }
-}
-
-// Print a process listing to console. For debugging (^P).
-void
-procdump(void)
-{
-  static char *states[] = {
-  [UNUSED]        "unused",
-  [USED]          "used",
-  [CREATED]       "creat ",
-  [FROZEN]        "frozen",
-  [EXEC_WIP]      "execw ",
-  [SLEEPING]      "sleep ",
-  [RUNNABLE]      "runble",
-  [RUNNING]       "run   ",
-  [ZOMBIE]        "zombie",
-  [BLOCKED_SEND]  "bsend ",
-  [BLOCKED_RECV]  "brecv ",
-  [BLOCKED_REPLY] "breply"
-  };
-  struct proc *p;
-  char *state;
-
-  printf("\n");
-  for(p = proc; p < &proc[NPROC]; p++){
-    if(p->state == UNUSED)
-      continue;
-    if(p->state >= 0 && p->state < NELEM(states) && states[p->state])
-      state = states[p->state];
-    else
-      state = "???";
-    printf("%d %s %s", p->pid, state, p->name);
-    printf("\n");
   }
 }

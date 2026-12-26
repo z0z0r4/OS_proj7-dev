@@ -88,16 +88,6 @@ sys_uptime(void)
 }
 
 uint64
-sys_procdump(void)
-{
-  struct proc *p = myproc();
-  if((p->flags & PFLAG_SERVICE) == 0 && p != initproc)
-    return (uint64)-1;
-  procdump();
-  return 0;
-}
-
-uint64
 sys_fork_frozen(void)
 {
   uint64 rcvid;

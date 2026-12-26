@@ -104,7 +104,6 @@ extern uint64 sys_irq_ack(void);
 extern uint64 sys_dvmmap(void);
 extern uint64 sys_dvmunmap(void);
 extern uint64 sys_devinfo(void);
-extern uint64 sys_procdump(void);
 extern uint64 sys_fork_frozen(void);
 extern uint64 sys_irq_grant(void);
 extern uint64 sys_pm_grant(void);
@@ -157,7 +156,6 @@ static uint64 (*syscalls[])(void) = {
 [SYS_dvmmap]             sys_dvmmap,
 [SYS_dvmunmap]           sys_dvmunmap,
 [SYS_devinfo]            sys_devinfo,
-[SYS_procdump]           sys_procdump,
 [SYS_fork_frozen]        sys_fork_frozen,
 [SYS_irq_grant]          sys_irq_grant,
 [SYS_pm_grant]           sys_pm_grant,
@@ -195,8 +193,8 @@ syscall(struct proc *p)
     // and store its return value in p->trapframe->a0
     p->trapframe->a0 = syscalls[num]();
   } else {
-    printf("%d %s: unknown sys call %ld\n",
-            p->pid, p->name, num);
+    printf("pid %d: unknown sys call %ld\n",
+            p->pid, num);
     p->trapframe->a0 = -1;
   }
 }

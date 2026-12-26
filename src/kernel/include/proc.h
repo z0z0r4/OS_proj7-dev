@@ -201,7 +201,6 @@ struct proc {
   pagetable_t pagetable;       // User page table
   struct trapframe *trapframe; // data page for trampoline.S
   struct context context;      // swtch() here to run process
-  char name[NPROCNAME];        // Process name (debugging)
 
   // Microkernel IPC state
   int topo_tier;                      // Write-once process dependency topology tier (0 = untiered)

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 //
 // Focused verification suite for user-space console stack (uartd + consoled + vfsd).
-// Covers devinfo(), UART0_IRQ exclusive authority & procdump() gating, edge-case
+// Covers devinfo(), UART0_IRQ exclusive authority gating, edge-case
 // reads/writes, lazy-page fault-in across grants, and multi-writer concurrency.
 //
 
@@ -44,8 +44,7 @@ test_devinfo_and_security(void)
   if(devinfo(DEV_ID_UART0, (struct dev_info *)0) != -1)
     fail("devinfo(NULL) should fail");
 
-  // Unprivileged processes must not grant/hijack/manipulate UART0_IRQ/DEV_ID_UART0
-  // or trigger kernel procdump().
+  // Unprivileged processes must not grant/hijack/manipulate UART0_IRQ/DEV_ID_UART0.
   if(dev_grant(getpid(), DEV_ID_UART0) != -1)
     fail("unprivileged dev_grant should fail");
   if(irq_grant(getpid(), UART0_IRQ) != -1)
@@ -72,8 +71,6 @@ test_devinfo_and_security(void)
   ipc_close(rcap);
   ipc_close(ep);
 
-  if(procdump() != -1)
-    fail("unprivileged procdump should fail");
   if(dvmmap(DUMMY_MMIO_PA, DUMMY_MMIO_SZ) != (uint64)-1)
     fail("unprivileged dvmmap should fail");
   uint64 pa = 0;
